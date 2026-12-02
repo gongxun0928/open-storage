@@ -207,3 +207,307 @@ async fn snapshot_install_replaces_tree_allocator_and_applied_position() {
         );
     }
 }
+
+use open_ufs::{ListPage, ObjectMeta, ObjectStore};
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::time::Duration;
+
+#[derive(Default)]
+struct CountedUfs {
+    inner: open_ufs::MockUfs,
+    stats: AtomicUsize,
+    lists: AtomicUsize,
+}
+#[tonic::async_trait]
+impl ObjectStore for CountedUfs {
+    async fn stat(&self, path: &str) -> Result<ObjectMeta> {
+        self.stats.fetch_add(1, Relaxed);
+        self.inner.stat(path).await
+    }
+    async fn list_prefix(&self, path: &str, token: Option<&str>) -> Result<ListPage> {
+        self.lists.fetch_add(1, Relaxed);
+        self.inner.list_prefix(path, token).await
+    }
+    async fn range_read(
+        &self,
+        path: &str,
+        off: u64,
+        len: u64,
+        tag: &str,
+    ) -> Result<tonic::codegen::Bytes> {
+        self.inner.range_read(path, off, len, tag).await
+    }
+    async fn check_capabilities(&self) -> Result<()> {
+        Ok(())
+    }
+}
+async fn registry() -> (
+    String,
+    JoinHandle<std::result::Result<(), tonic::transport::Error>>,
+) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    (
+        url,
+        tokio::spawn(
+            tonic::transport::Server::builder()
+                .add_service(MountServiceServer::new(Registry))
+                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
+        ),
+    )
+}
+fn lookup(parent_id: u64, name: &str) -> LookupRequest {
+    LookupRequest {
+        parent_id,
+        name: name.into(),
+    }
+}
+fn listing(dir_id: u64) -> ReadDirRequest {
+    ReadDirRequest {
+        dir_id,
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn lazy_tree_and_negative_cache() {
+    let dir = tempfile::tempdir().unwrap();
+    let (master_addr, server) = registry().await;
+    let mut cfg = MetaStoreConfig {
+        data_dir: dir.path().into(),
+        listen_addr: "127.0.0.1:0".parse().unwrap(),
+        backend: MetaBackend::Memory,
+        master_addr,
+        ..Default::default()
+    };
+    cfg.raft.peers.insert(1, cfg.listen_addr);
+    let u = Arc::new(CountedUfs::default());
+    u.inner.put("a/b/f", b"data");
+    u.inner.put("a/z", b"z");
+    let factory: UfsFactory = {
+        let u = u.clone();
+        Arc::new(move |_| Ok(u.clone()))
+    };
+    let ttl = Duration::from_millis(300);
+    let h = start_with_options(
+        cfg.clone(),
+        factory.clone(),
+        ReadOptions {
+            negative_ttl: ttl,
+            listing_ttl: ttl,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let mut c = MetaServiceClient::connect(format!("http://{}", h.addr()))
+        .await
+        .unwrap();
+    let roots = c
+        .read_dir(listing(ROOT_INODE_ID))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(roots.entries[0].name, "models");
+    let root = roots.entries[0].inode_id;
+    let a = c
+        .lookup(lookup(root, "a"))
+        .await
+        .unwrap()
+        .into_inner()
+        .inode_id;
+    let children = c.read_dir(listing(a)).await.unwrap().into_inner();
+    assert_eq!(
+        children
+            .entries
+            .iter()
+            .map(|n| n.name.as_str())
+            .collect::<Vec<_>>(),
+        ["b", "z"]
+    );
+    let b = children.entries[0].inode_id;
+    let f = c.lookup(lookup(b, "f")).await.unwrap().into_inner();
+    assert_eq!((f.ufs_rel_path.as_str(), f.size), ("a/b/f", 4));
+    let counts = || (u.stats.load(Relaxed), u.lists.load(Relaxed));
+    assert_eq!(counts(), (2, 2));
+    assert_eq!(c.read_dir(listing(a)).await.unwrap().into_inner(), children);
+    assert_eq!(c.lookup(lookup(b, "f")).await.unwrap().into_inner(), f);
+    assert_eq!(counts(), (2, 2));
+    for _ in 0..2 {
+        assert_eq!(
+            c.lookup(lookup(b, "new")).await.unwrap_err().code(),
+            tonic::Code::NotFound
+        );
+    }
+    assert_eq!(counts(), (3, 3));
+    tokio::time::sleep(ttl).await;
+    assert_eq!(
+        c.lookup(lookup(b, "new")).await.unwrap_err().code(),
+        tonic::Code::NotFound
+    );
+    assert_eq!(counts(), (4, 4));
+    u.inner.put("a/b/new", b"!");
+    c.read_dir(listing(b)).await.unwrap();
+    c.lookup(lookup(b, "new")).await.unwrap();
+    c.read_dir(listing(a)).await.unwrap();
+    assert_eq!(counts(), (4, 6));
+    h.shutdown().await.unwrap();
+    let h = start_with_ufs_factory(cfg, factory).await.unwrap();
+    let mut c = MetaServiceClient::connect(format!("http://{}", h.addr()))
+        .await
+        .unwrap();
+    assert_eq!(c.lookup(lookup(b, "f")).await.unwrap().into_inner(), f);
+    assert_eq!(
+        c.get_attr(GetAttrRequest {
+            inode_id: f.inode_id
+        })
+        .await
+        .unwrap()
+        .into_inner(),
+        f
+    );
+    assert_eq!(counts(), (4, 6));
+    h.shutdown().await.unwrap();
+    server.abort();
+}
+
+#[tokio::test]
+async fn follower_reads_across_leader_crash() {
+    // Each voter owns its runtime. Dropping it stops gRPC, Raft, and disk tasks
+    // together without running the server's graceful shutdown sequence.
+    let (master_addr, server) = registry().await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = MetaStoreConfig {
+        master_addr,
+        backend: MetaBackend::Memory,
+        ..Default::default()
+    };
+    let sockets: Vec<_> = (0..6)
+        .map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap())
+        .collect();
+    let mut addrs = BTreeMap::new();
+    for id in 1..=3 {
+        cfg.raft
+            .peers
+            .insert(id, sockets[id as usize - 1].local_addr().unwrap());
+        addrs.insert(id, sockets[id as usize + 2].local_addr().unwrap());
+    }
+    drop(sockets);
+    let u = Arc::new(open_ufs::MockUfs::new());
+    u.put("f", b"old");
+    let mut nodes = Vec::new();
+    for id in 1..=3 {
+        cfg.listen_addr = addrs[&id];
+        cfg.raft.node_id = id;
+        cfg.data_dir = dir.path().join(id.to_string());
+        let config = cfg.clone();
+        let addr = config.listen_addr;
+        let options = ReadOptions {
+            peer_addrs: addrs.clone(),
+            ..Default::default()
+        };
+        let store = u.clone();
+        let (kill, stop) = oneshot::channel();
+        let (ready, started) = oneshot::channel();
+        let thread = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let _handle = rt.block_on(async {
+                let h = start_with_options(config, Arc::new(move |_| Ok(store.clone())), options)
+                    .await
+                    .unwrap();
+                ready.send(()).unwrap();
+                let _ = stop.await;
+                h
+            });
+            drop(rt);
+        });
+        started.await.unwrap();
+        let client = MetaServiceClient::connect(format!("http://{addr}"))
+            .await
+            .unwrap();
+        nodes.push((client, kill, thread));
+    }
+    for round in 0..2 {
+        let write = ImportRequest {
+            mount_id: 7,
+            ufs_rel_path: "f".into(),
+            recursive: false,
+        };
+        let leader = tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                for (i, (client, _, _)) in nodes.iter_mut().enumerate() {
+                    if client.import(write.clone()).await.is_ok() {
+                        return i;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let follower = (leader + 1) % nodes.len();
+        let c = &mut nodes[follower].0;
+        let root = c
+            .lookup(lookup(ROOT_INODE_ID, "models"))
+            .await
+            .unwrap()
+            .into_inner()
+            .inode_id;
+        let file = c.lookup(lookup(root, "f")).await.unwrap().into_inner();
+        assert_eq!(file.file_version, round + 1);
+        assert_eq!(
+            c.get_attr(GetAttrRequest {
+                inode_id: file.inode_id
+            })
+            .await
+            .unwrap()
+            .into_inner(),
+            file
+        );
+        assert_eq!(
+            c.read_dir(listing(root))
+                .await
+                .unwrap()
+                .into_inner()
+                .entries[0]
+                .inode_id,
+            file.inode_id
+        );
+        if round == 0 {
+            let (_, kill, thread) = nodes.remove(leader);
+            kill.send(()).unwrap();
+            thread.join().unwrap();
+            // Reuse a surviving channel across the election. Only temporary
+            // unavailability is permissible until its linearizable read succeeds.
+            let recovered = tokio::time::timeout(Duration::from_secs(15), async {
+                loop {
+                    match nodes[0]
+                        .0
+                        .get_attr(GetAttrRequest {
+                            inode_id: file.inode_id,
+                        })
+                        .await
+                    {
+                        Ok(reply) => break reply.into_inner(),
+                        Err(e) if e.code() == tonic::Code::Unavailable => {
+                            tokio::time::sleep(Duration::from_millis(20)).await;
+                        }
+                        Err(err) => panic!("committed inode unavailable: {err}"),
+                    }
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(recovered, file);
+            u.put("f", b"next version");
+        }
+    }
+    for (_, kill, thread) in nodes {
+        kill.send(()).unwrap();
+        thread.join().unwrap();
+    }
+    server.abort();
+}

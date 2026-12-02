@@ -1,16 +1,36 @@
 mod backend;
+mod lazy;
 mod machine;
 #[path = "../../master/src/raft.rs"]
 mod raft;
 mod service;
 mod tree;
 pub use service::UfsFactory;
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::net::SocketAddr;
+use std::time::Duration;
 
 use open_common::{Error, MetaStoreConfig, Result};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
+
+/// Local cache lifetimes and optional gRPC endpoints for Raft voters.
+/// By default each peer serves gRPC on its advertised Raft IP and Raft port minus one.
+pub struct ReadOptions {
+    pub negative_ttl: Duration,
+    pub listing_ttl: Duration,
+    pub peer_addrs: BTreeMap<u64, SocketAddr>,
+}
+impl Default for ReadOptions {
+    fn default() -> Self {
+        Self {
+            negative_ttl: Duration::from_secs(5),
+            listing_ttl: Duration::from_secs(60),
+            peer_addrs: BTreeMap::new(),
+        }
+    }
+}
 
 /// Handle to a running `open-metastore` server instance.
 pub struct MetaStoreHandle {
@@ -42,6 +62,14 @@ pub async fn start_with_ufs_factory(
     config: MetaStoreConfig,
     factory: UfsFactory,
 ) -> Result<MetaStoreHandle> {
+    start_with_options(config, factory, ReadOptions::default()).await
+}
+
+pub async fn start_with_options(
+    config: MetaStoreConfig,
+    factory: UfsFactory,
+    options: ReadOptions,
+) -> Result<MetaStoreHandle> {
     use open_proto::rpc::pb::{
         master::v1::mount_service_client::MountServiceClient,
         metastore::v1::meta_service_server::MetaServiceServer,
@@ -52,6 +80,31 @@ pub async fn start_with_ufs_factory(
         .map_err(|e| Error::InvalidArgument(e.to_string()))?
         .timeout(std::time::Duration::from_secs(5))
         .connect_lazy();
+    let mut peers = BTreeMap::new();
+    for (&id, raft_addr) in &config.raft.peers {
+        if id == config.raft.node_id {
+            continue;
+        }
+        let addr = options
+            .peer_addrs
+            .get(&id)
+            .copied()
+            .or_else(|| {
+                raft_addr
+                    .port()
+                    .checked_sub(1)
+                    .filter(|p| *p != 0)
+                    .map(|p| SocketAddr::new(raft_addr.ip(), p))
+            })
+            .ok_or_else(|| {
+                Error::InvalidArgument(format!("missing gRPC endpoint for voter {id}"))
+            })?;
+        let channel = tonic::transport::Endpoint::from_shared(format!("http://{addr}"))
+            .map_err(|e| Error::InvalidArgument(e.to_string()))?
+            .connect_timeout(Duration::from_secs(2))
+            .connect_lazy();
+        peers.insert(id, channel);
+    }
     let db = backend::Store::open(config.backend, &config.data_dir)?;
     let (node, transport) = raft::start(&config.raft, &config.data_dir, db.clone()).await?;
     let svc = service::Service {
@@ -59,6 +112,10 @@ pub async fn start_with_ufs_factory(
         db,
         master: MountServiceClient::new(master),
         factory,
+        peers,
+        negative_ttl: options.negative_ttl,
+        listing_ttl: options.listing_ttl,
+        listings: std::array::from_fn(|_| Default::default()),
         cache: Default::default(),
         locks: std::array::from_fn(|_| Default::default()),
     };
