@@ -1,0 +1,222 @@
+use crate::state::*;
+use open_common::{DEFAULT_BLOCK_SIZE, MasterConfig, MountConfig, UfsCredentials as Credentials};
+use open_consensus::{RaftNode, StateStore};
+use open_proto::rpc::pb::master::v1::*;
+use std::{
+    sync::Arc,
+    time::{SystemTime, UNIX_EPOCH},
+};
+use tonic::{Request, Response, Status};
+type Rpc<T> = Result<Response<T>, Status>;
+pub fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+fn credentials(c: Option<UfsCredentials>) -> Credentials {
+    match c.and_then(|c| c.kind) {
+        None => Credentials::Anonymous,
+        Some(ufs_credentials::Kind::Reference(r)) => Credentials::Reference(r),
+        Some(ufs_credentials::Kind::AccessKey(k)) => Credentials::AccessKey {
+            access_key_id: k.access_key_id,
+            secret_access_key: k.secret_access_key,
+        },
+    }
+}
+#[derive(Clone)]
+pub struct Service {
+    pub node: RaftNode,
+    pub store: StateStore<MasterApp>,
+    pub cfg: Arc<MasterConfig>,
+}
+impl Service {
+    pub async fn write(&self, c: Command) -> Result<Reply, Status> {
+        let bytes = bincode::serialize(&c).map_err(|e| Status::internal(e.to_string()))?;
+        let res = self
+            .node
+            .client_write(bytes)
+            .await
+            .map_err(|e| Status::unavailable(e.to_string()))?;
+        match bincode::deserialize(&res.data).map_err(|e| Status::internal(e.to_string()))? {
+            Reply::Missing => Err(Status::not_found("unknown mount or worker")),
+            Reply::Duplicate => Err(Status::already_exists("mount name in use")),
+            Reply::Exhausted => Err(Status::resource_exhausted("id space exhausted")),
+            r => Ok(r),
+        }
+    }
+    async fn read(&self) -> Result<(), Status> {
+        self.node
+            .ensure_linearizable()
+            .await
+            .map(|_| ())
+            .map_err(|e| Status::unavailable(e.to_string()))
+    }
+    fn view(&self, slot: Option<u64>, mount: u64) -> ClusterView {
+        self.store.inspect(|_, s| ClusterView {
+            slot_table: slot.is_none_or(|v| v < s.slot_version).then(|| SlotTable {
+                slot_count: s
+                    .slots
+                    .as_ref()
+                    .map_or(self.cfg.slot_count, |s| s.slot_count()),
+                version: s.slot_version,
+                full: true,
+                entries: s
+                    .slots
+                    .iter()
+                    .flat_map(|t| t.entries().iter().cloned().map(Into::into))
+                    .collect(),
+            }),
+            mounts: if mount < s.mount_rev {
+                s.mounts.values().cloned().map(Into::into).collect()
+            } else {
+                vec![]
+            },
+            mount_table_rev: s.mount_rev,
+            workers: s
+                .workers
+                .iter()
+                .map(|(&worker_id, w)| WorkerInfo {
+                    worker_id,
+                    control_addr: w.control.clone(),
+                    data_addr: w.data.clone(),
+                })
+                .collect(),
+            meta_routes: self
+                .cfg
+                .metastore_addrs
+                .first()
+                .map(|address| MetaRoute {
+                    inode_id_start: 1,
+                    inode_id_end: u64::MAX,
+                    address: address.clone(),
+                })
+                .into_iter()
+                .collect(),
+        })
+    }
+}
+#[tonic::async_trait]
+impl mount_service_server::MountService for Service {
+    async fn create_mount(&self, r: Request<CreateMountRequest>) -> Rpc<MountInfo> {
+        let r = r.into_inner();
+        if matches!(r.name.as_str(), "" | "." | "..") || r.name.contains(['/', '\0']) {
+            return Err(Status::invalid_argument("invalid mount name"));
+        }
+        let c = MountConfig {
+            endpoint: r.endpoint,
+            region: r.region,
+            bucket: r.bucket,
+            prefix: r.prefix,
+            credentials: credentials(r.credentials),
+            block_size: if r.block_size == 0 {
+                DEFAULT_BLOCK_SIZE
+            } else {
+                r.block_size
+            },
+        };
+        c.validate()
+            .map_err(|e| Status::invalid_argument(e.to_string()))?;
+        let Reply::Mount(m) = self.write(Command::Create(r.name, c)).await? else {
+            unreachable!()
+        };
+        Ok(Response::new(m.into()))
+    }
+    async fn delete_mount(&self, r: Request<DeleteMountRequest>) -> Rpc<DeleteMountResponse> {
+        self.write(Command::Remove(r.into_inner().mount_id)).await?;
+        Ok(Response::new(DeleteMountResponse {}))
+    }
+    async fn list_mounts(&self, _: Request<ListMountsRequest>) -> Rpc<ListMountsResponse> {
+        self.read().await?;
+        Ok(Response::new(ListMountsResponse {
+            mounts: self
+                .store
+                .inspect(|_, s| s.mounts.values().cloned().map(Into::into).collect()),
+        }))
+    }
+    async fn update_mount_credentials(
+        &self,
+        r: Request<UpdateMountCredentialsRequest>,
+    ) -> Rpc<MountInfo> {
+        let r = r.into_inner();
+        let Reply::Mount(m) = self
+            .write(Command::Rotate(r.mount_id, credentials(r.credentials)))
+            .await?
+        else {
+            unreachable!()
+        };
+        Ok(Response::new(m.into()))
+    }
+}
+#[tonic::async_trait]
+impl cluster_service_server::ClusterService for Service {
+    async fn register_worker(
+        &self,
+        r: Request<RegisterWorkerRequest>,
+    ) -> Rpc<RegisterWorkerResponse> {
+        let r = r.into_inner();
+        let w = Worker {
+            control: r.control_addr,
+            data: r.data_addr,
+            disks: r
+                .disks
+                .into_iter()
+                .map(|d| (d.disk_id, d.path, d.capacity_bytes))
+                .collect(),
+            seen: now(),
+            status: vec![],
+        };
+        let Reply::Id(id) = self
+            .write(Command::Register(
+                r.worker_id,
+                w,
+                self.cfg.slot_count,
+                self.cfg.replication_factor,
+            ))
+            .await?
+        else {
+            unreachable!()
+        };
+        Ok(Response::new(RegisterWorkerResponse {
+            worker_id: id,
+            view: Some(self.view(None, 0)),
+        }))
+    }
+    async fn heartbeat(&self, r: Request<HeartbeatRequest>) -> Rpc<ClusterView> {
+        let r = r.into_inner();
+        self.write(Command::Heartbeat(
+            r.worker_id,
+            now(),
+            r.disks
+                .into_iter()
+                .map(|d| (d.disk_id, d.used_bytes, d.error))
+                .collect(),
+        ))
+        .await?;
+        Ok(Response::new(self.view(
+            Some(r.known_slot_table_version),
+            r.known_mount_table_rev,
+        )))
+    }
+    async fn get_topology(&self, _: Request<GetTopologyRequest>) -> Rpc<GetTopologyResponse> {
+        self.read().await?;
+        let v = self.view(None, u64::MAX);
+        Ok(Response::new(GetTopologyResponse {
+            slot_table: v.slot_table,
+            workers: v.workers,
+            meta_routes: v.meta_routes,
+        }))
+    }
+}
+#[tonic::async_trait]
+impl job_service_server::JobService for Service {
+    async fn submit_job(&self, _: Request<SubmitJobRequest>) -> Rpc<JobInfo> {
+        Err(Status::unimplemented("jobs arrive in M2"))
+    }
+    async fn get_job_status(&self, _: Request<GetJobStatusRequest>) -> Rpc<JobInfo> {
+        Err(Status::unimplemented("jobs arrive in M2"))
+    }
+    async fn cancel_job(&self, _: Request<CancelJobRequest>) -> Rpc<CancelJobResponse> {
+        Err(Status::unimplemented("jobs arrive in M2"))
+    }
+}
