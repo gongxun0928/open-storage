@@ -41,16 +41,21 @@ bincode = "1"
 bytes = "1"
 clap = { version = "4", features = ["derive"] }
 crc32fast = "1"
+foyer = "0.22"
 fuser = "0.15"
 futures = "0.3"
 opendal = { version = "0.51", features = ["services-s3", "services-memory", "services-fs"] }
 openraft = { version = "0.9", features = ["serde", "storage-v2"] }
+parking_lot = "0.12"
 prost = "0.13"
+rocksdb = { version = "0.25", default-features = false, features = ["lz4", "bindgen-runtime"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tempfile = "3"
 thiserror = "2"
 tokio = { version = "1", features = ["full"] }
+tokio-stream = "0.1"
+toml = "0.8"
 tonic = "0.12"
 tonic-build = "0.12"
 tracing = "0.1"

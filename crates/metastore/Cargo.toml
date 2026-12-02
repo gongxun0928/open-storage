@@ -5,9 +5,20 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+async-trait.workspace = true
+bincode.workspace = true
+futures.workspace = true
 open-common.workspace = true
 open-consensus.workspace = true
 open-proto.workspace = true
 open-ufs.workspace = true
+parking_lot.workspace = true
+rocksdb.workspace = true
+serde.workspace = true
 tokio.workspace = true
+tokio-stream.workspace = true
+tonic.workspace = true
 tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

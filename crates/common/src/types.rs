@@ -12,6 +12,7 @@ pub type WorkerId = u64;
 pub type DiskId = [u8; 16];
 pub type JobId = u64;
 
+pub const ROOT_INODE_ID: InodeId = 1;
 pub const DEFAULT_SLOT_COUNT: u32 = 4096;
 pub const MIN_BLOCK_SIZE: u32 = 64 * 1024;
 pub const DEFAULT_BLOCK_SIZE: u32 = 4 * 1024 * 1024;

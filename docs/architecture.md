@@ -174,3 +174,10 @@ M0 冻结 3 份 `.proto` 文件（package 分别为 `open.master.v1`、`open.met
 | `open-fuse` | `open-common`, `open-client` | **零 RocksDB** |
 | `open-s3-gateway` | `open-common`, `open-client` | **零 RocksDB** |
 | `open-store` (`crates/bin`) | 按 Cargo feature 装配 | CI 必须分别验证 `master`/`worker`/`client`/`fuse`/`s3-gateway` 独立 feature 闭包 **零 `rocksdb`、全仓零 `mysql`/`postgres`/`sqlite`/`sqlx`** |
+
+---
+
+## 9. M1 目录树与服务入口约定
+
+- **根目录与挂载路径约定**：根目录固定为 `ROOT_INODE_ID = 1`（`parent_id = 0`）。每个名为 `mount.name` 的挂载点对应根目录下的子目录 `/<mount.name>`；`Import(mount_id, ufs_rel_path, recursive)` 将对象路径挂载至 `/<mount.name>/<ufs_rel_path>`。
+- **服务启动入口**：`open_master::start/serve`、`open_metastore::start/serve`、`open_worker::start/serve` 分别返回对应 `Handle`（暴露绑定地址与 `shutdown()`），供 `open-store` CLI 的单角色及 `all-in-one` 启动复用。

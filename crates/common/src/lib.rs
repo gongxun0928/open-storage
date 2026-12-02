@@ -13,6 +13,6 @@ pub use slot::{
 };
 pub use types::{
     BlockIdx, BlockKey, DEFAULT_BLOCK_SIZE, DEFAULT_SLOT_COUNT, DiskId, FileVersion, InodeId,
-    JobId, MAX_BLOCK_SIZE, MIN_BLOCK_SIZE, MountId, MountRev, SlotId, WorkerId, block_len,
-    validate_block_size,
+    JobId, MAX_BLOCK_SIZE, MIN_BLOCK_SIZE, MountId, MountRev, ROOT_INODE_ID, SlotId, WorkerId,
+    block_len, validate_block_size,
 };

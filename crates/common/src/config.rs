@@ -96,6 +96,8 @@ pub struct MasterConfig {
     pub replication_factor: usize,
     /// A worker leaves the cluster view after missing heartbeats for this long.
     pub worker_timeout_ms: u64,
+    /// MetaStore gRPC addresses advertised in `MetaRoute` (M1 single-shard uses the first).
+    pub metastore_addrs: Vec<String>,
 }
 
 impl Default for MasterConfig {
@@ -110,6 +112,7 @@ impl Default for MasterConfig {
             slot_count: DEFAULT_SLOT_COUNT,
             replication_factor: 1,
             worker_timeout_ms: 30_000,
+            metastore_addrs: vec!["http://127.0.0.1:9100".into()],
         }
     }
 }

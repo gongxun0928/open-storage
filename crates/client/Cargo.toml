@@ -5,8 +5,13 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+async-trait.workspace = true
+bytes.workspace = true
+futures.workspace = true
 open-common.workspace = true
 open-proto.workspace = true
 open-ufs.workspace = true
+parking_lot.workspace = true
 tokio.workspace = true
+tonic.workspace = true
 tracing.workspace = true
