@@ -20,10 +20,22 @@ use crate::cli::MetastoreArgs;
 #[cfg(feature = "role-worker")]
 use crate::cli::WorkerArgs;
 
-/// Waits for Ctrl-C. From then on a second Ctrl-C ends the process at once,
-/// should the graceful shutdown hang.
+/// Waits for SIGINT (Ctrl-C) or SIGTERM so daemons flush state cleanly on `kill`.
+/// A second Ctrl-C ends the process at once if graceful shutdown hangs.
 async fn first_ctrl_c() {
-    tokio::signal::ctrl_c().await.expect("listening for Ctrl-C");
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut sigterm = signal(SignalKind::terminate()).expect("listening for SIGTERM");
+        tokio::select! {
+            res = tokio::signal::ctrl_c() => { res.expect("listening for Ctrl-C"); }
+            _ = sigterm.recv() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        tokio::signal::ctrl_c().await.expect("listening for Ctrl-C");
+    }
     tokio::spawn(async {
         tokio::signal::ctrl_c().await.expect("listening for Ctrl-C");
         std::process::exit(130);

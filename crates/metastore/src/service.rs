@@ -10,7 +10,6 @@ use std::{
     collections::{HashMap, hash_map::DefaultHasher},
     hash::{Hash, Hasher},
     sync::Arc,
-    time::{Duration, Instant},
 };
 use tokio::sync::Mutex;
 use tonic::{Request, Response, Status, transport::Channel};
@@ -50,7 +49,6 @@ fn internal(e: impl std::fmt::Display) -> Status {
 type Rpc<T> = Result<Response<T>, Status>;
 #[derive(Default)]
 pub struct Cache {
-    updated: Option<Instant>,
     mounts: HashMap<u32, master::MountInfo>,
     stores: HashMap<u32, Arc<dyn ObjectStore>>,
 }
@@ -63,27 +61,25 @@ pub struct Service {
     pub locks: [Mutex<()>; 128],
 }
 impl Service {
-    async fn registry(&self, id: u32) -> Result<tokio::sync::MutexGuard<'_, Cache>, Status> {
+    async fn sync_mounts(&self) -> Result<tokio::sync::MutexGuard<'_, Cache>, Status> {
         let mut c = self.cache.lock().await;
-        if c.updated
-            .is_none_or(|t| t.elapsed() >= Duration::from_secs(1))
-            || !c.mounts.contains_key(&id)
-        {
-            let mounts: HashMap<_, _> = self
-                .master
-                .clone()
-                .list_mounts(master::ListMountsRequest {})
-                .await?
-                .into_inner()
-                .mounts
-                .into_iter()
-                .map(|m| (m.mount_id, m))
-                .collect();
-            let old = std::mem::replace(&mut c.mounts, mounts.clone());
-            c.stores
-                .retain(|id, _| mounts.get(id).is_some_and(|m| old.get(id) == Some(m)));
-            c.updated = Some(Instant::now());
-        }
+        let mounts: HashMap<_, _> = self
+            .master
+            .clone()
+            .list_mounts(master::ListMountsRequest {})
+            .await?
+            .into_inner()
+            .mounts
+            .into_iter()
+            .map(|m| (m.mount_id, m))
+            .collect();
+        let old = std::mem::replace(&mut c.mounts, mounts.clone());
+        c.stores
+            .retain(|id, _| mounts.get(id).is_some_and(|m| old.get(id) == Some(m)));
+        Ok(c)
+    }
+    async fn registry(&self, id: u32) -> Result<tokio::sync::MutexGuard<'_, Cache>, Status> {
+        let c = self.sync_mounts().await?;
         if !c.mounts.contains_key(&id) {
             return Err(Status::not_found("mount missing"));
         }
@@ -120,7 +116,7 @@ impl Service {
     }
     async fn attr(&self, n: Inode) -> Result<InodeAttr, Status> {
         let mut a: InodeAttr = n.into();
-        if a.file_version != 0 {
+        if a.mount_id != 0 {
             a.mount_rev = self.registry(a.mount_id).await?.mounts[&a.mount_id].mount_rev;
         }
         Ok(a)
@@ -210,9 +206,17 @@ impl meta_service_server::MetaService for Service {
     async fn read_dir(&self, r: Request<ReadDirRequest>) -> Rpc<ReadDirResponse> {
         self.read().await?;
         let r = r.into_inner();
-        if self.inode(r.dir_id).map_err(status)?.version != 0 {
+        let dir = self.inode(r.dir_id).map_err(status)?;
+        if dir.version != 0 {
             return Err(Status::failed_precondition("not a directory"));
         }
+        let live_mounts = if dir.mount != 0 {
+            let _ = self.registry(dir.mount).await?;
+            None
+        } else {
+            let c = self.sync_mounts().await?;
+            Some(c.mounts.keys().copied().collect::<std::collections::HashSet<_>>())
+        };
         let limit = if r.limit == 0 {
             256
         } else {
@@ -233,6 +237,12 @@ impl meta_service_server::MetaService for Service {
             let n: Inode = fetch(db.as_ref(), &inode_key(id))
                 .map_err(internal)?
                 .ok_or_else(|| Status::internal("dangling dirent"))?;
+            if let Some(ref live) = live_mounts
+                && n.mount != 0
+                && !live.contains(&n.mount)
+            {
+                continue;
+            }
             entries.push(DirEntry {
                 inode_id: id,
                 kind: n.kind() as i32,

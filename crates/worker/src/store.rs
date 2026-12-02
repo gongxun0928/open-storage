@@ -112,10 +112,11 @@ impl Disk {
         let (id, lock) = identity(&config.path)?;
         let capacity = usize::try_from(config.capacity_bytes)
             .map_err(|e| Error::InvalidArgument(e.to_string()))?;
-        let block_size = (capacity / 4).min(128 << 20) & !4095;
-        if block_size < 16384 {
+        let block_size = (capacity / 16).clamp(64 << 10, 64 << 20) & !4095;
+        if block_size < 16384 || capacity < block_size * 4 {
             return Err(Error::InvalidArgument("cache device too small".into()));
         }
+        let buffer_pool_size = (block_size * 2).min(capacity / 4).max(block_size);
         let device = FsDeviceBuilder::new(config.path.join("cache"))
             .with_capacity(capacity)
             .build()
@@ -129,7 +130,7 @@ impl Disk {
             .with_engine_config(
                 BlockEngineConfig::new(device)
                     .with_block_size(block_size)
-                    .with_buffer_pool_size(block_size)
+                    .with_buffer_pool_size(buffer_pool_size)
                     .with_tombstone_log(true),
             )
             .build()
