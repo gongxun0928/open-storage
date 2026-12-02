@@ -1,0 +1,404 @@
+use super::*;
+use futures::{
+    FutureExt,
+    future::{BoxFuture, Shared},
+};
+use open_common::Error;
+use open_ufs::ObjectStore;
+use parking_lot::Mutex;
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc, Weak,
+        atomic::{AtomicU64, Ordering},
+    },
+};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+
+pub struct UfsSource(Arc<dyn ObjectStore>);
+impl UfsSource {
+    pub fn new(store: Arc<dyn ObjectStore>) -> Self {
+        Self(store)
+    }
+}
+#[async_trait]
+impl FetchSource for UfsSource {
+    async fn file_size(&self, meta: &FetchBlockMeta) -> Result<u64> {
+        let obj = self.0.stat(&meta.ufs_rel_path).await?;
+        if obj.etag != meta.etag {
+            return Err(Error::StaleVersion(meta.ufs_rel_path.clone()));
+        }
+        Ok(obj.size)
+    }
+
+    async fn fetch(&self, meta: &FetchBlockMeta) -> Result<Bytes> {
+        let len = meta.expected_block_len()?;
+        if meta.etag.is_empty() {
+            return Err(Error::InvalidArgument("missing If-Match ETag".into()));
+        }
+        let offset = u64::from(meta.block_size) * u64::from(meta.key.block_idx);
+        let data = self
+            .0
+            .range_read(&meta.ufs_rel_path, offset, len.into(), &meta.etag)
+            .await?;
+        check_len(data, len)
+    }
+}
+
+fn check_len(data: Bytes, len: u32) -> Result<Bytes> {
+    if data.len() != len as usize {
+        return Err(Error::Protocol(format!(
+            "expected {len} bytes, received {}",
+            data.len()
+        )));
+    }
+    Ok(data)
+}
+
+type Key = (BlockKey, FetchPolicy);
+type Flights = Mutex<HashMap<Key, Weak<Flight>>>;
+struct Flight {
+    key: Key,
+    flights: Arc<Flights>,
+    read: Shared<BoxFuture<'static, std::result::Result<Bytes, Arc<Error>>>>,
+}
+impl Flight {
+    fn unregister(&self) {
+        let mut flights = self.flights.lock();
+        if flights
+            .get(&self.key)
+            .is_some_and(|f| std::ptr::eq(f.as_ptr(), self))
+        {
+            flights.remove(&self.key);
+        }
+    }
+}
+
+impl Drop for Flight {
+    fn drop(&mut self) {
+        self.unregister();
+    }
+}
+
+// Cache residency is accounted by LocalBlockStore. Only the subscriber's
+// reference keeps a flight permit, including while TCP sends a slow response.
+struct BudgetedBlock {
+    data: Bytes,
+    _permit: OwnedSemaphorePermit,
+}
+impl AsRef<[u8]> for BudgetedBlock {
+    fn as_ref(&self) -> &[u8] {
+        &self.data
+    }
+}
+
+#[derive(Clone)]
+pub struct P0FetchEngine {
+    local: Arc<dyn LocalBlockStore>,
+    source: Arc<dyn FetchSource>,
+    flights: Arc<Flights>,
+    budget: Arc<Semaphore>,
+    limit: usize,
+    failed: Arc<AtomicU64>,
+}
+impl P0FetchEngine {
+    pub fn new(
+        local: Arc<dyn LocalBlockStore>,
+        source: Arc<dyn FetchSource>,
+        max_inflight_bytes: usize,
+    ) -> Self {
+        let limit = max_inflight_bytes.min(Semaphore::MAX_PERMITS);
+        Self {
+            local,
+            source,
+            flights: Arc::default(),
+            budget: Arc::new(Semaphore::new(limit)),
+            limit,
+            failed: Arc::default(),
+        }
+    }
+
+    pub fn cache_write_failed(&self) -> u64 {
+        self.failed.load(Ordering::Relaxed)
+    }
+
+    /// The wire protocol omits file size. Resolve it once, only on a shared miss.
+    pub async fn fetch_without_file_size(&self, req: FetchRequest) -> Result<Bytes> {
+        self.read(req, true).await
+    }
+
+    async fn read(&self, req: FetchRequest, resolve_size: bool) -> Result<Bytes> {
+        if let Some(data) = self.local.get(&req.meta.key).await? {
+            return Ok(data);
+        }
+        if req.policy == FetchPolicy::LocalOnly {
+            return Err(Error::NotFound("uncached block".into()));
+        }
+        let key = (req.meta.key, req.policy);
+        let flight = {
+            let mut flights = self.flights.lock();
+            if let Some(existing) = flights.get(&key).and_then(Weak::upgrade) {
+                existing
+            } else {
+                let engine = self.clone();
+                let read =
+                    async move { engine.fill(req.meta, resolve_size).await.map_err(Arc::new) };
+                let flight = Arc::new(Flight {
+                    key: key.clone(),
+                    flights: self.flights.clone(),
+                    read: read.boxed().shared(),
+                });
+                flights.insert(key, Arc::downgrade(&flight));
+                flight
+            }
+        };
+        let result = flight.read.clone().await;
+        flight.unregister();
+        result.map_err(|e| copy_error(&e))
+    }
+
+    async fn fill(&self, mut meta: FetchBlockMeta, resolve_size: bool) -> Result<Bytes> {
+        // Another flight can finish between the first lookup and registration.
+        if let Some(data) = self.local.get(&meta.key).await? {
+            return Ok(data);
+        }
+        if resolve_size {
+            meta.file_size = self.source.file_size(&meta).await?;
+        }
+        let len = meta.expected_block_len()?;
+        if len as usize > self.limit {
+            return Err(Error::InvalidArgument(
+                "block exceeds in-flight byte budget".into(),
+            ));
+        }
+        let permit = self
+            .budget
+            .clone()
+            .acquire_many_owned(len)
+            .await
+            .expect("private semaphore stays open");
+        let data = check_len(self.source.fetch(&meta).await?, len)?;
+        if let Err(error) = self.local.put(meta.key, data.clone()).await {
+            self.failed.fetch_add(1, Ordering::Relaxed);
+            tracing::warn!(%error, key=?meta.key,"cache write failed");
+        }
+        Ok(Bytes::from_owner(BudgetedBlock {
+            data,
+            _permit: permit,
+        }))
+    }
+}
+
+#[async_trait]
+impl FetchEngine for P0FetchEngine {
+    async fn fetch(&self, req: FetchRequest) -> Result<Option<Bytes>> {
+        self.read(req, false).await.map(Some)
+    }
+}
+
+fn copy_error(e: &Error) -> Error {
+    use Error::*;
+    match e {
+        InvalidArgument(s) => InvalidArgument(s.clone()),
+        NotFound(s) => NotFound(s.clone()),
+        OutOfRange(s) => OutOfRange(s.clone()),
+        StaleVersion(s) => StaleVersion(s.clone()),
+        InvalidMount(s) => InvalidMount(s.clone()),
+        Unsupported(s) => Unsupported(s.clone()),
+        Cancelled(s) => Cancelled(s.clone()),
+        Protocol(s) => Protocol(s.clone()),
+        Consensus(s) => Consensus(s.clone()),
+        Internal(s) => Internal(s.clone()),
+        Io(e) => Io(std::io::Error::new(e.kind(), e.to_string())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures::poll;
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+    #[derive(Default)]
+    struct Store {
+        blocks: Mutex<HashMap<BlockKey, Bytes>>,
+        full: AtomicBool,
+    }
+    #[async_trait]
+    impl LocalBlockStore for Store {
+        async fn get(&self, k: &BlockKey) -> Result<Option<Bytes>> {
+            Ok(self.blocks.lock().get(k).cloned())
+        }
+        async fn put(&self, k: BlockKey, v: Bytes) -> Result<()> {
+            if self.full.load(Ordering::Relaxed) {
+                return Err(std::io::Error::other("disk full").into());
+            }
+            self.blocks.lock().insert(k, v);
+            Ok(())
+        }
+        async fn remove(&self, k: &BlockKey) -> Result<()> {
+            self.blocks.lock().remove(k);
+            Ok(())
+        }
+        async fn contains(&self, k: &BlockKey) -> bool {
+            self.blocks.lock().contains_key(k)
+        }
+    }
+    struct Source {
+        calls: AtomicUsize,
+        gate: Semaphore,
+        active: AtomicUsize,
+    }
+    struct Active<'a>(&'a AtomicUsize);
+    impl Drop for Active<'_> {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+    #[async_trait]
+    impl FetchSource for Source {
+        async fn fetch(&self, m: &FetchBlockMeta) -> Result<Bytes> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            self.active.fetch_add(1, Ordering::Relaxed);
+            let _active = Active(&self.active);
+            self.gate.acquire().await.unwrap().forget();
+            match m.etag.as_str() {
+                "old" => Err(Error::StaleVersion(m.etag.clone())),
+                "short" => Ok(Bytes::from_static(b"x")),
+                _ => Ok(Bytes::from_static(b"xyz")),
+            }
+        }
+    }
+    fn setup() -> (P0FetchEngine, Arc<Store>, Arc<Source>) {
+        let store = Arc::new(Store::default());
+        let src = Arc::new(Source {
+            calls: 0.into(),
+            gate: Semaphore::new(0),
+            active: 0.into(),
+        });
+        (
+            P0FetchEngine::new(store.clone(), src.clone(), 3),
+            store,
+            src,
+        )
+    }
+    fn request(id: u64) -> FetchRequest {
+        FetchRequest {
+            meta: FetchBlockMeta {
+                key: BlockKey::new(id, 1, 0),
+                mount_id: 1,
+                mount_rev: 1,
+                block_size: 65536,
+                file_size: 3,
+                etag: "ok".into(),
+                ufs_rel_path: "x".into(),
+            },
+            priority: FetchPriority::Foreground,
+            policy: FetchPolicy::UfsOnly,
+        }
+    }
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn late_subscribers_share_read_and_first_can_cancel() {
+        let (engine, _, src) = setup();
+        let mut waiters = Vec::new();
+        let (ready, mut joined) = tokio::sync::mpsc::unbounded_channel();
+        for i in 0..64 {
+            let engine = engine.clone();
+            let ready = ready.clone();
+            waiters.push(tokio::spawn(async move {
+                let mut f = engine.fetch(request(1));
+                assert!(poll!(&mut f).is_pending());
+                ready.send(()).unwrap();
+                f.await.unwrap().unwrap()
+            }));
+            // Start the followers after the first reader is inside the source.
+            if i == 0 {
+                joined.recv().await.unwrap();
+            }
+        }
+        for _ in 1..64 {
+            joined.recv().await.unwrap();
+        }
+        let first = waiters.remove(0);
+        first.abort();
+        assert!(first.await.unwrap_err().is_cancelled());
+        assert_eq!(src.calls.load(Ordering::Relaxed), 1);
+        let mut local = request(1);
+        local.policy = FetchPolicy::LocalOnly;
+        assert!(matches!(engine.fetch(local).await, Err(Error::NotFound(_))));
+        src.gate.add_permits(1);
+        for task in waiters {
+            assert_eq!(task.await.unwrap(), &b"xyz"[..]);
+        }
+        assert_eq!(
+            engine.fetch(request(1)).await.unwrap().unwrap(),
+            &b"xyz"[..]
+        );
+        assert_eq!(src.calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn ufs_source_reads_conditional_tail() {
+        let ufs = Arc::new(open_ufs::MockUfs::new());
+        let mut meta = request(1).meta;
+        let mut data = vec![0; 65536];
+        data.extend_from_slice(b"tail");
+        meta.key.block_idx = 1;
+        meta.file_size = data.len() as u64;
+        meta.etag = ufs.put(&meta.ufs_rel_path, data);
+        let source = UfsSource::new(ufs.clone());
+        assert_eq!(source.fetch(&meta).await.unwrap(), &b"tail"[..]);
+        ufs.put(&meta.ufs_rel_path, vec![1; 65540]);
+        assert!(matches!(
+            source.fetch(&meta).await,
+            Err(Error::StaleVersion(_))
+        ));
+    }
+    #[tokio::test]
+    async fn last_cancellation_releases_upstream_and_budget() {
+        let (engine, store, src) = setup();
+        let mut a = engine.fetch(request(2));
+        let mut b = engine.fetch(request(2));
+        assert!(poll!(&mut a).is_pending() && poll!(&mut b).is_pending());
+        assert_eq!(src.active.load(Ordering::Relaxed), 1);
+        drop(a);
+        drop(b);
+        assert_eq!(src.active.load(Ordering::Relaxed), 0);
+        assert!(store.blocks.lock().is_empty());
+        assert!(engine.flights.lock().is_empty());
+        assert_eq!(engine.budget.available_permits(), 3);
+    }
+    #[tokio::test]
+    async fn slow_reader_holds_budget_and_full_disk_is_nonfatal() {
+        let (engine, store, src) = setup();
+        store.full.store(true, Ordering::Relaxed);
+        src.gate.add_permits(2);
+        let first = engine.fetch(request(1)).await.unwrap().unwrap();
+        let mut second = engine.fetch(request(2));
+        assert!(poll!(&mut second).is_pending());
+        assert_eq!(src.calls.load(Ordering::Relaxed), 1);
+        drop(first);
+        assert_eq!(second.await.unwrap().unwrap(), &b"xyz"[..]);
+        assert_eq!(engine.cache_write_failed(), 2);
+    }
+    #[tokio::test]
+    async fn shared_errors_never_commit() {
+        for tag in ["old", "short"] {
+            let (engine, store, src) = setup();
+            let mut r = request(1);
+            r.meta.etag = tag.into();
+            let mut a = engine.fetch(r.clone());
+            let mut b = engine.fetch(r);
+            assert!(poll!(&mut a).is_pending() && poll!(&mut b).is_pending());
+            src.gate.add_permits(1);
+            for error in [a.await.unwrap_err(), b.await.unwrap_err()] {
+                assert!(matches!(
+                    (tag, error),
+                    ("old", Error::StaleVersion(_)) | ("short", Error::Protocol(_))
+                ));
+            }
+            assert!(store.blocks.lock().is_empty());
+            assert_eq!(src.calls.load(Ordering::Relaxed), 1);
+        }
+    }
+}

@@ -1,5 +1,22 @@
+mod control;
+mod data;
+mod mounts;
+mod store;
+use mounts::Mounts;
+pub use mounts::UfsFactory;
+use open_fetch::P0FetchEngine;
+use open_proto::rpc::pb::{
+    master::v1::{
+        HeartbeatRequest, RegisterWorkerRequest, cluster_service_client::ClusterServiceClient,
+    },
+    worker::v1::worker_control_service_server::WorkerControlServiceServer,
+};
 use std::future::Future;
 use std::net::SocketAddr;
+use std::{sync::Arc, time::Duration};
+pub use store::ShardedFoyerStore;
+use tokio::net::TcpListener;
+use tokio_stream::wrappers::TcpListenerStream;
 
 use open_common::{Error, Result, WorkerConfig};
 use tokio::sync::oneshot;
@@ -33,8 +50,114 @@ impl WorkerHandle {
 }
 
 /// Start an `open-worker` server in the background and return its bound addresses and handle.
-pub async fn start(_config: WorkerConfig) -> Result<WorkerHandle> {
-    Err(Error::Unsupported("open-worker not yet implemented".into()))
+pub async fn start(config: WorkerConfig) -> Result<WorkerHandle> {
+    start_with_ufs_factory(config, Arc::new(mounts::s3)).await
+}
+
+pub async fn start_with_ufs_factory(
+    config: WorkerConfig,
+    factory: UfsFactory,
+) -> Result<WorkerHandle> {
+    if config.heartbeat_interval_ms == 0 {
+        return Err(Error::InvalidArgument("zero heartbeat interval".into()));
+    }
+    let data = TcpListener::bind(config.data_addr).await?;
+    let control = TcpListener::bind(config.control_addr).await?;
+    let data_addr = data.local_addr()?;
+    let control_addr = control.local_addr()?;
+    let mut master = ClusterServiceClient::connect(config.master_addr.clone())
+        .await
+        .map_err(|e| Error::Internal(e.to_string()))?;
+    let store = Arc::new(ShardedFoyerStore::open(&config.disks).await?);
+    let register = RegisterWorkerRequest {
+        worker_id: 0,
+        data_addr: data_addr.to_string(),
+        control_addr: control_addr.to_string(),
+        disks: store.info(),
+    };
+    let registration = master
+        .register_worker(register.clone())
+        .await
+        .map_err(|e| Error::Internal(e.to_string()))?
+        .into_inner();
+    let mounts = Arc::new(Mounts::new(factory));
+    let mut revision = 0;
+    if let Some(view) = registration.view {
+        revision = view.mount_table_rev;
+        mounts.replace(view);
+    }
+    let engine = P0FetchEngine::new(store.clone(), mounts.clone(), 256 << 20);
+    let (tx, rx) = oneshot::channel();
+    let task = tokio::spawn(async move {
+        let control_service = WorkerControlServiceServer::new(control::Control(store.clone()));
+        let heartbeat = async {
+            let mut id = registration.worker_id;
+            loop {
+                tokio::time::sleep(Duration::from_millis(config.heartbeat_interval_ms)).await;
+                store.check_health().await;
+                let request = HeartbeatRequest {
+                    worker_id: id,
+                    disks: store.status(),
+                    known_mount_table_rev: revision,
+                    known_slot_table_version: 0,
+                };
+                match master.heartbeat(request).await {
+                    Ok(r) => {
+                        let view = r.into_inner();
+                        if view.mount_table_rev != revision {
+                            revision = view.mount_table_rev;
+                            mounts.replace(view);
+                        }
+                    }
+                    Err(s) if s.code() == tonic::Code::NotFound => {
+                        let mut request = register.clone();
+                        request.worker_id = id;
+                        match master.register_worker(request).await {
+                            Ok(r) => {
+                                let r = r.into_inner();
+                                id = r.worker_id;
+                                if let Some(view) = r.view {
+                                    revision = view.mount_table_rev;
+                                    mounts.replace(view);
+                                }
+                            }
+                            Err(error) => tracing::warn!(%error,"worker registration failed"),
+                        }
+                    }
+                    Err(error) => tracing::warn!(%error,"worker heartbeat failed"),
+                }
+            }
+        };
+        let (stop_control, stopped) = oneshot::channel();
+        let grpc = tonic::transport::Server::builder()
+            .add_service(control_service)
+            .serve_with_incoming_shutdown(TcpListenerStream::new(control), async {
+                let _ = stopped.await;
+            });
+        tokio::pin!(grpc);
+        let mut connections = tokio::task::JoinSet::new();
+        let result = tokio::select! {
+            _ = rx => Ok(()),
+            r = data::serve(data, mounts.clone(), engine, &mut connections) => r,
+            r = &mut grpc => {
+                connections.shutdown().await;
+                store.close().await?;
+                return r.map_err(|e| Error::Internal(e.to_string()));
+            }
+            _ = heartbeat => Ok(())
+        };
+        connections.shutdown().await;
+        let _ = stop_control.send(());
+        let grpc_result = grpc.await.map_err(|e| Error::Internal(e.to_string()));
+        store.close().await?;
+        result.and(grpc_result)
+    });
+    Ok(WorkerHandle {
+        data_addr,
+        control_addr,
+        shutdown_tx: Some(tx),
+        task,
+    })
 }
 
 /// Run an `open-worker` server until `shutdown` resolves.

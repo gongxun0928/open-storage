@@ -1,4 +1,7 @@
 //! Contracts shared by foreground readers, the readahead queue and background jobs.
+mod engine;
+pub use engine::{P0FetchEngine, UfsSource};
+
 use async_trait::async_trait;
 use bytes::Bytes;
 use open_common::{BlockKey, MountId, MountRev, Result};
@@ -15,6 +18,10 @@ pub struct FetchBlockMeta {
 }
 
 impl FetchBlockMeta {
+    pub fn expected_block_len(&self) -> Result<u32> {
+        self.logical_len()
+    }
+
     pub fn logical_len(&self) -> Result<u32> {
         open_common::block_len(self.file_size, self.block_size, self.key.block_idx)
     }
@@ -36,6 +43,12 @@ pub trait PeerBlockReader: Send + Sync {
 }
 #[async_trait]
 pub trait FetchSource: Send + Sync {
+    /// Resolve the object size for version-1 wire requests, which omit it.
+    async fn file_size(&self, _meta: &FetchBlockMeta) -> Result<u64> {
+        Err(open_common::Error::Unsupported(
+            "source lacks object metadata".into(),
+        ))
+    }
     async fn fetch(&self, meta: &FetchBlockMeta) -> Result<Bytes>;
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -44,7 +57,7 @@ pub enum FetchPriority {
     Readahead,
     Background,
 }
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Hash, PartialEq, Eq)]
 pub enum FetchPolicy {
     LocalOnly,
     UfsOnly,
@@ -58,7 +71,7 @@ pub struct FetchRequest {
 }
 #[async_trait]
 pub trait FetchEngine: Send + Sync {
-    /// LocalOnly returns None immediately on a local miss, including an in-flight fetch.
+    /// LocalOnly returns Error::NotFound immediately on a local miss, including an in-flight fetch.
     async fn fetch(&self, request: FetchRequest) -> Result<Option<Bytes>>;
 }
 
