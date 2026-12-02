@@ -1155,7 +1155,7 @@ def main():
     if not args.stub_advertise:
         args.stub_advertise = args.stub_listen
     if args.s3_endpoint:
-        args.stub_advertise = args.s3_endpoint[len("http://"):]
+        args.stub_advertise = args.s3_endpoint[len("http://"):].rstrip("/")
         faults = [name for name in ("stub_dir", "stub_latency_ms", "stub_error_rate", "stub_mbps") if getattr(args, name)]
         if faults:
             parser.error("--s3-endpoint names an S3 that is already there, where %s would do nothing" % ", ".join("--" + f.replace("_", "-") for f in faults))

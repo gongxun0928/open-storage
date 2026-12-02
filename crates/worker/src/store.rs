@@ -131,6 +131,7 @@ impl Disk {
                 BlockEngineConfig::new(device)
                     .with_block_size(block_size)
                     .with_buffer_pool_size(buffer_pool_size)
+                    .with_submit_queue_size_threshold(256 << 20)
                     .with_tombstone_log(true),
             )
             .build()
