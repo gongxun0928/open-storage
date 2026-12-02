@@ -180,3 +180,35 @@ mod tests {
         assert_eq!(fs.read_range(1, 0, 10), Err(libc::EISDIR));
     }
 }
+
+/// Configuration for mounting `CacheFileSystem` via read-only FUSE.
+#[derive(Debug, Clone)]
+pub struct FuseMountConfig {
+    pub mountpoint: std::path::PathBuf,
+    pub client: open_common::ClientConfig,
+    pub attr_ttl_ms: u64,
+    pub entry_ttl_ms: u64,
+    pub allow_other: bool,
+}
+
+impl FuseMountConfig {
+    pub fn new(mountpoint: std::path::PathBuf, client: open_common::ClientConfig) -> Self {
+        Self {
+            mountpoint,
+            client,
+            attr_ttl_ms: 1_000,
+            entry_ttl_ms: 1_000,
+            allow_other: false,
+        }
+    }
+}
+
+/// Mount `CacheFileSystem` at `config.mountpoint` until `shutdown` resolves.
+pub async fn serve(
+    _config: FuseMountConfig,
+    _shutdown: impl std::future::Future<Output = ()> + Send + 'static,
+) -> open_common::Result<()> {
+    Err(open_common::Error::Unsupported(
+        "open-fuse CacheFileSystem mount not yet implemented".into(),
+    ))
+}

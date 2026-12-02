@@ -7,8 +7,10 @@ license.workspace = true
 [dependencies]
 bytes.workspace = true
 fuser.workspace = true
+futures.workspace = true
+libc = "0.2"
 open-client.workspace = true
 open-common.workspace = true
+parking_lot.workspace = true
 tokio.workspace = true
 tracing.workspace = true
-libc = "0.2"
