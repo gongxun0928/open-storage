@@ -2,6 +2,7 @@
 
 use std::{
     collections::HashSet,
+    io,
     time::{Duration, Instant},
 };
 
@@ -12,10 +13,13 @@ use open_common::{
     ROOT_INODE_ID, SlotTable as Placements, UfsCredentials, WorkerId,
 };
 use open_proto::frame::FrameStatus;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt, SeekFrom};
 
 use crate::{
-    BlockStream, CacheFileSystem, DirEntry, ImportStats, InodeAttr, InodeKind, MountInfo,
-    mock::{MockMaster, MockMetaStore, MockWorker, dead_address},
+    BlockStream, CacheFileSystem, DirEntry, ImportStats, InodeAttr, InodeKind, JobInfo, JobKind,
+    JobProgress, JobSpec, JobState, MountInfo,
+    mock::{Cluster, MockMetaStore, MockWorker, dead_address},
+    pb::master::v1::{JobProgress as WireProgress, JobState as WireState},
 };
 
 /// The mount every file of these trees belongs to.
@@ -140,64 +144,6 @@ fn mixed(pieces: &[Bytes], old: &[u8], new: &[u8]) -> usize {
         .sum()
 }
 
-/// A mock cluster: a Master, MetaStore shards and workers, wired together.
-struct Cluster {
-    master: MockMaster,
-    /// With several shards, the first serves the inodes up to 100 and the
-    /// last one the rest.
-    meta: Vec<MockMetaStore>,
-    workers: Vec<MockWorker>,
-    /// Data plane address of each worker.
-    addresses: Vec<String>,
-    config: ClientConfig,
-}
-
-impl Cluster {
-    async fn start(shards: usize, workers: Vec<MockWorker>, slot_count: u32) -> Self {
-        let master = MockMaster::new();
-        let mut meta = Vec::new();
-        let mut routes = Vec::new();
-        for shard in 0..shards {
-            let store = MockMetaStore::new();
-            let (address, _server) = store.serve().await;
-            let (start, end) = match shard {
-                0 if shards > 1 => (0, 100),
-                _ => (if shards > 1 { 101 } else { 0 }, u64::MAX),
-            };
-            meta.push(store);
-            routes.push((start, end, address));
-        }
-        let mut addresses = Vec::new();
-        for worker in &workers {
-            addresses.push(worker.serve().await);
-        }
-        let placed: Vec<(WorkerId, &str)> = addresses
-            .iter()
-            .enumerate()
-            .map(|(i, address)| (i as WorkerId + 1, address.as_str()))
-            .collect();
-        master.route(1, &routes);
-        master.place(1, slot_count, &placed);
-        let (master_addr, _server) = master.serve().await;
-        Self {
-            master,
-            meta,
-            workers,
-            addresses,
-            config: ClientConfig {
-                master_addr,
-                rpc_timeout_ms: 1_000,
-                read_timeout_ms: 1_000,
-            },
-        }
-    }
-
-    /// A client connected to the cluster's Master.
-    async fn connect(&self) -> CacheFileSystem {
-        CacheFileSystem::connect(self.config.clone()).await.unwrap()
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Metadata
 // ---------------------------------------------------------------------------
@@ -310,8 +256,8 @@ async fn readdir_joins_every_page_of_a_directory() {
         [
             format!("lookup {ROOT_INODE_ID} ds"),
             format!("read_dir {ds} limit=1000 token="),
-            format!("read_dir {ds} limit=1000 token=3"),
-            format!("read_dir {ds} limit=1000 token=6"),
+            format!("read_dir {ds} limit=1000 token=e2"),
+            format!("read_dir {ds} limit=1000 token=e5"),
         ]
     );
 
@@ -324,6 +270,25 @@ async fn readdir_joins_every_page_of_a_directory() {
     assert_eq!(
         store.calls().last().unwrap(),
         &format!("read_dir {empty} limit=1000 token=")
+    );
+
+    // A page at a time, each starting after the name the page before ended on.
+    // The MetaStore allows three entries per page here, whatever is asked for.
+    let page = fs.read_dir_page(ds, "", 2).await.unwrap();
+    assert_eq!(
+        (page.entries, page.next_page_token.as_str()),
+        (expected[..2].to_vec(), "e1")
+    );
+    let page = fs.read_dir_page(ds, "e1", 10).await.unwrap();
+    assert_eq!(
+        (page.entries, page.next_page_token.as_str()),
+        (expected[2..5].to_vec(), "e4")
+    );
+    // A name that is no entry starts right past the entries before it.
+    let page = fs.read_dir_page(ds, "e4x", 10).await.unwrap();
+    assert_eq!(
+        (page.entries, page.next_page_token.as_str()),
+        (expected[5..].to_vec(), "")
     );
 }
 
@@ -727,6 +692,412 @@ async fn an_invalid_mount_comes_through_untouched() {
     assert!(refreshes(store).is_empty());
 }
 
+#[tokio::test]
+async fn a_stream_ends_at_its_first_failure() {
+    let cluster = Cluster::start(1, workers(1), 16).await;
+    let store = &cluster.meta[0];
+    let worker = &cluster.workers[0];
+    let ds = store.dir(ROOT_INODE_ID, "ds");
+    // Three blocks, the middle one stale: another block follows the failure.
+    let f = overwrite(store, worker, ds, "f.bin", 24, 24, 1);
+    let mut stream = cluster
+        .connect()
+        .await
+        .open("/ds/f.bin")
+        .await
+        .unwrap()
+        .read_stream(0, 24);
+
+    let (pieces, error) = drain(&mut stream).await;
+    assert!(matches!(error, Some(Error::StaleVersion(_))), "{error:?}");
+    assert_eq!(pieces, [Bytes::copy_from_slice(&f.old[..8])]);
+    // Nothing comes after the error: a consumer that asks on gets no third
+    // block, and the ended stream keeps saying so.
+    assert!(stream.next().await.is_none());
+    assert!(stream.next().await.is_none());
+    assert_eq!(asked(worker), [(1, 0), (1, 1)]);
+}
+
+#[tokio::test]
+async fn a_stream_says_which_version_it_settled_on() {
+    let cluster = Cluster::start(1, workers(1), 16).await;
+    let store = &cluster.meta[0];
+    let worker = &cluster.workers[0];
+    let ds = store.dir(ROOT_INODE_ID, "ds");
+    let fs = cluster.connect().await;
+
+    // No start-over: the version the handle is pinned to, whatever comes next.
+    let f = overwrite(store, worker, ds, "f.bin", 16, 24, 1);
+    let file = fs.open("/ds/f.bin").await.unwrap();
+    let (version, first, mut rest) = file.stream(0, 16).await.unwrap();
+    assert_eq!(version, *file.attr());
+    assert_eq!((version.file_version, version.size), (1, 16));
+    assert_eq!(first, Some(Bytes::copy_from_slice(&f.old[..8])));
+    // What comes after is the stream's to say: here the stale block ends it.
+    let (got, error) = drain(&mut rest).await;
+    assert!(matches!(error, Some(Error::StaleVersion(_))), "{error:?}");
+    assert!(got.is_empty());
+
+    // A start-over: the refreshed version, from the first piece on.
+    let g = overwrite(store, worker, ds, "g.bin", 16, 24, 0);
+    let (version, first, mut rest) = fs
+        .open("/ds/g.bin")
+        .await
+        .unwrap()
+        .stream(0, 16)
+        .await
+        .unwrap();
+    assert_eq!(
+        (version.file_version, version.size, version.etag.as_str()),
+        (2, 24, format!("etag-{}-2", g.inode).as_str())
+    );
+    assert_eq!(first, Some(Bytes::copy_from_slice(&g.new[..8])));
+    let (got, error) = drain(&mut rest).await;
+    assert!(error.is_none(), "{error:?}");
+    assert_eq!(got, [Bytes::copy_from_slice(&g.new[8..16])]);
+
+    // Nothing left of the range on the new version: an empty stream, still of that version.
+    let s = overwrite(store, worker, ds, "shrink", 16, 5, 1);
+    let (version, first, mut rest) = fs
+        .open("/ds/shrink")
+        .await
+        .unwrap()
+        .stream(8, 8)
+        .await
+        .unwrap();
+    assert_eq!(
+        (version.file_version, version.size),
+        (2, s.new.len() as u64)
+    );
+    assert_eq!(first, None);
+    assert!(drain(&mut rest).await.0.is_empty());
+
+    // An empty file is asked of nobody, so the attributes are still the pinned ones.
+    let e = store.file(ds, "empty", MOUNT, "empty", 0, 8);
+    let (version, first, mut rest) = fs
+        .open("/ds/empty")
+        .await
+        .unwrap()
+        .stream(0, 100)
+        .await
+        .unwrap();
+    assert_eq!((version.inode_id, version.size), (e, 0));
+    assert_eq!(first, None);
+    assert!(drain(&mut rest).await.0.is_empty());
+    assert_eq!(asked(worker).len(), 6);
+}
+
+// ---------------------------------------------------------------------------
+// Readers
+// ---------------------------------------------------------------------------
+
+/// `len` bytes of `reader`, or the error it fails with before it has them.
+async fn take<R: AsyncRead + Unpin>(reader: &mut R, len: usize) -> io::Result<Vec<u8>> {
+    let mut data = vec![0; len];
+    reader.read_exact(&mut data).await?;
+    Ok(data)
+}
+
+#[tokio::test]
+async fn a_reader_reads_across_blocks_and_seeks_where_it_is_told() {
+    let cluster = Cluster::start(1, workers(1), 16).await;
+    let store = &cluster.meta[0];
+    let worker = &cluster.workers[0];
+    let ds = store.dir(ROOT_INODE_ID, "ds");
+    let data = pattern(1, 20);
+    store.file(ds, "f.bin", MOUNT, "f.bin", 20, 8);
+    worker.hold(ds + 1, 1, &data);
+    let fs = cluster.connect().await;
+    let mut reader = fs.open_reader("/ds/f.bin").await.unwrap();
+    assert_eq!(reader.attr().inode_id, ds + 1);
+    assert_eq!(reader.position(), 0);
+
+    // A call that has no room for a byte asks for nothing.
+    assert_eq!(reader.read(&mut []).await.unwrap(), 0);
+    assert!(worker.requests().is_empty());
+
+    // From the start, across block boundaries, in one go.
+    let mut all = Vec::new();
+    reader.read_to_end(&mut all).await.unwrap();
+    assert_eq!(all, data);
+    assert_eq!(reader.position(), 20);
+    // Past the end: nothing more, and the position stays.
+    assert_eq!(reader.read(&mut [0; 4]).await.unwrap(), 0);
+    assert_eq!(reader.position(), 20);
+
+    // Any place in the file, one byte at a time, going backwards.
+    for pos in (0..20u64).rev() {
+        assert_eq!(reader.seek(SeekFrom::Start(pos)).await.unwrap(), pos);
+        assert_eq!(
+            take(&mut reader, 1).await.unwrap(),
+            data[pos as usize..pos as usize + 1]
+        );
+    }
+    // A range across two boundaries.
+    reader.seek(SeekFrom::Start(3)).await.unwrap();
+    assert_eq!(take(&mut reader, 11).await.unwrap(), data[3..14]);
+
+    // From the end, and from where the reader is.
+    reader.seek(SeekFrom::End(-4)).await.unwrap();
+    assert_eq!(take(&mut reader, 4).await.unwrap(), data[16..20]);
+    reader.seek(SeekFrom::Current(-8)).await.unwrap();
+    assert_eq!(take(&mut reader, 2).await.unwrap(), data[12..14]);
+
+    // Past the end is a place to be, if not to read; before the start is not
+    // a place at all, and the reader stays where it was.
+    assert_eq!(reader.seek(SeekFrom::Start(100)).await.unwrap(), 100);
+    assert_eq!(reader.read(&mut [0; 4]).await.unwrap(), 0);
+    assert_eq!(reader.seek(SeekFrom::End(-1)).await.unwrap(), 19);
+    let error = reader.seek(SeekFrom::Current(-20)).await.unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    assert_eq!(reader.position(), 19);
+    assert_eq!(take(&mut reader, 1).await.unwrap(), data[19..20]);
+
+    // A seek drops what was being read: a block is only asked for once the
+    // reader is there to read it.
+    let seen = worker.requests().len();
+    reader.seek(SeekFrom::Start(16)).await.unwrap();
+    assert_eq!(since(worker, seen), []);
+    assert_eq!(take(&mut reader, 1).await.unwrap(), data[16..17]);
+    assert_eq!(since(worker, seen), [(2, 0, 4)]);
+    reader.seek(SeekFrom::Start(8)).await.unwrap();
+    reader.seek(SeekFrom::Start(0)).await.unwrap();
+    reader.seek(SeekFrom::Start(9)).await.unwrap();
+    assert_eq!(take(&mut reader, 1).await.unwrap(), data[9..10]);
+    assert_eq!(since(worker, seen)[1..], [(1, 1, 7)]);
+    // All of that over a handle that still reports the file it was opened at.
+    assert_eq!(reader.attr().size, 20);
+}
+
+#[tokio::test]
+async fn an_empty_file_reads_as_nothing() {
+    let cluster = Cluster::start(1, workers(1), 16).await;
+    let store = &cluster.meta[0];
+    let worker = &cluster.workers[0];
+    let ds = store.dir(ROOT_INODE_ID, "ds");
+    store.file(ds, "empty", MOUNT, "empty", 0, 8);
+    let mut reader = cluster
+        .connect()
+        .await
+        .open_reader("/ds/empty")
+        .await
+        .unwrap();
+
+    let mut data = Vec::new();
+    reader.read_to_end(&mut data).await.unwrap();
+    assert!(data.is_empty());
+    assert_eq!(reader.seek(SeekFrom::End(0)).await.unwrap(), 0);
+    assert!(worker.requests().is_empty());
+}
+
+#[tokio::test]
+async fn a_reader_keeps_to_the_version_its_first_read_settled_on() {
+    let cluster = Cluster::start(1, workers(1), 16).await;
+    let store = &cluster.meta[0];
+    let worker = &cluster.workers[0];
+    let ds = store.dir(ROOT_INODE_ID, "ds");
+    // The object grew from two blocks to three before anything was read.
+    let f = overwrite(store, worker, ds, "f.bin", 16, 24, 0);
+    let fs = cluster.connect().await;
+    let mut reader = fs.open_reader("/ds/f.bin").await.unwrap();
+    assert_eq!((reader.attr().file_version, reader.attr().size), (1, 16));
+
+    // Not a byte is out at the first read: it starts over, and the reader is
+    // of the new version from then on.
+    assert_eq!(take(&mut reader, 8).await.unwrap(), f.new[..8]);
+    assert_eq!(
+        (reader.attr().file_version, reader.attr().size),
+        (2, f.new.len() as u64)
+    );
+    // A seek from the end goes by that version's size.
+    assert_eq!(
+        reader.seek(SeekFrom::End(0)).await.unwrap(),
+        f.new.len() as u64
+    );
+
+    // The object moves on again. A reader that handed out bytes of the second
+    // version fails on the stale answer: it does not start over on a third.
+    let newest = pattern(3, 30);
+    store.overwrite(f.inode, newest.len() as u64);
+    worker.hold(f.inode, 3, &newest);
+    worker.fail(f.inode, 2, 1, FrameStatus::StaleVersion);
+    reader.seek(SeekFrom::Start(8)).await.unwrap();
+    let error = reader.read(&mut [0; 4]).await.unwrap_err();
+    assert!(error.to_string().contains("stale version"), "{error}");
+    // A failed reader stays failed, wherever it is seeked to.
+    assert!(reader.read(&mut [0; 4]).await.is_err());
+    reader.seek(SeekFrom::Start(0)).await.unwrap();
+    assert!(reader.read(&mut [0; 4]).await.is_err());
+    assert_eq!(
+        asked(worker),
+        [(1, 0), (2, 0), (2, 1)],
+        "the third version is never asked for"
+    );
+    assert_eq!(refreshes(store).len(), 1);
+
+    // A reader of the path opened now is pinned to the second version. Its
+    // first block is stale too: not a byte is out, so it starts over, once.
+    worker.fail(f.inode, 2, 0, FrameStatus::StaleVersion);
+    let mut reader = fs.open_reader("/ds/f.bin").await.unwrap();
+    assert_eq!(reader.attr().file_version, 2);
+    let mut data = Vec::new();
+    reader.read_to_end(&mut data).await.unwrap();
+    assert_eq!(data, newest);
+    assert_eq!(reader.attr().file_version, 3);
+    assert_eq!(
+        asked(worker)[3..],
+        [(2, 0), (3, 0), (3, 1), (3, 2), (3, 3)],
+        "the second version's stale block is not tried twice"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Jobs
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn job_calls_reach_the_master_and_come_back_typed() {
+    let cluster = Cluster::start(1, workers(1), 16).await;
+    let fs = cluster.connect().await;
+    let spec = JobSpec {
+        kind: JobKind::Load,
+        mount_id: MOUNT,
+        path: "train".into(),
+        recursive: true,
+        replicas: 0,
+        bandwidth_limit: 50 << 20,
+    };
+    let queued = fs.submit_job(spec.clone()).await.unwrap();
+    assert_eq!(
+        queued,
+        JobInfo {
+            job_id: 1,
+            kind: JobKind::Load,
+            mount_id: MOUNT,
+            path: "train".into(),
+            recursive: true,
+            replicas: 0,
+            bandwidth_limit: 50 << 20,
+            state: JobState::Pending,
+            error: String::new(),
+            progress: JobProgress::default(),
+        }
+    );
+    assert_eq!(fs.get_job_status(1).await.unwrap(), queued);
+
+    // How it goes from there is the Master's to tell.
+    cluster.master.set_job(
+        1,
+        WireState::Running,
+        "",
+        WireProgress {
+            total_blocks: 300,
+            done_blocks: 120,
+            ..Default::default()
+        },
+    );
+    let running = fs.get_job_status(1).await.unwrap();
+    assert_eq!(
+        (running.state, running.progress),
+        (
+            JobState::Running,
+            JobProgress {
+                total_blocks: 300,
+                done_blocks: 120,
+                failed_blocks: 0
+            }
+        )
+    );
+    // Cancelling ends a job that did not finish.
+    fs.cancel_job(1).await.unwrap();
+    assert_eq!(
+        fs.get_job_status(1).await.unwrap().state,
+        JobState::Cancelled
+    );
+
+    // A job that failed says why, and stays as it ended.
+    let done = fs
+        .submit_job(JobSpec {
+            kind: JobKind::Free,
+            path: "train/part-0".into(),
+            recursive: false,
+            ..spec.clone()
+        })
+        .await
+        .unwrap();
+    cluster.master.set_job(
+        done.job_id,
+        WireState::Failed,
+        "no worker serves slot 7",
+        WireProgress {
+            total_blocks: 4,
+            failed_blocks: 1,
+            ..Default::default()
+        },
+    );
+    fs.cancel_job(done.job_id).await.unwrap();
+    let failed = fs.get_job_status(done.job_id).await.unwrap();
+    assert_eq!(
+        (
+            failed.state,
+            failed.error.as_str(),
+            failed.progress.failed_blocks
+        ),
+        (JobState::Failed, "no worker serves slot 7", 1)
+    );
+
+    // Every kind goes over as itself, and reads as the command line spells it.
+    let replicate = fs
+        .submit_job(JobSpec {
+            kind: JobKind::Replicate,
+            replicas: 3,
+            ..spec.clone()
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        (replicate.kind, replicate.replicas),
+        (JobKind::Replicate, 3)
+    );
+    assert_eq!(
+        format!(
+            "{} {} {} {} {}",
+            JobKind::Load,
+            replicate.kind,
+            failed.state,
+            running.state,
+            queued.state
+        ),
+        "load replicate failed running pending"
+    );
+
+    // A job the Master does not know is not found.
+    assert!(matches!(
+        fs.get_job_status(99).await,
+        Err(Error::NotFound(_))
+    ));
+    assert!(matches!(fs.cancel_job(99).await, Err(Error::NotFound(_))));
+
+    assert_eq!(
+        cluster.master.job_calls(),
+        [
+            "submit JOB_KIND_LOAD 7 train recursive=true replicas=0 bandwidth_limit=52428800",
+            "status 1",
+            "status 1",
+            "cancel 1",
+            "status 1",
+            "submit JOB_KIND_FREE 7 train/part-0 recursive=false replicas=0 bandwidth_limit=52428800",
+            "cancel 2",
+            "status 2",
+            "submit JOB_KIND_REPLICATE 7 train recursive=true replicas=3 bandwidth_limit=52428800",
+            "status 99",
+            "cancel 99",
+        ]
+    );
+    // Job calls are their own; they are not calls of the mount registry.
+    assert!(cluster.master.calls().is_empty());
+}
+
 // ---------------------------------------------------------------------------
 // Cluster changes
 // ---------------------------------------------------------------------------
@@ -1067,6 +1438,17 @@ async fn mount_calls_reach_the_master_and_bring_no_credentials_back() {
     );
     // Nothing that came back holds the secret.
     assert!(!format!("{ds:?} {other:?} {rotated:?}").contains("s3cr3t"));
+
+    // A mount put in directly is one of the list, and no call was made for it.
+    let direct = cluster.master.mount("direct");
+    let mounts = fs.list_mounts().await.unwrap();
+    assert_eq!(
+        mounts
+            .iter()
+            .map(|mount| (mount.mount_id, mount.name.as_str()))
+            .collect::<Vec<_>>(),
+        [(1, "ds"), (direct, "direct")]
+    );
 }
 
 #[tokio::test]

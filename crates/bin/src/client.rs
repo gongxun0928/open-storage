@@ -3,13 +3,13 @@
 //! Tables come as tab separated lines with a header, and a single record as
 //! `key<TAB>value` lines: both are read as easily by scripts as by people.
 
-use open_client::{CacheFileSystem, InodeAttr, InodeKind, MountInfo, StreamExt};
+use open_client::{CacheFileSystem, InodeAttr, InodeKind, JobInfo, JobSpec, MountInfo, StreamExt};
 use open_common::{ClientConfig, MountConfig, UfsCredentials};
 use tokio::io::AsyncWriteExt;
 
 use crate::cli::{
-    CatArgs, ImportArgs, LsArgs, MountArgs, MountCommand, MountCreateArgs, MountDeleteArgs,
-    MountListArgs, RefreshArgs, StatArgs,
+    CatArgs, ImportArgs, JobArgs, JobCommand, LsArgs, MountArgs, MountCommand, MountCreateArgs,
+    MountDeleteArgs, MountListArgs, RefreshArgs, StatArgs,
 };
 
 /// A client finding the cluster through the Master at `addr`.
@@ -74,6 +74,28 @@ fn stat_fields(path: &str, attr: &InodeAttr) -> Vec<String> {
             field("mount_rev", attr.mount_rev),
             field("ufs_rel_path", &attr.ufs_rel_path),
         ]);
+    }
+    fields
+}
+
+/// A job as a record: a field per line. Why it stopped short is a field only
+/// when it did.
+fn job_fields(info: &JobInfo) -> Vec<String> {
+    let mut fields = vec![
+        field("job_id", info.job_id),
+        field("kind", info.kind),
+        field("state", info.state),
+        field("mount_id", info.mount_id),
+        field("path", &info.path),
+        field("recursive", info.recursive),
+        field("replicas", info.replicas),
+        field("bandwidth_limit", info.bandwidth_limit),
+        field("blocks_done", info.progress.done_blocks),
+        field("blocks_total", info.progress.total_blocks),
+        field("blocks_failed", info.progress.failed_blocks),
+    ];
+    if !info.error.is_empty() {
+        fields.push(field("error", &info.error));
     }
     fields
 }
@@ -233,9 +255,62 @@ pub async fn cat(args: CatArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Hand work to the Master, and ask how it goes.
+pub async fn job(args: JobArgs) -> anyhow::Result<()> {
+    match args.command {
+        JobCommand::Submit(args) => submit(&args.cluster.master, args.spec()).await,
+        JobCommand::Status(args) => {
+            let info = connect(&args.cluster.master)
+                .await?
+                .get_job_status(args.job_id)
+                .await?;
+            for line in job_fields(&info) {
+                print(&line)?;
+            }
+            Ok(())
+        }
+        JobCommand::Cancel(args) => {
+            connect(&args.cluster.master)
+                .await?
+                .cancel_job(args.job_id)
+                .await?;
+            print(&field("cancelled", args.job_id))
+        }
+    }
+}
+
+/// Hand a job to the Master at `master`, and report the job as the Master
+/// took it: its id is what to ask about with `job status`.
+pub async fn submit(master: &str, spec: JobSpec) -> anyhow::Result<()> {
+    let info = connect(master).await?.submit_job(spec).await?;
+    for line in job_fields(&info) {
+        print(&line)?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn job(
+        state: open_client::JobState,
+        error: &str,
+        progress: open_client::JobProgress,
+    ) -> JobInfo {
+        JobInfo {
+            job_id: 42,
+            kind: open_client::JobKind::Load,
+            mount_id: 7,
+            path: "train".into(),
+            recursive: true,
+            replicas: 0,
+            bandwidth_limit: 50 << 20,
+            state,
+            error: error.into(),
+            progress,
+        }
+    }
 
     fn attr(kind: InodeKind) -> InodeAttr {
         InodeAttr {
@@ -283,6 +358,44 @@ mod tests {
         let mut unknown = attr(InodeKind::Directory);
         unknown.mtime_ms = None;
         assert!(stat_fields("/ds", &unknown).contains(&"mtime_ms\t-\n".to_owned()));
+    }
+
+    #[test]
+    fn a_job_reads_as_a_record() {
+        assert_eq!(
+            job_fields(&job(
+                open_client::JobState::Running,
+                "",
+                open_client::JobProgress {
+                    total_blocks: 300,
+                    done_blocks: 120,
+                    failed_blocks: 0
+                }
+            ))
+            .join(""),
+            "job_id\t42\n\
+             kind\tload\n\
+             state\trunning\n\
+             mount_id\t7\n\
+             path\ttrain\n\
+             recursive\ttrue\n\
+             replicas\t0\n\
+             bandwidth_limit\t52428800\n\
+             blocks_done\t120\n\
+             blocks_total\t300\n\
+             blocks_failed\t0\n"
+        );
+        // Why it stopped short is said when it did.
+        let fields = job_fields(&job(
+            open_client::JobState::Failed,
+            "no worker serves slot 7",
+            open_client::JobProgress::default(),
+        ));
+        assert_eq!(
+            fields.last(),
+            Some(&"error\tno worker serves slot 7\n".to_owned())
+        );
+        assert!(fields.contains(&"state\tfailed\n".to_owned()));
     }
 
     #[test]

@@ -1,7 +1,9 @@
-//! Values the SDK hands to its callers. They mirror the wire messages of
-//! `open-proto`, so no caller needs that crate.
+//! Values the SDK hands to its callers, and takes from them. They mirror the
+//! wire messages of `open-proto`, so no caller needs that crate.
 
-use open_common::{Error, FileVersion, InodeId, MountId, MountRev, ROOT_INODE_ID, Result};
+use std::fmt;
+
+use open_common::{Error, FileVersion, InodeId, JobId, MountId, MountRev, ROOT_INODE_ID, Result};
 
 use crate::pb::{master::v1 as master, metastore::v1 as metastore};
 
@@ -106,6 +108,168 @@ impl DirEntry {
             inode_id: entry.inode_id,
             name: entry.name,
             kind: InodeKind::from_wire(entry.kind)?,
+        })
+    }
+}
+
+/// One page of a directory's entries, as
+/// [`CacheFileSystem::read_dir_page`](crate::CacheFileSystem::read_dir_page)
+/// hands it back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirPage {
+    pub entries: Vec<DirEntry>,
+    /// The `page_token` that gets the page after this one; empty on the last page.
+    pub next_page_token: String,
+}
+
+/// What a job does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum JobKind {
+    /// Bring a path's metadata and blocks in from the object store: warm the
+    /// cache up before readers come.
+    Load,
+    /// Drop the cached blocks of a path.
+    Free,
+    /// Copy a path's cached blocks to the other workers of their slots.
+    Replicate,
+}
+
+impl JobKind {
+    pub(crate) fn to_wire(self) -> master::JobKind {
+        match self {
+            Self::Load => master::JobKind::Load,
+            Self::Free => master::JobKind::Free,
+            Self::Replicate => master::JobKind::Replicate,
+        }
+    }
+
+    fn from_wire(kind: i32) -> Result<Self> {
+        match master::JobKind::try_from(kind) {
+            Ok(master::JobKind::Load) => Ok(Self::Load),
+            Ok(master::JobKind::Free) => Ok(Self::Free),
+            Ok(master::JobKind::Replicate) => Ok(Self::Replicate),
+            Ok(master::JobKind::Unspecified) | Err(_) => {
+                Err(Error::Protocol(format!("unknown job kind {kind}")))
+            }
+        }
+    }
+}
+
+/// The name the command line takes and prints: `load`, `free`, `replicate`.
+impl fmt::Display for JobKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Load => "load",
+            Self::Free => "free",
+            Self::Replicate => "replicate",
+        })
+    }
+}
+
+/// Where a job is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum JobState {
+    /// Queued, waiting to be scheduled.
+    Pending,
+    /// Workers are running its tasks.
+    Running,
+    /// Done: everything it was asked to do went through.
+    Succeeded,
+    /// Stopped short: `JobInfo::error` says why.
+    Failed,
+    /// Stopped because it was cancelled.
+    Cancelled,
+}
+
+impl JobState {
+    fn from_wire(state: i32) -> Result<Self> {
+        match master::JobState::try_from(state) {
+            Ok(master::JobState::Pending) => Ok(Self::Pending),
+            Ok(master::JobState::Running) => Ok(Self::Running),
+            Ok(master::JobState::Succeeded) => Ok(Self::Succeeded),
+            Ok(master::JobState::Failed) => Ok(Self::Failed),
+            Ok(master::JobState::Cancelled) => Ok(Self::Cancelled),
+            Ok(master::JobState::Unspecified) | Err(_) => {
+                Err(Error::Protocol(format!("unknown job state {state}")))
+            }
+        }
+    }
+}
+
+impl fmt::Display for JobState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Pending => "pending",
+            Self::Running => "running",
+            Self::Succeeded => "succeeded",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+        })
+    }
+}
+
+/// How far a job got, counted in blocks.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct JobProgress {
+    /// Blocks the job covers; counted while its paths are being listed.
+    pub total_blocks: u64,
+    pub done_blocks: u64,
+    /// Blocks no worker could handle; the job fails on them.
+    pub failed_blocks: u64,
+}
+
+/// A job to run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JobSpec {
+    pub kind: JobKind,
+    pub mount_id: MountId,
+    /// Object, or directory, relative to the root of the mount.
+    pub path: String,
+    /// Also cover everything below a directory.
+    pub recursive: bool,
+    /// Copies per block to end up with, the primary worker's included
+    /// (`Replicate` only). `0` leaves the count to the Master.
+    pub replicas: u32,
+    /// How many bytes per second each worker may fetch at most. `0` means no cap.
+    pub bandwidth_limit: u64,
+}
+
+/// A job as the Master reports it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JobInfo {
+    pub job_id: JobId,
+    pub kind: JobKind,
+    pub mount_id: MountId,
+    /// Object, or directory, relative to the root of the mount.
+    pub path: String,
+    pub recursive: bool,
+    pub replicas: u32,
+    pub bandwidth_limit: u64,
+    pub state: JobState,
+    /// Why the job stopped short; empty otherwise.
+    pub error: String,
+    pub progress: JobProgress,
+}
+
+impl JobInfo {
+    pub(crate) fn from_wire(info: master::JobInfo) -> Result<Self> {
+        Ok(Self {
+            job_id: info.job_id,
+            kind: JobKind::from_wire(info.kind)?,
+            mount_id: info.mount_id,
+            path: info.target_path,
+            recursive: info.recursive,
+            replicas: info.replicas,
+            bandwidth_limit: info.bandwidth_limit,
+            state: JobState::from_wire(info.state)?,
+            error: info.error,
+            progress: info
+                .progress
+                .map_or_else(JobProgress::default, |progress| JobProgress {
+                    total_blocks: progress.total_blocks,
+                    done_blocks: progress.done_blocks,
+                    failed_blocks: progress.failed_blocks,
+                }),
         })
     }
 }

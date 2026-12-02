@@ -8,14 +8,18 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 #[cfg(any(
     feature = "role-master",
     feature = "role-metastore",
-    feature = "role-worker"
+    feature = "role-worker",
+    feature = "role-s3-gateway"
 ))]
 use std::net::SocketAddr;
 
-#[cfg(all(
-    feature = "role-master",
-    feature = "role-metastore",
-    feature = "role-worker"
+#[cfg(any(
+    all(
+        feature = "role-master",
+        feature = "role-metastore",
+        feature = "role-worker"
+    ),
+    feature = "role-s3-gateway"
 ))]
 /// `127.0.0.1:port`, for defaults.
 fn local(port: u16) -> SocketAddr {
@@ -83,6 +87,14 @@ pub enum Command {
     ))]
     AllInOne(AllInOneArgs),
 
+    /// Mount the cluster read-only at a directory.
+    #[cfg(feature = "role-fuse")]
+    Fuse(FuseArgs),
+
+    /// Serve the cluster as a read-only S3 endpoint.
+    #[cfg(feature = "role-s3-gateway")]
+    S3Gateway(S3GatewayArgs),
+
     /// Register, list and remove buckets.
     #[cfg(feature = "role-client")]
     Mount(MountArgs),
@@ -106,6 +118,55 @@ pub enum Command {
     /// Write a file to stdout.
     #[cfg(feature = "role-client")]
     Cat(CatArgs),
+
+    /// Hand work to the Master, and ask how it goes: jobs.
+    #[cfg(feature = "role-client")]
+    Job(JobArgs),
+
+    /// Warm a path's blocks up before readers come: a `load` job.
+    #[cfg(feature = "role-client")]
+    Load(LoadArgs),
+
+    /// Drop a path's cached blocks: a `free` job.
+    #[cfg(feature = "role-client")]
+    Free(FreeArgs),
+}
+
+/// Mount the cluster read-only at a directory.
+#[cfg(feature = "role-fuse")]
+#[derive(Debug, Args)]
+pub struct FuseArgs {
+    #[command(flatten)]
+    pub cluster: MasterAddress,
+
+    /// The directory to mount the cluster at.
+    #[arg(long, value_name = "DIR")]
+    pub mountpoint: PathBuf,
+
+    /// How long the attributes of an entry may be cached, in milliseconds.
+    #[arg(long, value_name = "MS")]
+    pub attr_ttl_ms: Option<u64>,
+
+    /// How long an entry itself may be cached, in milliseconds.
+    #[arg(long, value_name = "MS")]
+    pub entry_ttl_ms: Option<u64>,
+
+    /// Let users other than the one mounting read from it too.
+    #[arg(long)]
+    pub allow_other: bool,
+}
+
+/// Serve the cluster as a read-only S3 endpoint.
+#[cfg(feature = "role-s3-gateway")]
+#[derive(Debug, Args)]
+pub struct S3GatewayArgs {
+    #[command(flatten)]
+    pub cluster: MasterAddress,
+
+    /// The address to listen on. Buckets are addressed path-style,
+    /// `http://host:port/<bucket>/<key>`.
+    #[arg(long, value_name = "ADDR", default_value_t = local(9300))]
+    pub listen: SocketAddr,
 }
 
 /// Where the MetaStore keeps the directory tree.
@@ -444,13 +505,238 @@ mod client_args {
         #[arg(long)]
         pub len: Option<u64>,
     }
+
+    /// Hand work to the Master, and ask how it goes.
+    #[derive(Debug, Args)]
+    pub struct JobArgs {
+        #[command(subcommand)]
+        pub command: JobCommand,
+    }
+
+    #[derive(Debug, Subcommand)]
+    pub enum JobCommand {
+        /// Hand the Master a job to run in the background.
+        Submit(JobSubmitArgs),
+
+        /// The state and the progress of a job.
+        Status(JobStatusArgs),
+
+        /// Ask for a job to stop. What its workers got through stays done.
+        Cancel(JobCancelArgs),
+    }
+
+    /// What a job does.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+    pub enum JobType {
+        /// Bring a path's blocks in from the object store: warm up before readers come.
+        Load,
+        /// Drop a path's cached blocks.
+        Free,
+        /// Copy a path's cached blocks to the other workers of their slots.
+        Replicate,
+    }
+
+    #[cfg(feature = "role-client")]
+    impl From<JobType> for open_client::JobKind {
+        fn from(kind: JobType) -> Self {
+            match kind {
+                JobType::Load => Self::Load,
+                JobType::Free => Self::Free,
+                JobType::Replicate => Self::Replicate,
+            }
+        }
+    }
+
+    /// Hand the Master a job.
+    #[derive(Debug, Args)]
+    pub struct JobSubmitArgs {
+        #[command(flatten)]
+        pub cluster: MasterAddress,
+
+        /// What the job does.
+        #[arg(long = "type", value_enum, value_name = "KIND")]
+        pub kind: JobType,
+
+        /// The mount's id, as `mount list` shows.
+        #[arg(long)]
+        pub mount_id: u32,
+
+        /// Object, or directory, relative to the root of the mount.
+        #[arg(long)]
+        pub path: String,
+
+        /// Also cover everything below a directory.
+        #[arg(long)]
+        pub recursive: bool,
+
+        /// Copies per block to end up with, the primary worker's included.
+        /// A `replicate` job's; the Master's default if left out.
+        #[arg(long)]
+        pub replicas: Option<u32>,
+
+        /// How many bytes per second each worker may fetch at most.
+        /// No cap if left out.
+        #[arg(long)]
+        pub bandwidth_limit: Option<u64>,
+    }
+
+    #[derive(Debug, Args)]
+    pub struct JobStatusArgs {
+        #[command(flatten)]
+        pub cluster: MasterAddress,
+
+        /// The job's id, as handing it over reported.
+        pub job_id: u64,
+    }
+
+    #[derive(Debug, Args)]
+    pub struct JobCancelArgs {
+        #[command(flatten)]
+        pub cluster: MasterAddress,
+
+        /// The job's id, as handing it over reported.
+        pub job_id: u64,
+    }
+
+    /// The path a job covers, on one mount.
+    #[derive(Debug, Args)]
+    pub struct JobTarget {
+        /// The mount's id, as `mount list` shows.
+        pub mount_id: u32,
+
+        /// Object, or directory, relative to the root of the mount.
+        pub path: String,
+
+        /// Also cover everything below a directory.
+        #[arg(long)]
+        pub recursive: bool,
+    }
+
+    /// A `load` job the short way: warm a path's blocks up.
+    #[derive(Debug, Args)]
+    pub struct LoadArgs {
+        #[command(flatten)]
+        pub cluster: MasterAddress,
+
+        #[command(flatten)]
+        pub target: JobTarget,
+
+        /// Copies per block to end up with, the primary worker's included.
+        /// The Master's default if left out.
+        #[arg(long)]
+        pub replicas: Option<u32>,
+
+        /// How many bytes per second each worker may fetch at most.
+        /// No cap if left out.
+        #[arg(long)]
+        pub bandwidth_limit: Option<u64>,
+    }
+
+    /// A `free` job the short way: drop a path's cached blocks.
+    #[derive(Debug, Args)]
+    pub struct FreeArgs {
+        #[command(flatten)]
+        pub cluster: MasterAddress,
+
+        #[command(flatten)]
+        pub target: JobTarget,
+    }
+
+    #[cfg(feature = "role-client")]
+    impl JobSubmitArgs {
+        /// The job the command line describes.
+        pub fn spec(&self) -> open_client::JobSpec {
+            let JobSubmitArgs {
+                kind,
+                mount_id,
+                path,
+                recursive,
+                replicas,
+                bandwidth_limit,
+                ..
+            } = self;
+            open_client::JobSpec {
+                kind: (*kind).into(),
+                mount_id: *mount_id,
+                path: path.clone(),
+                recursive: *recursive,
+                // Left out is the Master's to decide: 0 for none given.
+                replicas: replicas.unwrap_or(0),
+                bandwidth_limit: bandwidth_limit.unwrap_or(0),
+            }
+        }
+    }
+
+    #[cfg(feature = "role-client")]
+    impl LoadArgs {
+        /// The job the command line describes.
+        pub fn spec(&self) -> open_client::JobSpec {
+            let LoadArgs {
+                target:
+                    JobTarget {
+                        mount_id,
+                        path,
+                        recursive,
+                    },
+                replicas,
+                bandwidth_limit,
+                ..
+            } = self;
+            open_client::JobSpec {
+                kind: open_client::JobKind::Load,
+                mount_id: *mount_id,
+                path: path.clone(),
+                recursive: *recursive,
+                replicas: replicas.unwrap_or(0),
+                bandwidth_limit: bandwidth_limit.unwrap_or(0),
+            }
+        }
+    }
+
+    #[cfg(feature = "role-client")]
+    impl FreeArgs {
+        /// The job the command line describes.
+        pub fn spec(&self) -> open_client::JobSpec {
+            let FreeArgs {
+                target:
+                    JobTarget {
+                        mount_id,
+                        path,
+                        recursive,
+                    },
+                ..
+            } = self;
+            open_client::JobSpec {
+                kind: open_client::JobKind::Free,
+                mount_id: *mount_id,
+                path: path.clone(),
+                recursive: *recursive,
+                replicas: 0,
+                bandwidth_limit: 0,
+            }
+        }
+    }
 }
 
 #[cfg(feature = "role-client")]
 pub use client_args::{
-    CatArgs, ImportArgs, LsArgs, MountArgs, MountCommand, MountCreateArgs, MountDeleteArgs,
-    MountListArgs, RefreshArgs, StatArgs,
+    CatArgs, FreeArgs, ImportArgs, JobArgs, JobCommand, LoadArgs, LsArgs, MountArgs, MountCommand,
+    MountCreateArgs, MountDeleteArgs, MountListArgs, RefreshArgs, StatArgs,
 };
+
+// The roles that serve readers take the Master's address as client commands do.
+#[cfg(any(feature = "role-fuse", feature = "role-s3-gateway"))]
+pub use client_args::MasterAddress;
+
+// What only the tests below look into: the commands behind `job`.
+#[cfg(all(
+    test,
+    feature = "role-master",
+    feature = "role-metastore",
+    feature = "role-worker",
+    feature = "role-client"
+))]
+use client_args::{JobCancelArgs, JobStatusArgs, JobSubmitArgs};
 
 #[cfg(all(
     test,
@@ -805,7 +1091,15 @@ mod tests {
                 | Command::Refresh(RefreshArgs { cluster, .. })
                 | Command::Ls(LsArgs { cluster, .. })
                 | Command::Stat(StatArgs { cluster, .. })
-                | Command::Cat(CatArgs { cluster, .. }) => cluster.master,
+                | Command::Cat(CatArgs { cluster, .. })
+                | Command::Job(JobArgs {
+                    command:
+                        JobCommand::Submit(JobSubmitArgs { cluster, .. })
+                        | JobCommand::Status(JobStatusArgs { cluster, .. })
+                        | JobCommand::Cancel(JobCancelArgs { cluster, .. }),
+                })
+                | Command::Load(LoadArgs { cluster, .. })
+                | Command::Free(FreeArgs { cluster, .. }) => cluster.master,
                 command => panic!("not a client command: {command:?}"),
             }
         }
@@ -832,9 +1126,294 @@ mod tests {
             vec!["ls", "--master", URL],
             vec!["stat", "--master", URL],
             vec!["cat", "--master", URL],
+            vec![
+                "job",
+                "submit",
+                "--master",
+                URL,
+                "--type",
+                "load",
+                "--mount-id",
+                "7",
+                "--path",
+                "train",
+            ],
+            vec![
+                "job",
+                "submit",
+                "--type",
+                "free",
+                "--mount-id",
+                "7",
+                "--path",
+                "train",
+                "--master",
+                URL,
+            ],
+            vec!["job", "status", "--master", URL, "3"],
+            vec!["job", "status", "3", "--master", URL],
+            vec!["job", "cancel", "--master", URL, "3"],
+            vec!["job", "cancel", "3", "--master", URL],
+            vec!["load", "--master", URL, "7", "train"],
+            vec!["load", "7", "train", "--recursive", "--master", URL],
+            vec!["free", "--master", URL, "7", "train"],
+            vec!["free", "7", "train", "--recursive", "--master", URL],
         ] {
             assert_eq!(master(&words), URL, "{words:?}");
         }
+    }
+
+    #[test]
+    fn a_job_is_handed_over_with_what_it_covers() {
+        let Command::Job(JobArgs {
+            command: JobCommand::Submit(args),
+        }) = parse(&[
+            "job",
+            "submit",
+            "--type",
+            "replicate",
+            "--mount-id",
+            "7",
+            "--path",
+            "train/part-0",
+            "--recursive",
+            "--replicas",
+            "3",
+            "--bandwidth-limit",
+            "1048576",
+        ])
+        .unwrap()
+        else {
+            panic!("expected a job submit command")
+        };
+        assert_eq!(args.cluster.master, "http://127.0.0.1:9000");
+        assert_eq!(
+            args.spec(),
+            open_client::JobSpec {
+                kind: open_client::JobKind::Replicate,
+                mount_id: 7,
+                path: "train/part-0".into(),
+                recursive: true,
+                replicas: 3,
+                bandwidth_limit: 1_048_576,
+            }
+        );
+
+        // What is left out is the Master's to decide: no recursion, the
+        // default number of copies, no cap.
+        let Command::Job(JobArgs {
+            command: JobCommand::Submit(args),
+        }) = parse(&[
+            "job",
+            "submit",
+            "--type",
+            "free",
+            "--mount-id",
+            "7",
+            "--path",
+            "a",
+        ])
+        .unwrap()
+        else {
+            panic!("expected a job submit command")
+        };
+        assert_eq!(
+            args.spec(),
+            open_client::JobSpec {
+                kind: open_client::JobKind::Free,
+                mount_id: 7,
+                path: "a".into(),
+                recursive: false,
+                replicas: 0,
+                bandwidth_limit: 0,
+            }
+        );
+
+        // A job has an id once handed over: that is what is asked about.
+        let Command::Job(JobArgs {
+            command: JobCommand::Status(JobStatusArgs { cluster, job_id }),
+        }) = parse(&["job", "status", "--master", "http://10.0.0.1:9000", "42"]).unwrap()
+        else {
+            panic!("expected a job status command")
+        };
+        assert_eq!(
+            (cluster.master.as_str(), job_id),
+            ("http://10.0.0.1:9000", 42)
+        );
+        let Command::Job(JobArgs {
+            command: JobCommand::Cancel(JobCancelArgs { job_id, .. }),
+        }) = parse(&["job", "cancel", "42"]).unwrap()
+        else {
+            panic!("expected a job cancel command")
+        };
+        assert_eq!(job_id, 42);
+
+        // There are three kinds of job, and each goes over as itself.
+        for (word, kind) in [
+            ("load", open_client::JobKind::Load),
+            ("free", open_client::JobKind::Free),
+            ("replicate", open_client::JobKind::Replicate),
+        ] {
+            let Command::Job(JobArgs {
+                command: JobCommand::Submit(args),
+            }) = parse(&[
+                "job",
+                "submit",
+                "--type",
+                word,
+                "--mount-id",
+                "7",
+                "--path",
+                "p",
+            ])
+            .unwrap()
+            else {
+                panic!("expected a job submit command")
+            };
+            assert_eq!(args.spec().kind, kind, "{word}");
+        }
+        // A mount and a path are not optional, and neither is a kind known to the Master.
+        for words in [
+            vec!["job", "submit", "--mount-id", "7", "--path", "p"],
+            vec!["job", "submit", "--type", "load", "--path", "p"],
+            vec!["job", "submit", "--type", "load", "--mount-id", "7"],
+            vec![
+                "job",
+                "submit",
+                "--type",
+                "warm",
+                "--mount-id",
+                "7",
+                "--path",
+                "p",
+            ],
+            vec!["job", "status"],
+            vec!["job", "cancel", "x"],
+        ] {
+            assert!(parse(&words).is_err(), "{words:?}");
+        }
+    }
+
+    #[test]
+    fn load_and_free_are_the_short_way_to_a_job() {
+        let Command::Load(args) = parse(&[
+            "load",
+            "--master",
+            "http://10.0.0.1:9000",
+            "7",
+            "train",
+            "--recursive",
+            "--replicas",
+            "2",
+            "--bandwidth-limit",
+            "4096",
+        ])
+        .unwrap() else {
+            panic!("expected a load command")
+        };
+        assert_eq!(
+            args.spec(),
+            open_client::JobSpec {
+                kind: open_client::JobKind::Load,
+                mount_id: 7,
+                path: "train".into(),
+                recursive: true,
+                replicas: 2,
+                bandwidth_limit: 4096,
+            }
+        );
+
+        let Command::Free(args) = parse(&["free", "7", "train/part-0", "--recursive"]).unwrap()
+        else {
+            panic!("expected a free command")
+        };
+        assert_eq!(
+            args.spec(),
+            open_client::JobSpec {
+                kind: open_client::JobKind::Free,
+                mount_id: 7,
+                path: "train/part-0".into(),
+                recursive: true,
+                replicas: 0,
+                bandwidth_limit: 0,
+            }
+        );
+
+        // One file, not below anything, is what a path without `--recursive` is.
+        let Command::Load(LoadArgs { target, .. }) = parse(&["load", "7", "a/b"]).unwrap() else {
+            panic!("expected a load command")
+        };
+        assert_eq!(
+            (target.mount_id, target.path.as_str(), target.recursive),
+            (7, "a/b", false)
+        );
+        assert!(parse(&["load", "--recursive"]).is_err());
+        assert!(parse(&["free", "7"]).is_err());
+        // Dropping cached blocks copies nothing and fetches nothing: there is nothing to cap.
+        assert!(parse(&["free", "7", "p", "--replicas", "2"]).is_err());
+        assert!(parse(&["free", "7", "p", "--bandwidth-limit", "2"]).is_err());
+    }
+
+    #[cfg(all(feature = "role-fuse", feature = "role-s3-gateway"))]
+    #[test]
+    fn fuse_and_the_gateway_find_the_master_like_the_rest() {
+        let Command::Fuse(args) = parse(&[
+            "fuse",
+            "--mountpoint",
+            "/mnt/open",
+            "--master",
+            "http://10.0.0.1:9000",
+            "--attr-ttl-ms",
+            "2000",
+            "--entry-ttl-ms",
+            "3000",
+            "--allow-other",
+        ])
+        .unwrap() else {
+            panic!("expected a fuse command")
+        };
+        assert_eq!(args.mountpoint, PathBuf::from("/mnt/open"));
+        assert_eq!(args.cluster.master, "http://10.0.0.1:9000");
+        assert_eq!(
+            (args.attr_ttl_ms, args.entry_ttl_ms),
+            (Some(2000), Some(3000))
+        );
+        assert!(args.allow_other);
+
+        // The Master is the local one unless said otherwise; the rest is what the mount makes of it.
+        let Command::Fuse(args) = parse(&["fuse", "--mountpoint", "/mnt/open"]).unwrap() else {
+            panic!("expected a fuse command")
+        };
+        assert_eq!(args.cluster.master, "http://127.0.0.1:9000");
+        assert_eq!(
+            (args.attr_ttl_ms, args.entry_ttl_ms, args.allow_other),
+            (None, None, false)
+        );
+        // Nowhere to mount is nowhere to mount.
+        assert!(parse(&["fuse"]).is_err());
+
+        let Command::S3Gateway(args) = parse(&[
+            "s3-gateway",
+            "--listen",
+            "0.0.0.0:9300",
+            "--master",
+            "http://10.0.0.1:9000",
+        ])
+        .unwrap() else {
+            panic!("expected an s3-gateway command")
+        };
+        assert_eq!(
+            (args.listen, args.cluster.master.as_str()),
+            (addr("0.0.0.0:9300"), "http://10.0.0.1:9000")
+        );
+        let Command::S3Gateway(args) = parse(&["s3-gateway"]).unwrap() else {
+            panic!("expected an s3-gateway command")
+        };
+        assert_eq!(
+            (args.listen, args.cluster.master.as_str()),
+            (addr("127.0.0.1:9300"), "http://127.0.0.1:9000")
+        );
+        assert!(parse(&["s3-gateway", "--listen", "nowhere"]).is_err());
     }
 
     #[test]

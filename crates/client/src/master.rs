@@ -2,15 +2,16 @@
 
 use std::{future::Future, time::Duration};
 
-use open_common::{MountConfig, MountId, Result, UfsCredentials};
+use open_common::{JobId, MountConfig, MountId, Result, UfsCredentials};
 use tonic::transport::Channel;
 
 use crate::{
-    MountInfo,
+    JobInfo, JobSpec, MountInfo,
     pb::master::v1::{
-        self as master, CreateMountRequest, DeleteMountRequest, GetTopologyRequest,
-        ListMountsRequest, UpdateMountCredentialsRequest,
-        cluster_service_client::ClusterServiceClient, mount_service_client::MountServiceClient,
+        self as master, CancelJobRequest, CreateMountRequest, DeleteMountRequest,
+        GetJobStatusRequest, GetTopologyRequest, ListMountsRequest, SubmitJobRequest,
+        UpdateMountCredentialsRequest, cluster_service_client::ClusterServiceClient,
+        job_service_client::JobServiceClient, mount_service_client::MountServiceClient,
     },
     rpc,
     topology::Topology,
@@ -24,6 +25,7 @@ pub(crate) struct MasterClient {
     pub(crate) addr: String,
     mounts: MountServiceClient<Channel>,
     cluster: ClusterServiceClient<Channel>,
+    jobs: JobServiceClient<Channel>,
 }
 
 impl MasterClient {
@@ -33,7 +35,8 @@ impl MasterClient {
             limit,
             addr: addr.to_owned(),
             mounts: MountServiceClient::new(channel.clone()),
-            cluster: ClusterServiceClient::new(channel),
+            cluster: ClusterServiceClient::new(channel.clone()),
+            jobs: JobServiceClient::new(channel),
         })
     }
 
@@ -98,6 +101,34 @@ impl MasterClient {
             .call(self.mounts.clone().update_mount_credentials(request))
             .await?;
         Ok(response.into())
+    }
+
+    /// Queues a job; the result describes it as the Master took it.
+    pub async fn submit_job(&self, spec: JobSpec) -> Result<JobInfo> {
+        let request = SubmitJobRequest {
+            kind: spec.kind.to_wire() as i32,
+            mount_id: spec.mount_id,
+            target_path: spec.path,
+            recursive: spec.recursive,
+            replicas: spec.replicas,
+            bandwidth_limit: spec.bandwidth_limit,
+        };
+        let info = self.call(self.jobs.clone().submit_job(request)).await?;
+        JobInfo::from_wire(info)
+    }
+
+    /// A job as the Master sees it now.
+    pub async fn get_job_status(&self, job_id: JobId) -> Result<JobInfo> {
+        let request = GetJobStatusRequest { job_id };
+        let info = self.call(self.jobs.clone().get_job_status(request)).await?;
+        JobInfo::from_wire(info)
+    }
+
+    /// Asks for a job to stop.
+    pub async fn cancel_job(&self, job_id: JobId) -> Result<()> {
+        self.call(self.jobs.clone().cancel_job(CancelJobRequest { job_id }))
+            .await?;
+        Ok(())
     }
 }
 
