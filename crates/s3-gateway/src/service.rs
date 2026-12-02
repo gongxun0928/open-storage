@@ -269,7 +269,7 @@ impl S3 for Gateway {
         let dir = self.bucket(&bucket).await?;
         let file = self.object(&dir, &key).await?;
         let pinned = file.attr();
-        check_conditions(if_match, if_none_match, &pinned.etag)?;
+        check_conditions(if_match.clone(), if_none_match.clone(), &pinned.etag)?;
         // What the range asks for. How much of it there is, is the version's
         // to say: the object may have moved on by the first byte.
         let (offset, len) = match &range {
@@ -277,6 +277,9 @@ impl S3 for Gateway {
             Some(range) => byte_range(range, pinned.size)?,
         };
         let (version, first, rest) = file.stream(offset, len).await.map_err(internal)?;
+        if version.file_version != pinned.file_version {
+            check_conditions(if_match, if_none_match, &version.etag)?;
+        }
         // Nothing is left of the range on the version the bytes belong to.
         if range.is_some() && offset >= version.size {
             return Err(invalid_range(version.size));

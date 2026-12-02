@@ -250,7 +250,7 @@ impl meta_service_server::MetaService for Service {
             });
         }
         let next_page_token = if more {
-            entries.last().unwrap().name.clone()
+            entries.last().map(|e| e.name.clone()).unwrap_or_default()
         } else {
             String::new()
         };
