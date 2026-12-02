@@ -1,0 +1,245 @@
+syntax = "proto3";
+
+// Cluster control plane: mount registry, worker membership and slot routing, jobs.
+package open.master.v1;
+
+// Credentials of a mounted bucket. Only ever sent to workers.
+message UfsCredentials {
+  message AccessKey {
+    string access_key_id = 1;
+    string secret_access_key = 2;
+  }
+
+  // Unset means anonymous access to a public bucket.
+  oneof kind {
+    // Static access key pair.
+    AccessKey access_key = 1;
+    // Opaque reference resolved by the worker's credential provider.
+    string reference = 2;
+  }
+}
+
+// One mounted object-store location.
+message MountInfo {
+  uint32 mount_id = 1;
+  // Unique name the mount is exposed under.
+  string name = 2;
+  string endpoint = 3;
+  // Signing region.
+  string region = 9;
+  string bucket = 4;
+  // Key prefix every `ufs_rel_path` is relative to.
+  string prefix = 5;
+  UfsCredentials credentials = 6;
+  // Bumps on every credential rotation; workers reject requests carrying an older one.
+  uint64 mount_rev = 7;
+  // Default block size of files imported under this mount.
+  uint32 block_size = 8;
+}
+
+service MountService {
+  // Fails with `AlreadyExists` when `name` is taken.
+  rpc CreateMount(CreateMountRequest) returns (MountInfo);
+  rpc DeleteMount(DeleteMountRequest) returns (DeleteMountResponse);
+  rpc ListMounts(ListMountsRequest) returns (ListMountsResponse);
+  // Rotates the credentials of a mount; the result carries an incremented `mount_rev`.
+  rpc UpdateMountCredentials(UpdateMountCredentialsRequest) returns (MountInfo);
+}
+
+message CreateMountRequest {
+  string name = 1;
+  string endpoint = 2;
+  string bucket = 3;
+  string prefix = 4;
+  UfsCredentials credentials = 5;
+  // Signing region.
+  string region = 7;
+  // 0 picks the server default (4 MiB).
+  uint32 block_size = 6;
+}
+
+message DeleteMountRequest {
+  uint32 mount_id = 1;
+}
+
+message DeleteMountResponse {}
+
+message ListMountsRequest {}
+
+message ListMountsResponse {
+  repeated MountInfo mounts = 1;
+}
+
+message UpdateMountCredentialsRequest {
+  uint32 mount_id = 1;
+  UfsCredentials credentials = 2;
+}
+
+message DiskInfo {
+  // 16-byte persistent identity from the disk's `disk.meta`.
+  bytes disk_id = 1;
+  // Mount point of the cache disk.
+  string path = 2;
+  uint64 capacity_bytes = 3;
+}
+
+message WorkerInfo {
+  uint64 worker_id = 1;
+  // Control-plane gRPC address, `host:port`.
+  string control_addr = 2;
+  // Data-plane TCP address, `host:port`.
+  string data_addr = 3;
+}
+
+message DiskStatus {
+  bytes disk_id = 1;
+  uint64 used_bytes = 2;
+  // Empty while the disk is healthy, otherwise why it stopped serving cache.
+  string error = 3;
+}
+
+message RegisterWorkerRequest {
+  // 0 asks for a new id; otherwise the id assigned before a restart, to reclaim it.
+  uint64 worker_id = 1;
+  string control_addr = 2;
+  string data_addr = 3;
+  repeated DiskInfo disks = 4;
+}
+
+message RegisterWorkerResponse {
+  uint64 worker_id = 1;
+  // Complete cluster view to start from.
+  ClusterView view = 2;
+}
+
+message HeartbeatRequest {
+  uint64 worker_id = 1;
+  repeated DiskStatus disks = 2;
+  // Version of the slot table the worker holds; 0 when it holds none.
+  uint64 known_slot_table_version = 3;
+  // Mount table revision the worker holds; 0 when it holds none.
+  uint64 known_mount_table_rev = 4;
+}
+
+message SlotEntry {
+  uint32 slot_id = 1;
+  // Grows every time the placement of the slot changes.
+  uint64 epoch = 2;
+  uint64 primary = 3;
+  // Replica workers, `primary` excluded.
+  repeated uint64 replicas = 4;
+  // Primary the slot is migrating away from: single-hop PeerSource target.
+  optional uint64 prev_primary = 5;
+}
+
+message SlotTable {
+  uint32 slot_count = 1;
+  uint64 version = 2;
+  // true: `entries` is the whole table and replaces the local one.
+  // false: `entries` only holds the slots that changed since `known_slot_table_version`.
+  bool full = 3;
+  repeated SlotEntry entries = 4;
+}
+
+message MetaRoute {
+  // Inclusive `inode_id` range served by this MetaStore shard.
+  uint64 inode_id_start = 1;
+  uint64 inode_id_end = 2;
+  // Address of the shard's Raft leader.
+  string address = 3;
+}
+
+message ClusterView {
+  SlotTable slot_table = 1;
+  uint64 mount_table_rev = 2;
+  // Mounts with credentials; empty unless the worker's `known_mount_table_rev` is stale.
+  repeated MountInfo mounts = 3;
+  // Every live worker.
+  repeated WorkerInfo workers = 4;
+  repeated MetaRoute meta_routes = 5;
+}
+
+service ClusterService {
+  rpc RegisterWorker(RegisterWorkerRequest) returns (RegisterWorkerResponse);
+  // Carries the slot table (full or delta), the mount table revision and `MetaRoute`s.
+  rpc Heartbeat(HeartbeatRequest) returns (ClusterView);
+  // Cluster snapshot for clients; never carries credentials.
+  rpc GetTopology(GetTopologyRequest) returns (GetTopologyResponse);
+}
+
+message GetTopologyRequest {}
+
+message GetTopologyResponse {
+  // Always full.
+  SlotTable slot_table = 1;
+  repeated WorkerInfo workers = 2;
+  repeated MetaRoute meta_routes = 3;
+}
+
+enum JobKind {
+  JOB_KIND_UNSPECIFIED = 0;
+  // Warm up the metadata and cache blocks of a path from UFS.
+  JOB_KIND_LOAD = 1;
+  // Evict the cached blocks of a path.
+  JOB_KIND_FREE = 2;
+  // Spread cached blocks to a slot's replica workers over PeerSource.
+  JOB_KIND_REPLICATE = 3;
+}
+
+enum JobState {
+  JOB_STATE_UNSPECIFIED = 0;
+  JOB_STATE_PENDING = 1;
+  JOB_STATE_RUNNING = 2;
+  JOB_STATE_SUCCEEDED = 3;
+  JOB_STATE_FAILED = 4;
+  JOB_STATE_CANCELLED = 5;
+}
+
+message SubmitJobRequest {
+  JobKind kind = 1;
+  uint32 mount_id = 2;
+  // Path relative to the mount root.
+  string target_path = 3;
+  // Also cover the subtree below a directory.
+  bool recursive = 4;
+  // Copies per block to end up with, primary included (Replicate only).
+  uint32 replicas = 5;
+  // Per-worker cap in bytes per second; 0 means unlimited.
+  uint64 bandwidth_limit = 6;
+}
+
+message JobProgress {
+  uint64 total_blocks = 1;
+  uint64 done_blocks = 2;
+  uint64 failed_blocks = 3;
+}
+
+message JobInfo {
+  uint64 job_id = 1;
+  JobKind kind = 2;
+  uint32 mount_id = 3;
+  string target_path = 4;
+  bool recursive = 5;
+  uint32 replicas = 6;
+  uint64 bandwidth_limit = 7;
+  JobState state = 8;
+  // Why the job failed; empty otherwise.
+  string error = 9;
+  JobProgress progress = 10;
+}
+
+message GetJobStatusRequest {
+  uint64 job_id = 1;
+}
+
+message CancelJobRequest {
+  uint64 job_id = 1;
+}
+
+message CancelJobResponse {}
+
+service JobService {
+  rpc SubmitJob(SubmitJobRequest) returns (JobInfo);
+  rpc GetJobStatus(GetJobStatusRequest) returns (JobInfo);
+  rpc CancelJob(CancelJobRequest) returns (CancelJobResponse);
+}

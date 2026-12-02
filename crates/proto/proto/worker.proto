@@ -1,0 +1,50 @@
+syntax = "proto3";
+
+// Worker-side control plane: tasks pushed by the Master.
+package open.worker.v1;
+
+import "master.proto";
+
+// Everything needed to fetch one block; mirrors the data-plane `ReadBlockReq`.
+message BlockMeta {
+  uint32 mount_id = 1;
+  uint64 mount_rev = 2;
+  uint64 inode_id = 3;
+  uint64 file_version = 4;
+  uint32 block_idx = 5;
+  uint32 block_size = 6;
+  string ufs_rel_path = 7;
+  string etag = 8;
+}
+
+message SubmitTaskRequest {
+  uint64 job_id = 1;
+  uint64 task_id = 2;
+  open.master.v1.JobKind kind = 3;
+  repeated BlockMeta blocks = 4;
+  // Data-plane address of the peer that already holds the blocks: the slot's
+  // primary for Replicate, or its `prev_primary` while it migrates.
+  string source_peer_hint = 5;
+}
+
+message SubmitTaskResponse {}
+
+message CancelJobRequest {
+  uint64 job_id = 1;
+}
+
+message CancelJobResponse {}
+
+message GetWorkerStatsRequest {}
+
+message WorkerStats {
+  uint64 running_tasks = 1;
+  uint64 cache_used_bytes = 2;
+  repeated open.master.v1.DiskStatus disks = 3;
+}
+
+service WorkerControlService {
+  rpc SubmitTask(SubmitTaskRequest) returns (SubmitTaskResponse);
+  rpc CancelJob(CancelJobRequest) returns (CancelJobResponse);
+  rpc GetWorkerStats(GetWorkerStatsRequest) returns (WorkerStats);
+}
