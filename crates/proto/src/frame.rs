@@ -208,7 +208,7 @@ pub async fn read_block(
     if expected_len > requested_len {
         return Err(invalid("response exceeds requested range"));
     }
-    let mut data = Vec::new();
+    let mut data = Vec::with_capacity(expected_len as usize);
     loop {
         let frame = Frame::read_from(input).await?;
         if frame.request_id != request_id {
