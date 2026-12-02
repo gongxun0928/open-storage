@@ -249,7 +249,7 @@ impl JobScheduler {
                 etag: file.etag.clone(),
             };
             primary.entry(slot.primary).or_default().push(block.clone());
-            let copies_wanted = if job.kind == JobKind::Replicate && job.replicas > 0 {
+            let copies_wanted = if job.kind != JobKind::Free && job.replicas > 0 {
                 job.replicas as usize - 1
             } else {
                 slot.replicas.len()
@@ -288,7 +288,7 @@ impl JobScheduler {
                 None => String::new(),
             };
             // Stable across restart; a changed placement or block set denotes a different task.
-            let mut id = open_common::slot_hash(file.inode_id, kind as u32);
+            let mut id = open_common::slot_hash(file.inode_id ^ job.job_id, kind as u32);
             for value in [
                 file.file_version,
                 file.mount_rev,
