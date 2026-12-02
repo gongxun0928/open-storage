@@ -91,6 +91,7 @@ pub async fn start(config: S3GatewayConfig) -> Result<S3GatewayHandle> {
         let serving = async {
             loop {
                 let (stream, _) = listener.accept().await?;
+                let _ = stream.set_nodelay(true);
                 let s3 = s3.clone();
                 connections.spawn(async move {
                     // How a connection ends is its client's business, or the

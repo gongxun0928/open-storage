@@ -38,6 +38,7 @@ struct Mount {
 }
 pub(crate) struct Mounts {
     table: RwLock<HashMap<u32, Arc<Mount>>>,
+    sizes: RwLock<HashMap<(u64, u64), u64>>,
     factory: UfsFactory,
     counted: Arc<Metrics>,
 }
@@ -45,9 +46,13 @@ impl Mounts {
     pub fn new(factory: UfsFactory, counted: Arc<Metrics>) -> Self {
         Self {
             table: Default::default(),
+            sizes: Default::default(),
             factory,
             counted,
         }
+    }
+    pub fn known_size(&self, inode_id: u64, file_version: u64) -> Option<u64> {
+        self.sizes.read().get(&(inode_id, file_version)).copied()
     }
     pub fn replace(&self, view: ClusterView) {
         let mut table = self.table.write();
@@ -96,8 +101,17 @@ impl Mounts {
 #[async_trait]
 impl FetchSource for Mounts {
     async fn file_size(&self, m: &FetchBlockMeta) -> Result<u64> {
+        if let Some(size) = self.known_size(m.key.inode_id, m.key.file_version) {
+            return Ok(size);
+        }
         let mount = self.lookup(m.mount_id, m.mount_rev)?;
-        self.source(&mount).await?.file_size(m).await
+        let size = self.source(&mount).await?.file_size(m).await?;
+        let mut sizes = self.sizes.write();
+        if sizes.len() >= 65_536 {
+            sizes.clear();
+        }
+        sizes.insert((m.key.inode_id, m.key.file_version), size);
+        Ok(size)
     }
     async fn fetch(&self, m: &FetchBlockMeta) -> Result<Bytes> {
         let mount = self.lookup(m.mount_id, m.mount_rev)?;

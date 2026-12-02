@@ -4,9 +4,13 @@ use open_common::{BlockKey, Error, Result, metrics::Metrics, validate_block_size
 use open_fetch::{FetchBlockMeta, FetchPolicy, FetchPriority, FetchRequest, P0FetchEngine};
 use open_proto::frame::*;
 use parking_lot::RwLock;
-use std::sync::{Arc, atomic::Ordering};
+use std::{
+    sync::{Arc, atomic::Ordering},
+    time::Duration,
+};
 use tokio::{
     net::{TcpListener, TcpStream},
+    sync::{Notify, watch},
     task::JoinSet,
 };
 
@@ -16,7 +20,14 @@ async fn read(
     mounts: &Mounts,
     routes: &RwLock<Routes>,
     engine: &P0FetchEngine,
+    sync_now: &Notify,
+    rev_rx: &mut watch::Receiver<u64>,
 ) -> Result<Bytes> {
+    if let Err(Error::InvalidMount(_)) = mounts.validate(req.mount_id, req.mount_rev) {
+        let _ = rev_rx.borrow_and_update();
+        sync_now.notify_one();
+        let _ = tokio::time::timeout(Duration::from_millis(500), rev_rx.changed()).await;
+    }
     mounts.validate(req.mount_id, req.mount_rev)?;
     validate_block_size(req.block_size).map_err(|e| Error::OutOfRange(e.to_string()))?;
     let end = req
@@ -70,6 +81,8 @@ async fn connection(
     routes: Arc<RwLock<Routes>>,
     engine: P0FetchEngine,
     counted: Arc<Metrics>,
+    sync_now: Arc<Notify>,
+    mut rev_rx: watch::Receiver<u64>,
 ) -> Result<()> {
     let mut last_end = None;
     loop {
@@ -82,7 +95,17 @@ async fn connection(
         match frame.payload {
             Payload::Ping => response(Payload::Pong).write_to(&mut stream).await?,
             Payload::ReadBlockReq(req) => {
-                let data = match read(&req, frame.flags, &mounts, &routes, &engine).await {
+                let data = match read(
+                    &req,
+                    frame.flags,
+                    &mounts,
+                    &routes,
+                    &engine,
+                    &sync_now,
+                    &mut rev_rx,
+                )
+                .await
+                {
                     Ok(data) => data,
                     Err(e) => {
                         if matches!(e, Error::StaleVersion(_)) {
@@ -104,6 +127,9 @@ async fn connection(
                     if last_end == Some((req.inode_id, req.file_version, start))
                         && end.is_multiple_of(u64::from(req.block_size))
                         && let Some(next) = req.block_idx.checked_add(1)
+                        && mounts
+                            .known_size(req.inode_id, req.file_version)
+                            .is_none_or(|sz| u64::from(next) * u64::from(req.block_size) < sz)
                     {
                         let routes = routes.read();
                         if routes.local_primary(req.inode_id, next) {
@@ -148,19 +174,31 @@ async fn connection(
         }
     }
 }
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn serve(
     listener: TcpListener,
     mounts: Arc<Mounts>,
     routes: Arc<RwLock<Routes>>,
     engine: P0FetchEngine,
     counted: Arc<Metrics>,
+    sync_now: Arc<Notify>,
+    rev_rx: watch::Receiver<u64>,
     connections: &mut JoinSet<Result<()>>,
 ) -> Result<()> {
     loop {
         tokio::select! {
             result = listener.accept() => {
                 let (stream, _) = result?;
-                connections.spawn(connection(stream, mounts.clone(), routes.clone(), engine.clone(), counted.clone()));
+                let _ = stream.set_nodelay(true);
+                connections.spawn(connection(
+                    stream,
+                    mounts.clone(),
+                    routes.clone(),
+                    engine.clone(),
+                    counted.clone(),
+                    sync_now.clone(),
+                    rev_rx.clone(),
+                ));
             }
             Some(_)=connections.join_next()=>{}
         }

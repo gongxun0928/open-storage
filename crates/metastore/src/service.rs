@@ -58,7 +58,8 @@ pub struct Cache {
 pub struct Service {
     pub db: Store,
     pub node: RaftNode,
-    pub master: MountServiceClient<Channel>,
+    pub masters: Vec<MountServiceClient<Channel>>,
+    pub master_idx: std::sync::atomic::AtomicUsize,
     pub factory: UfsFactory,
     pub cache: Mutex<Cache>,
     pub peers: std::collections::BTreeMap<u64, Channel>,
@@ -68,18 +69,32 @@ pub struct Service {
     pub locks: [Mutex<()>; 128],
 }
 impl Service {
-    async fn sync_mounts(&self) -> Result<tokio::sync::MutexGuard<'_, Cache>, Status> {
-        let mut c = self.cache.lock().await;
-        let mounts: HashMap<_, _> = self
-            .master
-            .clone()
-            .list_mounts(master::ListMountsRequest {})
-            .await?
-            .into_inner()
-            .mounts
+    pub(crate) async fn sync_mounts(&self) -> Result<tokio::sync::MutexGuard<'_, Cache>, Status> {
+        let start = self.master_idx.load(std::sync::atomic::Ordering::Relaxed) % self.masters.len();
+        let mut last_err = Status::unavailable("no master endpoints");
+        let mut fetched = None;
+        for step in 0..self.masters.len() {
+            let idx = (start + step) % self.masters.len();
+            match self.masters[idx]
+                .clone()
+                .list_mounts(master::ListMountsRequest {})
+                .await
+            {
+                Ok(resp) => {
+                    self.master_idx
+                        .store(idx, std::sync::atomic::Ordering::Relaxed);
+                    fetched = Some(resp.into_inner().mounts);
+                    break;
+                }
+                Err(err) => last_err = err,
+            }
+        }
+        let mounts: HashMap<_, _> = fetched
+            .ok_or(last_err)?
             .into_iter()
             .map(|m| (m.mount_id, m))
             .collect();
+        let mut c = self.cache.lock().await;
         let old = std::mem::replace(&mut c.mounts, mounts.clone());
         c.stores
             .retain(|id, _| mounts.get(id).is_some_and(|m| old.get(id) == Some(m)));

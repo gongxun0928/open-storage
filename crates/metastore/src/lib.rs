@@ -76,10 +76,23 @@ pub async fn start_with_options(
     };
     let listener = tokio::net::TcpListener::bind(config.listen_addr).await?;
     let addr = listener.local_addr()?;
-    let master = tonic::transport::Endpoint::from_shared(config.master_addr)
-        .map_err(|e| Error::InvalidArgument(e.to_string()))?
-        .timeout(std::time::Duration::from_secs(5))
-        .connect_lazy();
+    let masters: Vec<_> = config
+        .master_addr
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|addr| {
+            let ch = tonic::transport::Endpoint::from_shared(addr.to_owned())
+                .map_err(|e| Error::InvalidArgument(e.to_string()))?
+                .connect_timeout(std::time::Duration::from_secs(2))
+                .timeout(std::time::Duration::from_secs(5))
+                .connect_lazy();
+            Ok(MountServiceClient::new(ch))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    if masters.is_empty() {
+        return Err(Error::InvalidArgument("empty master_addr".into()));
+    }
     let mut peers = BTreeMap::new();
     for (&id, raft_addr) in &config.raft.peers {
         if id == config.raft.node_id {
@@ -110,7 +123,8 @@ pub async fn start_with_options(
     let svc = service::Service {
         node: node.clone(),
         db,
-        master: MountServiceClient::new(master),
+        masters,
+        master_idx: std::sync::atomic::AtomicUsize::new(0),
         factory,
         peers,
         negative_ttl: options.negative_ttl,

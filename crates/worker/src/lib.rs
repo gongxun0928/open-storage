@@ -75,9 +75,16 @@ pub async fn start_with_ufs_factory(
     let control = TcpListener::bind(config.control_addr).await?;
     let data_addr = data.local_addr()?;
     let control_addr = control.local_addr()?;
-    let mut master = ClusterServiceClient::connect(config.master_addr.clone())
-        .await
-        .map_err(|e| Error::Internal(e.to_string()))?;
+    let master_addrs: Vec<String> = config
+        .master_addr
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .collect();
+    if master_addrs.is_empty() {
+        return Err(Error::InvalidArgument("empty master_addr".into()));
+    }
     let store = Arc::new(ShardedFoyerStore::open(&config.disks).await?);
     let register = RegisterWorkerRequest {
         worker_id: 0,
@@ -85,11 +92,26 @@ pub async fn start_with_ufs_factory(
         control_addr: control_addr.to_string(),
         disks: store.info(),
     };
-    let registration = master
-        .register_worker(register.clone())
-        .await
-        .map_err(|e| Error::Internal(e.to_string()))?
-        .into_inner();
+    let mut master_idx = 0usize;
+    let mut master_opt = None;
+    let mut reg_opt = None;
+    let mut last_err = String::new();
+    for (idx, addr) in master_addrs.iter().enumerate() {
+        match ClusterServiceClient::connect(addr.clone()).await {
+            Ok(mut client) => match client.register_worker(register.clone()).await {
+                Ok(resp) => {
+                    master_idx = idx;
+                    master_opt = Some(client);
+                    reg_opt = Some(resp.into_inner());
+                    break;
+                }
+                Err(e) => last_err = e.to_string(),
+            },
+            Err(e) => last_err = e.to_string(),
+        }
+    }
+    let mut master = master_opt.ok_or_else(|| Error::Internal(last_err.clone()))?;
+    let registration = reg_opt.ok_or(Error::Internal(last_err))?;
     let counted = Arc::new(Metrics::default());
     let mounts = Arc::new(Mounts::new(factory, counted.clone()));
     let routes = Arc::new(parking_lot::RwLock::new(peer::Routes::default()));
@@ -99,6 +121,7 @@ pub async fn start_with_ufs_factory(
         revision = view.mount_table_rev;
         mounts.replace(view);
     }
+    let (rev_tx, rev_rx) = tokio::sync::watch::channel(revision);
     let engine = P0FetchEngine::with_peer_and_qos(
         store.clone(),
         mounts.clone(),
@@ -142,6 +165,7 @@ pub async fn start_with_ufs_factory(
                         if view.mount_table_rev != revision {
                             revision = view.mount_table_rev;
                             mounts.replace(view);
+                            rev_tx.send_replace(revision);
                         }
                     }
                     Err(s) if s.code() == tonic::Code::NotFound => {
@@ -155,12 +179,23 @@ pub async fn start_with_ufs_factory(
                                     routes.write().update(id, &view);
                                     revision = view.mount_table_rev;
                                     mounts.replace(view);
+                                    rev_tx.send_replace(revision);
                                 }
                             }
                             Err(error) => tracing::warn!(%error,"worker registration failed"),
                         }
                     }
-                    Err(error) => tracing::warn!(%error,"worker heartbeat failed"),
+                    Err(error) => {
+                        tracing::warn!(%error, "worker heartbeat failed");
+                        if master_addrs.len() > 1 {
+                            master_idx = (master_idx + 1) % master_addrs.len();
+                            if let Ok(client) =
+                                ClusterServiceClient::connect(master_addrs[master_idx].clone()).await
+                            {
+                                master = client;
+                            }
+                        }
+                    }
                 }
             }
         };
@@ -174,7 +209,16 @@ pub async fn start_with_ufs_factory(
         let mut connections = tokio::task::JoinSet::new();
         let result = tokio::select! {
             _ = rx => Ok(()),
-            r = data::serve(data, mounts.clone(), routes.clone(), engine.clone(), counted.clone(), &mut connections) => r,
+            r = data::serve(
+                data,
+                mounts.clone(),
+                routes.clone(),
+                engine.clone(),
+                counted.clone(),
+                sync_now.clone(),
+                rev_rx,
+                &mut connections,
+            ) => r,
             r = &mut grpc => {
                 connections.shutdown().await;
                 engine.stop_readahead().await;
