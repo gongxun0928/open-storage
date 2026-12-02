@@ -1,0 +1,488 @@
+use super::FuseMountConfig;
+use fuser::*;
+use open_client::{CacheFileSystem, DirEntry, InodeAttr, InodeKind, OpenFile};
+use open_common::{Error, ROOT_INODE_ID};
+use std::{
+    collections::HashMap,
+    ffi::OsStr,
+    future::Future,
+    time::{Duration, SystemTime},
+};
+use tokio::sync::{mpsc, oneshot};
+
+type Posix<T> = Result<T, i32>;
+fn errno(error: Error) -> i32 {
+    match error {
+        Error::NotFound(_) => libc::ENOENT,
+        Error::InvalidArgument(_) | Error::OutOfRange(_) => libc::EINVAL,
+        Error::Cancelled(_) => libc::EINTR,
+        _ => libc::EIO,
+    }
+}
+fn kind(kind: InodeKind) -> FileType {
+    match kind {
+        InodeKind::Directory => FileType::Directory,
+        InodeKind::File => FileType::RegularFile,
+    }
+}
+fn attr(a: &InodeAttr) -> FileAttr {
+    let dir = a.kind == InodeKind::Directory;
+    let mtime =
+        SystemTime::UNIX_EPOCH + Duration::from_millis(a.mtime_ms.unwrap_or(0).max(0) as u64);
+    FileAttr {
+        ino: a.inode_id,
+        size: a.size,
+        blocks: a.size.div_ceil(512),
+        atime: mtime,
+        mtime,
+        ctime: mtime,
+        crtime: mtime,
+        kind: kind(a.kind),
+        perm: if dir { 0o555 } else { 0o444 },
+        nlink: if dir { 2 } else { 1 },
+        uid: 0,
+        gid: 0,
+        rdev: 0,
+        blksize: a.block_size.max(4096),
+        flags: 0,
+    }
+}
+
+// The callback bridge uses the same inode and handle operations as the SDK.
+trait Metadata: Clone + Send + Sync + 'static {
+    type File: File;
+    fn lookup(
+        &self,
+        parent: u64,
+        name: &str,
+    ) -> impl Future<Output = open_common::Result<InodeAttr>> + Send;
+    fn getattr(&self, ino: u64) -> impl Future<Output = open_common::Result<InodeAttr>> + Send;
+    fn read_dir(&self, ino: u64)
+    -> impl Future<Output = open_common::Result<Vec<DirEntry>>> + Send;
+    fn open(&self, path: &str) -> impl Future<Output = open_common::Result<Self::File>> + Send;
+}
+trait File: Clone + Send + Sync + 'static {
+    fn attr(&self) -> &InodeAttr;
+    fn read_at(
+        &self,
+        offset: u64,
+        len: u64,
+    ) -> impl Future<Output = open_common::Result<bytes::Bytes>> + Send;
+}
+impl Metadata for CacheFileSystem {
+    type File = OpenFile;
+    async fn lookup(&self, parent: u64, name: &str) -> open_common::Result<InodeAttr> {
+        self.lookup(parent, name).await
+    }
+    async fn getattr(&self, ino: u64) -> open_common::Result<InodeAttr> {
+        self.getattr(ino).await
+    }
+    async fn read_dir(&self, ino: u64) -> open_common::Result<Vec<DirEntry>> {
+        self.read_dir(ino).await
+    }
+    async fn open(&self, path: &str) -> open_common::Result<Self::File> {
+        self.open(path).await
+    }
+}
+impl File for OpenFile {
+    fn attr(&self) -> &InodeAttr {
+        self.attr()
+    }
+    async fn read_at(&self, offset: u64, len: u64) -> open_common::Result<bytes::Bytes> {
+        self.read_at(offset, len).await
+    }
+}
+pub struct OpenFuseFs {
+    bridge: Bridge<CacheFileSystem>,
+    attr_ttl: Duration,
+    entry_ttl: Duration,
+}
+impl OpenFuseFs {
+    pub fn new(client: CacheFileSystem, config: &FuseMountConfig) -> Self {
+        Self {
+            bridge: Bridge::new(client),
+            attr_ttl: Duration::from_millis(config.attr_ttl_ms),
+            entry_ttl: Duration::from_millis(config.entry_ttl_ms),
+        }
+    }
+}
+struct Bridge<B: Metadata> {
+    client: B,
+    queue: mpsc::Sender<futures::future::BoxFuture<'static, ()>>,
+    handles: HashMap<u64, B::File>,
+    next: u64,
+}
+impl<B: Metadata> Bridge<B> {
+    fn new(client: B) -> Self {
+        let (queue, mut rx) = mpsc::channel::<futures::future::BoxFuture<'static, ()>>(32);
+        tokio::spawn(async move {
+            while let Some(job) = rx.recv().await {
+                job.await;
+            }
+        });
+        Self {
+            client,
+            queue,
+            handles: HashMap::new(),
+            next: 1,
+        }
+    }
+    fn call<T: Send + 'static, F: Future<Output = Posix<T>> + Send + 'static>(
+        &self,
+        op: impl FnOnce(B) -> F,
+    ) -> Posix<T> {
+        let (tx, rx) = oneshot::channel();
+        let future = op(self.client.clone());
+        self.queue
+            .blocking_send(Box::pin(async move {
+                let _ = tx.send(future.await);
+            }))
+            .map_err(|_| libc::EIO)?;
+        rx.blocking_recv().map_err(|_| libc::EIO)?
+    }
+    fn lookup(&self, parent: u64, name: &OsStr) -> Posix<FileAttr> {
+        let name = name.to_str().ok_or(libc::ENOENT)?.to_string();
+        self.call(
+            move |fs| async move { Ok(attr(&fs.lookup(parent, &name).await.map_err(errno)?)) },
+        )
+    }
+    fn metadata(&self, ino: u64) -> Posix<FileAttr> {
+        self.call(move |fs| async move { Ok(attr(&fs.getattr(ino).await.map_err(errno)?)) })
+    }
+    fn entries(&self, ino: u64) -> Posix<Vec<DirEntry>> {
+        self.call(move |fs| async move {
+            let dir = fs.getattr(ino).await.map_err(errno)?;
+            if dir.kind != InodeKind::Directory {
+                return Err(libc::ENOTDIR);
+            }
+            let mut result = vec![
+                DirEntry {
+                    inode_id: ino,
+                    name: ".".into(),
+                    kind: InodeKind::Directory,
+                },
+                DirEntry {
+                    inode_id: dir.parent_id.max(ROOT_INODE_ID),
+                    name: "..".into(),
+                    kind: InodeKind::Directory,
+                },
+            ];
+            result.extend(fs.read_dir(ino).await.map_err(errno)?);
+            Ok(result)
+        })
+    }
+    fn open_handle(&mut self, ino: u64, flags: i32) -> Posix<u64> {
+        check_flags(flags)?;
+        let file = self.call(move |fs| async move {
+            let mut a = fs.getattr(ino).await.map_err(errno)?;
+            if a.kind == InodeKind::Directory {
+                return Err(libc::EISDIR);
+            }
+            let mut names = Vec::new();
+            while a.inode_id != ROOT_INODE_ID {
+                names.push(a.name);
+                if a.parent_id == ROOT_INODE_ID {
+                    break;
+                }
+                a = fs.getattr(a.parent_id).await.map_err(errno)?;
+            }
+            names.reverse();
+            let file = fs.open(&names.join("/")).await.map_err(errno)?;
+            if file.attr().inode_id != ino {
+                return Err(libc::ESTALE);
+            }
+            Ok(file)
+        })?;
+        let fh = self.next;
+        self.next += 1;
+        self.handles.insert(fh, file);
+        Ok(fh)
+    }
+    fn read_range(&self, ino: u64, fh: u64, offset: i64, size: u32) -> Posix<bytes::Bytes> {
+        let file = self
+            .handles
+            .get(&fh)
+            .filter(|f| f.attr().inode_id == ino)
+            .ok_or(libc::EBADF)?
+            .clone();
+        let offset = u64::try_from(offset).map_err(|_| libc::EINVAL)?;
+        let len = u64::from(size).min(file.attr().size.saturating_sub(offset));
+        if len == 0 {
+            return Ok(bytes::Bytes::new());
+        }
+        self.call(move |fs| async move {
+            let bytes = file.read_at(offset, len).await.map_err(errno)?;
+            // read_at may refresh and retry. The metadata version increases
+            // monotonically. Only deliver bytes while the pinned version is current.
+            let current = fs.getattr(ino).await.map_err(errno)?;
+            verify_version(file.attr(), &current)?;
+            Ok(bytes)
+        })
+    }
+}
+fn verify_version(pinned: &InodeAttr, current: &InodeAttr) -> Posix<()> {
+    if current.file_version != pinned.file_version || current.etag != pinned.etag {
+        Err(libc::EIO)
+    } else {
+        Ok(())
+    }
+}
+fn check_flags(flags: i32) -> Posix<()> {
+    if flags & libc::O_ACCMODE != libc::O_RDONLY || flags & libc::O_TRUNC != 0 {
+        Err(libc::EROFS)
+    } else {
+        Ok(())
+    }
+}
+
+impl Filesystem for OpenFuseFs {
+    fn init(&mut self, _: &Request<'_>, config: &mut KernelConfig) -> Result<(), libc::c_int> {
+        let _ = config.add_capabilities(consts::FUSE_DO_READDIRPLUS);
+        Ok(())
+    }
+    fn lookup(&mut self, _: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEntry) {
+        match self.bridge.lookup(parent, name) {
+            Ok(a) => reply.entry(&self.entry_ttl, &a, 0),
+            Err(e) => reply.error(e),
+        }
+    }
+    fn getattr(&mut self, _: &Request<'_>, ino: u64, fh: Option<u64>, reply: ReplyAttr) {
+        let a = match fh {
+            Some(fh) => self
+                .bridge
+                .handles
+                .get(&fh)
+                .filter(|f| f.attr().inode_id == ino)
+                .map(|f| attr(f.attr()))
+                .ok_or(libc::EBADF),
+            None => self.bridge.metadata(ino),
+        };
+        match a {
+            Ok(a) => reply.attr(&self.attr_ttl, &a),
+            Err(e) => reply.error(e),
+        }
+    }
+    fn readdir(
+        &mut self,
+        _: &Request<'_>,
+        ino: u64,
+        _: u64,
+        offset: i64,
+        mut reply: ReplyDirectory,
+    ) {
+        let Ok(start) = usize::try_from(offset) else {
+            return reply.error(libc::EINVAL);
+        };
+        match self.bridge.entries(ino) {
+            Ok(entries) => {
+                for (i, e) in entries.iter().enumerate().skip(start) {
+                    if reply.add(e.inode_id, (i + 1) as i64, kind(e.kind), &e.name) {
+                        break;
+                    }
+                }
+                reply.ok()
+            }
+            Err(e) => reply.error(e),
+        }
+    }
+    fn readdirplus(
+        &mut self,
+        _: &Request<'_>,
+        ino: u64,
+        _: u64,
+        offset: i64,
+        mut reply: ReplyDirectoryPlus,
+    ) {
+        let Ok(start) = usize::try_from(offset) else {
+            return reply.error(libc::EINVAL);
+        };
+        match self.bridge.entries(ino) {
+            Ok(entries) => {
+                for (i, e) in entries.iter().enumerate().skip(start) {
+                    let a = match self.bridge.metadata(e.inode_id) {
+                        Ok(a) => a,
+                        Err(code) => return reply.error(code),
+                    };
+                    if reply.add(e.inode_id, (i + 1) as i64, &e.name, &self.entry_ttl, &a, 0) {
+                        break;
+                    }
+                }
+                reply.ok()
+            }
+            Err(e) => reply.error(e),
+        }
+    }
+    fn open(&mut self, _: &Request<'_>, ino: u64, flags: i32, reply: ReplyOpen) {
+        match self.bridge.open_handle(ino, flags) {
+            Ok(fh) => reply.opened(fh, consts::FOPEN_DIRECT_IO),
+            Err(e) => reply.error(e),
+        }
+    }
+    fn read(
+        &mut self,
+        _: &Request<'_>,
+        ino: u64,
+        fh: u64,
+        offset: i64,
+        size: u32,
+        _: i32,
+        _: Option<u64>,
+        reply: ReplyData,
+    ) {
+        match self.bridge.read_range(ino, fh, offset, size) {
+            Ok(bytes) => reply.data(&bytes),
+            Err(e) => reply.error(e),
+        }
+    }
+    fn release(
+        &mut self,
+        _: &Request<'_>,
+        _: u64,
+        fh: u64,
+        _: i32,
+        _: Option<u64>,
+        _: bool,
+        reply: ReplyEmpty,
+    ) {
+        self.bridge.handles.remove(&fh);
+        reply.ok()
+    }
+    fn statfs(&mut self, _: &Request<'_>, _: u64, reply: ReplyStatfs) {
+        reply.statfs(0, 0, 0, 0, 0, 4096, 255, 4096)
+    }
+}
+
+/// Mount the read-only SDK filesystem until shutdown or external unmount.
+pub async fn serve(
+    config: FuseMountConfig,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+) -> open_common::Result<()> {
+    let client = CacheFileSystem::connect(config.client.clone()).await?;
+    let fs = OpenFuseFs::new(client, &config);
+    let mut opts = vec![MountOption::RO, MountOption::FSName("open-storage".into())];
+    if config.allow_other {
+        opts.push(MountOption::AllowOther);
+    }
+    let join_error = |e: tokio::task::JoinError| Error::Internal(e.to_string());
+    let mut session =
+        tokio::task::spawn_blocking(move || Session::new(fs, &config.mountpoint, &opts))
+            .await
+            .map_err(join_error)??;
+    let mut unmount = session.unmount_callable();
+    let mut run = tokio::task::spawn_blocking(move || session.run());
+    tokio::select! {
+        result=&mut run=>result.map_err(join_error)??,
+        _=shutdown=>{
+            tokio::task::spawn_blocking(move ||unmount.unmount()).await.map_err(join_error)??;
+            run.await.map_err(join_error)??;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bytes::Bytes;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    };
+    #[derive(Clone, Default)]
+    struct Namespace(Arc<AtomicU64>);
+    #[derive(Clone)]
+    struct Handle(InodeAttr);
+    impl File for Handle {
+        fn attr(&self) -> &InodeAttr {
+            &self.0
+        }
+        async fn read_at(&self, off: u64, len: u64) -> open_common::Result<Bytes> {
+            Ok(Bytes::from_static(b"abcdef").slice(off as usize..(off + len) as usize))
+        }
+    }
+    impl Metadata for Namespace {
+        type File = Handle;
+        async fn getattr(&self, ino: u64) -> open_common::Result<InodeAttr> {
+            let (parent, name, kind) = match ino {
+                1 => (0, "", InodeKind::Directory),
+                2 => (1, "dir", InodeKind::Directory),
+                3 => (2, "file", InodeKind::File),
+                _ => return Err(Error::NotFound(ino.to_string())),
+            };
+            Ok(InodeAttr {
+                inode_id: ino,
+                parent_id: parent,
+                name: name.into(),
+                kind,
+                size: 6,
+                block_size: 2,
+                etag: "a".into(),
+                file_version: self.0.load(Ordering::Relaxed),
+                mount_rev: 1,
+                mount_id: 1,
+                ufs_rel_path: "file".into(),
+                mtime_ms: None,
+            })
+        }
+        async fn lookup(&self, parent: u64, name: &str) -> open_common::Result<InodeAttr> {
+            match (parent, name) {
+                (1, "dir") => self.getattr(2).await,
+                (2, "file") => self.getattr(3).await,
+                _ => Err(Error::NotFound(name.into())),
+            }
+        }
+        async fn read_dir(&self, ino: u64) -> open_common::Result<Vec<DirEntry>> {
+            let child = self.getattr(ino + 1).await?;
+            Ok(vec![DirEntry {
+                inode_id: child.inode_id,
+                name: child.name,
+                kind: child.kind,
+            }])
+        }
+        async fn open(&self, path: &str) -> open_common::Result<Handle> {
+            assert_eq!(path, "dir/file");
+            Ok(Handle(self.getattr(3).await?))
+        }
+    }
+
+    #[tokio::test]
+    async fn directory_traversal_and_pinned_random_reads() {
+        let ns = Namespace::default();
+        let mut bridge = Bridge::new(ns.clone());
+        tokio::task::spawn_blocking(move || {
+            let dir = bridge.lookup(1, OsStr::new("dir")).unwrap();
+            let entries = bridge.entries(dir.ino).unwrap();
+            assert_eq!(
+                entries
+                    .iter()
+                    .map(|e| (e.inode_id, e.name.as_str()))
+                    .collect::<Vec<_>>(),
+                [(2, "."), (1, ".."), (3, "file")]
+            );
+            assert_eq!(
+                bridge.lookup(2, OsStr::new("file")).unwrap(),
+                bridge.metadata(3).unwrap()
+            );
+            assert_eq!(bridge.lookup(2, OsStr::new("absent")), Err(libc::ENOENT));
+            assert_eq!(bridge.entries(3), Err(libc::ENOTDIR));
+            assert_eq!(bridge.open_handle(2, libc::O_RDONLY), Err(libc::EISDIR));
+            for flags in [libc::O_WRONLY, libc::O_RDWR, libc::O_TRUNC] {
+                assert_eq!(bridge.open_handle(3, flags), Err(libc::EROFS));
+            }
+            let fh = bridge.open_handle(3, libc::O_RDONLY).unwrap();
+            assert_eq!(bridge.read_range(3, fh, 3, 8).unwrap(), "def");
+            assert_eq!(bridge.read_range(3, fh, 1, 4).unwrap(), "bcde");
+            assert!(bridge.read_range(3, fh, 6, 100).unwrap().is_empty());
+            assert_eq!(bridge.read_range(3, fh, -1, 1), Err(libc::EINVAL));
+            ns.0.fetch_add(1, Ordering::Relaxed);
+            assert_eq!(bridge.read_range(3, fh, 0, 6), Err(libc::EIO));
+            assert_eq!(errno(Error::StaleVersion("file".into())), libc::EIO);
+            let next = bridge.open_handle(3, libc::O_RDONLY).unwrap();
+            assert_eq!(bridge.read_range(3, next, 0, 6).unwrap(), "abcdef");
+            bridge.handles.remove(&fh);
+            assert_eq!(bridge.read_range(3, fh, 0, 1), Err(libc::EBADF));
+        })
+        .await
+        .unwrap();
+    }
+}

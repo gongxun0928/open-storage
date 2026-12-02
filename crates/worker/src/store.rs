@@ -262,6 +262,7 @@ impl LocalBlockStore for ShardedFoyerStore {
         let storage = d.cache.storage();
         storage.wait().await;
         if !storage.may_contains(&key) {
+            d.cache.remove(&key);
             return Err(Error::Io(std::io::Error::other(
                 "block was not admitted to disk cache",
             )));

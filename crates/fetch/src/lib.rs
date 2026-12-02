@@ -1,6 +1,6 @@
 //! Contracts shared by foreground readers, the readahead queue and background jobs.
 mod engine;
-pub use engine::{P0FetchEngine, UfsSource};
+pub use engine::{FetchQos, FetchStats, P0FetchEngine, UfsSource};
 
 use async_trait::async_trait;
 use bytes::Bytes;

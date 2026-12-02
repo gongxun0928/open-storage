@@ -55,12 +55,20 @@ fn check_len(data: Bytes, len: u32) -> Result<Bytes> {
     Ok(data)
 }
 
-type Key = (BlockKey, FetchPolicy);
-type Flights = Mutex<HashMap<Key, Weak<Flight>>>;
+#[derive(Clone)]
+struct FilledBlock {
+    bytes: Bytes,
+    write_error: Option<Arc<Error>>,
+}
+
+const READAHEAD_CAPACITY: u32 = 8;
+
+type Flights = Mutex<HashMap<BlockKey, Weak<Flight>>>;
 struct Flight {
-    key: Key,
+    key: BlockKey,
+    promote: tokio::sync::watch::Sender<bool>,
     flights: Arc<Flights>,
-    read: Shared<BoxFuture<'static, std::result::Result<Bytes, Arc<Error>>>>,
+    read: Shared<BoxFuture<'static, std::result::Result<FilledBlock, Arc<Error>>>>,
 }
 impl Flight {
     fn unregister(&self) {
@@ -92,6 +100,35 @@ impl AsRef<[u8]> for BudgetedBlock {
     }
 }
 
+/// Background traffic can burst for one second. A zero byte rate disables pacing.
+#[derive(Clone, Copy, Debug)]
+pub struct FetchQos {
+    pub bytes_per_sec: u64,
+    pub background_concurrency: usize,
+}
+impl Default for FetchQos {
+    fn default() -> Self {
+        Self {
+            bytes_per_sec: 64 << 20,
+            background_concurrency: 4,
+        }
+    }
+}
+#[derive(Default)]
+pub struct FetchStats {
+    pub verified_hit: AtomicU64,
+    pub fetched_written: AtomicU64,
+    pub peer_hit: AtomicU64,
+    pub ufs_fetch: AtomicU64,
+    pub cache_write_failed: AtomicU64,
+    pub index_hint_skipped: AtomicU64,
+}
+
+struct Bucket {
+    tokens: f64,
+    last: tokio::time::Instant,
+}
+
 #[derive(Clone)]
 pub struct P0FetchEngine {
     local: Arc<dyn LocalBlockStore>,
@@ -99,13 +136,32 @@ pub struct P0FetchEngine {
     flights: Arc<Flights>,
     budget: Arc<Semaphore>,
     limit: usize,
-    failed: Arc<AtomicU64>,
+    stats: Arc<FetchStats>,
+    peer: Option<Arc<dyn PeerBlockReader>>,
+    foreground: Arc<Semaphore>,
+    background: Arc<Semaphore>,
+    background_bytes: Arc<Semaphore>,
+    readahead: Arc<Semaphore>,
+    stop_readahead: tokio::sync::watch::Sender<bool>,
+    readahead_bytes: Arc<Semaphore>,
+    rate: u64,
+    bucket: Arc<Mutex<Bucket>>,
 }
 impl P0FetchEngine {
     pub fn new(
         local: Arc<dyn LocalBlockStore>,
         source: Arc<dyn FetchSource>,
         max_inflight_bytes: usize,
+    ) -> Self {
+        Self::with_peer_and_qos(local, source, max_inflight_bytes, None, FetchQos::default())
+    }
+
+    pub fn with_peer_and_qos(
+        local: Arc<dyn LocalBlockStore>,
+        source: Arc<dyn FetchSource>,
+        max_inflight_bytes: usize,
+        peer: Option<Arc<dyn PeerBlockReader>>,
+        qos: FetchQos,
     ) -> Self {
         let limit = max_inflight_bytes.min(Semaphore::MAX_PERMITS);
         Self {
@@ -114,37 +170,139 @@ impl P0FetchEngine {
             flights: Arc::default(),
             budget: Arc::new(Semaphore::new(limit)),
             limit,
-            failed: Arc::default(),
+            stats: Arc::default(),
+            peer,
+            foreground: Arc::new(Semaphore::new(64)),
+            background: Arc::new(Semaphore::new(qos.background_concurrency.max(1))),
+            background_bytes: Arc::new(Semaphore::new(limit)),
+            readahead: Arc::new(Semaphore::new(READAHEAD_CAPACITY as usize)),
+            stop_readahead: tokio::sync::watch::channel(false).0,
+            readahead_bytes: Arc::new(Semaphore::new(limit)),
+            rate: qos.bytes_per_sec,
+            bucket: Arc::new(Mutex::new(Bucket {
+                tokens: qos.bytes_per_sec as f64,
+                last: tokio::time::Instant::now(),
+            })),
         }
     }
 
     pub fn cache_write_failed(&self) -> u64 {
-        self.failed.load(Ordering::Relaxed)
+        self.stats.cache_write_failed.load(Ordering::Relaxed)
     }
 
+    pub fn stats(&self) -> &FetchStats {
+        &self.stats
+    }
+
+    pub fn submit_readahead(&self, meta: FetchBlockMeta, policy: FetchPolicy) -> bool {
+        let Ok(slot) = self.readahead.clone().try_acquire_owned() else {
+            return false;
+        };
+        let engine = self.clone();
+        tokio::spawn(async move {
+            let _slot = slot;
+            let mut stop = engine.stop_readahead.subscribe();
+            let prefetch = async {
+                if engine.local.contains(&meta.key).await {
+                    engine
+                        .stats
+                        .index_hint_skipped
+                        .fetch_add(1, Ordering::Relaxed);
+                    return;
+                }
+                let unknown_size = meta.file_size == 0;
+                let request = FetchRequest {
+                    meta,
+                    policy,
+                    priority: FetchPriority::Readahead,
+                };
+                let _ = engine.read(request, unknown_size).await;
+            };
+            tokio::select! {
+                biased;
+                _ = stop.wait_for(|stopped| *stopped) => {},
+                _ = prefetch => {},
+            }
+        });
+        true
+    }
+
+    pub async fn stop_readahead(&self) {
+        self.stop_readahead.send_replace(true);
+        let _slots = self
+            .readahead
+            .acquire_many(READAHEAD_CAPACITY)
+            .await
+            .unwrap();
+    }
+
+    async fn pace(&self, len: u32) {
+        if self.rate == 0 {
+            return;
+        }
+        let rate = self.rate as f64;
+        let mut remaining = f64::from(len);
+        loop {
+            let wait = {
+                let mut bucket = self.bucket.lock();
+                let now = tokio::time::Instant::now();
+                bucket.tokens =
+                    (bucket.tokens + (now - bucket.last).as_secs_f64() * rate).min(rate);
+                bucket.last = now;
+                let taken = remaining.min(bucket.tokens);
+                remaining -= taken;
+                bucket.tokens -= taken;
+                if remaining == 0.0 {
+                    return;
+                }
+                std::time::Duration::from_secs_f64(remaining.min(rate) / rate)
+            };
+            tokio::time::sleep(wait).await;
+        }
+    }
     /// The wire protocol omits file size. Resolve it once, only on a shared miss.
     pub async fn fetch_without_file_size(&self, req: FetchRequest) -> Result<Bytes> {
         self.read(req, true).await
     }
 
     async fn read(&self, req: FetchRequest, resolve_size: bool) -> Result<Bytes> {
+        if req.policy == FetchPolicy::LocalOnly
+            && self
+                .flights
+                .lock()
+                .get(&req.meta.key)
+                .is_some_and(|flight| flight.strong_count() > 0)
+        {
+            return Err(Error::NotFound("block fetch in progress".into()));
+        }
         if let Some(data) = self.local.get(&req.meta.key).await? {
+            self.stats.verified_hit.fetch_add(1, Ordering::Relaxed);
             return Ok(data);
         }
         if req.policy == FetchPolicy::LocalOnly {
             return Err(Error::NotFound("uncached block".into()));
         }
-        let key = (req.meta.key, req.policy);
+        let key = req.meta.key;
+        let priority = req.priority;
         let flight = {
             let mut flights = self.flights.lock();
             if let Some(existing) = flights.get(&key).and_then(Weak::upgrade) {
+                if req.priority == FetchPriority::Foreground {
+                    existing.promote.send_replace(true);
+                }
                 existing
             } else {
                 let engine = self.clone();
-                let read =
-                    async move { engine.fill(req.meta, resolve_size).await.map_err(Arc::new) };
+                let (promote, priority) = tokio::sync::watch::channel(false);
+                let read = async move {
+                    engine
+                        .fill(req, resolve_size, priority)
+                        .await
+                        .map_err(Arc::new)
+                };
                 let flight = Arc::new(Flight {
-                    key: key.clone(),
+                    key,
+                    promote,
                     flights: self.flights.clone(),
                     read: read.boxed().shared(),
                 });
@@ -154,38 +312,129 @@ impl P0FetchEngine {
         };
         let result = flight.read.clone().await;
         flight.unregister();
-        result.map_err(|e| copy_error(&e))
+        let block = result.map_err(|e| copy_error(&e))?;
+        if priority == FetchPriority::Background
+            && let Some(e) = block.write_error
+        {
+            return Err(copy_error(&e));
+        }
+        Ok(block.bytes)
     }
 
-    async fn fill(&self, mut meta: FetchBlockMeta, resolve_size: bool) -> Result<Bytes> {
-        // Another flight can finish between the first lookup and registration.
+    async fn fill(
+        &self,
+        req: FetchRequest,
+        resolve_size: bool,
+        mut promotion: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<FilledBlock> {
+        let mut meta = req.meta;
         if let Some(data) = self.local.get(&meta.key).await? {
-            return Ok(data);
+            self.stats.verified_hit.fetch_add(1, Ordering::Relaxed);
+            return Ok(FilledBlock {
+                bytes: data,
+                write_error: None,
+            });
         }
-        if resolve_size {
+        let peer = match (&req.policy, &self.peer) {
+            (FetchPolicy::PeerThenUfs { peer_addr }, Some(peer)) => Some((peer_addr, peer)),
+            _ => None,
+        };
+        let slot = if req.priority == FetchPriority::Background {
+            tokio::select! {
+                biased;
+                _ = promotion.wait_for(|raised| *raised) => None,
+                slot = self.background.acquire() => Some(slot.unwrap()),
+            }
+        } else {
+            None
+        };
+        let _foreground_slot = if slot.is_none() && req.priority != FetchPriority::Readahead {
+            Some(self.foreground.acquire().await.unwrap())
+        } else {
+            None
+        };
+        if resolve_size && peer.is_none() {
             meta.file_size = self.source.file_size(&meta).await?;
         }
-        let len = meta.expected_block_len()?;
+        let len = if resolve_size && peer.is_some() {
+            meta.block_size
+        } else {
+            meta.expected_block_len()?
+        };
         if len as usize > self.limit {
             return Err(Error::InvalidArgument(
                 "block exceeds in-flight byte budget".into(),
             ));
         }
-        let permit = self
-            .budget
-            .clone()
-            .acquire_many_owned(len)
-            .await
-            .expect("private semaphore stays open");
-        let data = check_len(self.source.fetch(&meta).await?, len)?;
-        if let Err(error) = self.local.put(meta.key, data.clone()).await {
-            self.failed.fetch_add(1, Ordering::Relaxed);
-            tracing::warn!(%error, key=?meta.key,"cache write failed");
+        let background = async {
+            self.pace(len).await;
+            self.background_bytes
+                .clone()
+                .acquire_many_owned(len)
+                .await
+                .unwrap()
+        };
+        let admitted = if slot.is_some() {
+            tokio::select! {
+                biased;
+                _ = promotion.wait_for(|raised| *raised) => None,
+                permit = background => Some(permit),
+            }
+        } else {
+            None
+        };
+        let permit = match admitted {
+            Some(permit) => permit,
+            None if req.priority == FetchPriority::Readahead => self
+                .readahead_bytes
+                .clone()
+                .acquire_many_owned(len)
+                .await
+                .unwrap(),
+            None => self.budget.clone().acquire_many_owned(len).await.unwrap(),
+        };
+        let mut hit = None;
+        if let Some((addr, peer)) = peer {
+            match peer.read_from_peer(addr, &meta).await {
+                Ok(Some(bytes)) => {
+                    if resolve_size && !bytes.is_empty() && bytes.len() <= len as usize {
+                        hit = Some(bytes);
+                    } else {
+                        hit = Some(check_len(bytes, len)?);
+                    }
+                    self.stats.peer_hit.fetch_add(1, Ordering::Relaxed);
+                }
+                Ok(None) | Err(Error::Io(_)) | Err(Error::NotFound(_)) => {}
+                Err(e) => return Err(e),
+            }
         }
-        Ok(Bytes::from_owner(BudgetedBlock {
-            data,
-            _permit: permit,
-        }))
+        let data = match hit {
+            Some(bytes) => bytes,
+            None => {
+                if resolve_size && peer.is_some() {
+                    meta.file_size = self.source.file_size(&meta).await?;
+                }
+                let len = meta.expected_block_len()?;
+                self.stats.ufs_fetch.fetch_add(1, Ordering::Relaxed);
+                check_len(self.source.fetch(&meta).await?, len)?
+            }
+        };
+        let write_error = self.local.put(meta.key, data.clone()).await.err();
+        if let Some(error) = &write_error {
+            self.stats
+                .cache_write_failed
+                .fetch_add(1, Ordering::Relaxed);
+            tracing::warn!(%error,key=?meta.key,"cache write failed");
+        } else {
+            self.stats.fetched_written.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(FilledBlock {
+            bytes: Bytes::from_owner(BudgetedBlock {
+                data,
+                _permit: permit,
+            }),
+            write_error: write_error.map(Arc::new),
+        })
     }
 }
 
@@ -400,5 +649,97 @@ mod tests {
             assert!(store.blocks.lock().is_empty());
             assert_eq!(src.calls.load(Ordering::Relaxed), 1);
         }
+    }
+    enum Peer {
+        Hit,
+        Miss,
+        Timeout,
+        Short,
+    }
+    #[async_trait]
+    impl PeerBlockReader for Peer {
+        async fn read_from_peer(&self, _: &str, _: &FetchBlockMeta) -> Result<Option<Bytes>> {
+            match self {
+                Peer::Hit => Ok(Some(Bytes::from_static(b"xyz"))),
+                Peer::Miss => Ok(None),
+                Peer::Short => Ok(Some(Bytes::from_static(b"x"))),
+                Peer::Timeout => Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into()),
+            }
+        }
+    }
+    #[tokio::test]
+    async fn peer_success_bad_length_and_conditional_fallback() {
+        for peer in [Peer::Hit, Peer::Miss, Peer::Timeout, Peer::Short] {
+            let (mut engine, store, source) = setup();
+            let hit = matches!(peer, Peer::Hit);
+            let short = matches!(peer, Peer::Short);
+            engine.peer = Some(Arc::new(peer));
+            source.gate.add_permits(1);
+            let mut req = request(1);
+            req.meta.etag = "old".into();
+            req.policy = FetchPolicy::PeerThenUfs {
+                peer_addr: "old-primary".into(),
+            };
+            let result = engine.fetch(req).await;
+            if hit {
+                assert_eq!(result.unwrap().unwrap(), "xyz");
+                assert_eq!(engine.stats.verified_hit.load(Ordering::Relaxed), 0);
+                assert_eq!(engine.stats.peer_hit.load(Ordering::Relaxed), 1);
+                assert_eq!(store.blocks.lock().len(), 1);
+            } else if short {
+                assert!(matches!(result, Err(Error::Protocol(_))));
+            } else {
+                assert!(matches!(result, Err(Error::StaleVersion(_))));
+            }
+            assert_eq!(
+                source.calls.load(Ordering::Relaxed),
+                usize::from(!hit && !short)
+            );
+        }
+    }
+    #[tokio::test]
+    async fn full_readahead_queue_drops_new_work() {
+        let (engine, _, _) = setup();
+        for id in 1..=8 {
+            assert!(engine.submit_readahead(request(id).meta, FetchPolicy::UfsOnly));
+        }
+        assert!(!engine.submit_readahead(request(9).meta, FetchPolicy::UfsOnly));
+        engine.stop_readahead().await;
+        assert!(engine.flights.lock().is_empty());
+    }
+    #[tokio::test]
+    async fn foreground_promotes_paced_and_queued_background_flights() {
+        let (_, store, src) = setup();
+        let engine = P0FetchEngine::with_peer_and_qos(
+            store,
+            src.clone(),
+            6,
+            None,
+            FetchQos {
+                bytes_per_sec: 1,
+                background_concurrency: 1,
+            },
+        );
+        let background = |id| FetchRequest {
+            priority: FetchPriority::Background,
+            ..request(id)
+        };
+        let mut paced = engine.fetch(background(1));
+        let mut queued = engine.fetch(background(2));
+        assert!(poll!(&mut paced).is_pending() && poll!(&mut queued).is_pending());
+        assert_eq!(src.calls.load(Ordering::Relaxed), 0);
+        src.gate.add_permits(2);
+        for id in [2, 1] {
+            let result = tokio::time::timeout(
+                std::time::Duration::from_millis(500),
+                engine.fetch(request(id)),
+            )
+            .await
+            .unwrap();
+            assert_eq!(result.unwrap().unwrap(), "xyz");
+        }
+        assert_eq!(paced.await.unwrap().unwrap(), "xyz");
+        assert_eq!(queued.await.unwrap().unwrap(), "xyz");
+        assert_eq!(src.calls.load(Ordering::Relaxed), 2);
     }
 }

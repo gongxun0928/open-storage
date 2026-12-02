@@ -203,12 +203,5 @@ impl FuseMountConfig {
     }
 }
 
-/// Mount `CacheFileSystem` at `config.mountpoint` until `shutdown` resolves.
-pub async fn serve(
-    _config: FuseMountConfig,
-    _shutdown: impl std::future::Future<Output = ()> + Send + 'static,
-) -> open_common::Result<()> {
-    Err(open_common::Error::Unsupported(
-        "open-fuse CacheFileSystem mount not yet implemented".into(),
-    ))
-}
+mod filesystem;
+pub use filesystem::{OpenFuseFs, serve};

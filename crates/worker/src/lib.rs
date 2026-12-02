@@ -1,6 +1,7 @@
 mod control;
 mod data;
 mod mounts;
+mod peer;
 mod store;
 use mounts::Mounts;
 pub use mounts::UfsFactory;
@@ -11,6 +12,7 @@ use open_proto::rpc::pb::{
     },
     worker::v1::worker_control_service_server::WorkerControlServiceServer,
 };
+pub use peer::PeerClient;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::{sync::Arc, time::Duration};
@@ -81,15 +83,29 @@ pub async fn start_with_ufs_factory(
         .map_err(|e| Error::Internal(e.to_string()))?
         .into_inner();
     let mounts = Arc::new(Mounts::new(factory));
+    let routes = Arc::new(parking_lot::RwLock::new(peer::Routes::default()));
     let mut revision = 0;
     if let Some(view) = registration.view {
+        routes.write().update(registration.worker_id, &view);
         revision = view.mount_table_rev;
         mounts.replace(view);
     }
-    let engine = P0FetchEngine::new(store.clone(), mounts.clone(), 256 << 20);
+    let engine = P0FetchEngine::with_peer_and_qos(
+        store.clone(),
+        mounts.clone(),
+        256 << 20,
+        Some(Arc::new(PeerClient(Duration::from_secs(2)))),
+        Default::default(),
+    );
     let (tx, rx) = oneshot::channel();
     let task = tokio::spawn(async move {
-        let control_service = WorkerControlServiceServer::new(control::Control(store.clone()));
+        let (stop_tasks, stopped_tasks) = tokio::sync::watch::channel(false);
+        let control_service = WorkerControlServiceServer::new(control::Control::new(
+            store.clone(),
+            mounts.clone(),
+            engine.clone(),
+            stopped_tasks,
+        ));
         let heartbeat = async {
             let mut id = registration.worker_id;
             loop {
@@ -99,11 +115,12 @@ pub async fn start_with_ufs_factory(
                     worker_id: id,
                     disks: store.status(),
                     known_mount_table_rev: revision,
-                    known_slot_table_version: 0,
+                    known_slot_table_version: routes.read().version,
                 };
                 match master.heartbeat(request).await {
                     Ok(r) => {
                         let view = r.into_inner();
+                        routes.write().update(id, &view);
                         if view.mount_table_rev != revision {
                             revision = view.mount_table_rev;
                             mounts.replace(view);
@@ -117,6 +134,7 @@ pub async fn start_with_ufs_factory(
                                 let r = r.into_inner();
                                 id = r.worker_id;
                                 if let Some(view) = r.view {
+                                    routes.write().update(id, &view);
                                     revision = view.mount_table_rev;
                                     mounts.replace(view);
                                 }
@@ -138,15 +156,18 @@ pub async fn start_with_ufs_factory(
         let mut connections = tokio::task::JoinSet::new();
         let result = tokio::select! {
             _ = rx => Ok(()),
-            r = data::serve(data, mounts.clone(), engine, &mut connections) => r,
+            r = data::serve(data, mounts.clone(), routes.clone(), engine.clone(), &mut connections) => r,
             r = &mut grpc => {
                 connections.shutdown().await;
+                engine.stop_readahead().await;
                 store.close().await?;
                 return r.map_err(|e| Error::Internal(e.to_string()));
             }
             _ = heartbeat => Ok(())
         };
         connections.shutdown().await;
+        engine.stop_readahead().await;
+        stop_tasks.send_replace(true);
         let _ = stop_control.send(());
         let grpc_result = grpc.await.map_err(|e| Error::Internal(e.to_string()));
         store.close().await?;

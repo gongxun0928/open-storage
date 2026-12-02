@@ -6,7 +6,7 @@ license.workspace = true
 
 [dependencies]
 bytes.workspace = true
-fuser.workspace = true
+fuser = { workspace = true, features = ["abi-7-21"] }
 futures.workspace = true
 libc = "0.2"
 open-client.workspace = true
