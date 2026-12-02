@@ -1,5 +1,6 @@
 use open_common::{MountConfig, SlotTable, UfsCredentials};
 use open_consensus::Application;
+use open_job::{JobRecord, JobState};
 use open_proto::rpc::pb::master::v1 as p;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -55,6 +56,9 @@ pub enum Command {
     Register(u64, Worker, u32, usize),
     Heartbeat(u64, u64, Vec<(Vec<u8>, u64, String)>),
     Expire(u64),
+    CreateJob(JobRecord),
+    CheckpointJob(JobRecord, JobRecord),
+    CancelJob(u64),
 }
 #[derive(Serialize, Deserialize)]
 pub enum Reply {
@@ -64,6 +68,8 @@ pub enum Reply {
     Missing,
     Duplicate,
     Exhausted,
+    Job(JobRecord),
+    Conflict,
 }
 #[derive(Default, Serialize, Deserialize)]
 pub struct MasterApp {
@@ -71,13 +77,95 @@ pub struct MasterApp {
     last_worker: u64,
     pub mounts: BTreeMap<u32, Mount>,
     pub workers: BTreeMap<u64, Worker>,
-    pub slots: Option<SlotTable>,
+    pub placement: Placement,
     pub slot_version: u64,
     pub mount_rev: u64,
+}
+// M1 encoded Option<SlotTable> here. Its one-byte tags 0/1 remain readable.
+// Tag 2 adds the job table without changing the surrounding bincode layout.
+#[derive(Default)]
+pub struct Placement {
+    pub slots: Option<SlotTable>,
+    pub jobs: BTreeMap<u64, JobRecord>,
+}
+impl Serialize for Placement {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        (2u8, &self.slots, &self.jobs).serialize(s)
+    }
+}
+impl<'de> Deserialize<'de> for Placement {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = Placement;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("master placement snapshot")
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Placement, A::Error> {
+                use serde::de::Error;
+                let missing = || A::Error::custom("truncated placement");
+                Ok(match seq.next_element::<u8>()?.ok_or_else(missing)? {
+                    0 => Placement::default(),
+                    1 => Placement {
+                        slots: Some(seq.next_element()?.ok_or_else(missing)?),
+                        ..Default::default()
+                    },
+                    2 => Placement {
+                        slots: seq.next_element()?.ok_or_else(missing)?,
+                        jobs: seq.next_element()?.ok_or_else(missing)?,
+                    },
+                    _ => return Err(A::Error::custom("unknown placement snapshot version")),
+                })
+            }
+        }
+        d.deserialize_tuple(3, Visitor)
+    }
 }
 impl MasterApp {
     fn apply_command(&mut self, c: Command) -> Reply {
         match c {
+            Command::CreateJob(mut job) => {
+                if !self.mounts.contains_key(&job.mount_id) {
+                    return Reply::Missing;
+                }
+                let jobs = &mut self.placement.jobs;
+                let Some(id) = jobs
+                    .last_key_value()
+                    .map_or(0, |(&id, _)| id)
+                    .checked_add(1)
+                else {
+                    return Reply::Exhausted;
+                };
+                job.job_id = id;
+                jobs.insert(id, job.clone());
+                Reply::Job(job)
+            }
+            Command::CheckpointJob(before, after) => {
+                let Some(job) = self.placement.jobs.get_mut(&before.job_id) else {
+                    return Reply::Missing;
+                };
+                if *job != before || !job.state.active() {
+                    return Reply::Conflict;
+                }
+                *job = after;
+                Reply::Ok
+            }
+            Command::CancelJob(id) => {
+                let Some(job) = self.placement.jobs.get_mut(&id) else {
+                    return Reply::Missing;
+                };
+                if job.state.active() {
+                    job.state = JobState::Cancelled
+                }
+                if job.state == JobState::Cancelled {
+                    Reply::Ok
+                } else {
+                    Reply::Conflict
+                }
+            }
             Command::Create(name, config) => {
                 if self.mounts.values().any(|m| m.name == name) {
                     return Reply::Duplicate;
@@ -124,10 +212,10 @@ impl MasterApp {
                 self.last_worker = self.last_worker.max(id);
                 if self.workers.insert(id, w).is_none() {
                     let ids = self.workers.keys().copied().collect::<Vec<_>>();
-                    if let Some(s) = &mut self.slots {
+                    if let Some(s) = &mut self.placement.slots {
                         s.rebalance(&ids).expect("nonempty membership")
                     } else {
-                        self.slots =
+                        self.placement.slots =
                             Some(SlotTable::build(count, &ids, rf).expect("validated placement"))
                     }
                     self.slot_version += 1;
@@ -147,8 +235,8 @@ impl MasterApp {
                 self.workers.retain(|_, w| w.seen > cutoff);
                 if before != self.workers.len() {
                     if self.workers.is_empty() {
-                        self.slots = None
-                    } else if let Some(s) = &mut self.slots {
+                        self.placement.slots = None
+                    } else if let Some(s) = &mut self.placement.slots {
                         s.rebalance(&self.workers.keys().copied().collect::<Vec<_>>())
                             .expect("nonempty membership")
                     }

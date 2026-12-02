@@ -233,3 +233,258 @@ async fn three_tcp_voters_replicate_membership_changes() {
         n.shutdown().await.unwrap();
     }
 }
+
+#[tokio::test]
+async fn job_rpc_and_wal_recovery() {
+    use job_service_client::JobServiceClient;
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = config(dir.path());
+    cfg.metastore_addrs.clear();
+    let h = start(cfg.clone()).await.unwrap();
+    let url = format!("http://{}", h.addr());
+    let mut jobs = JobServiceClient::connect(url.clone()).await.unwrap();
+    MountServiceClient::connect(url)
+        .await
+        .unwrap()
+        .create_mount(create("ds"))
+        .await
+        .unwrap();
+    let j = jobs
+        .submit_job(SubmitJobRequest {
+            mount_id: 1,
+            kind: JobKind::Free.into(),
+            target_path: "images".into(),
+            recursive: true,
+            bandwidth_limit: 4096,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(j.state(), JobState::Pending);
+    let status = GetJobStatusRequest { job_id: j.job_id };
+    jobs.cancel_job(CancelJobRequest { job_id: j.job_id })
+        .await
+        .unwrap();
+    let saved = jobs.get_job_status(status).await.unwrap().into_inner();
+    assert_eq!(saved.state(), JobState::Cancelled);
+    h.shutdown().await.unwrap();
+    let h = start(cfg).await.unwrap();
+    let mut jobs = JobServiceClient::connect(format!("http://{}", h.addr()))
+        .await
+        .unwrap();
+    assert_eq!(
+        jobs.get_job_status(status).await.unwrap().into_inner(),
+        saved
+    );
+    h.shutdown().await.unwrap();
+}
+
+#[test]
+fn reads_m1_snapshot_placement() {
+    for slots in [
+        None,
+        Some(open_common::SlotTable::build(8, &[1, 2], 2).unwrap()),
+    ] {
+        let bytes = bincode::serialize(&(7u32, 2u64, 0u64, 0u64, &slots, 3u64, 5u64)).unwrap();
+        let app: state::MasterApp = bincode::deserialize(&bytes).unwrap();
+        assert_eq!(app.placement.slots, slots);
+        assert!(app.placement.jobs.is_empty());
+        assert_eq!((app.slot_version, app.mount_rev), (3, 5));
+    }
+}
+
+// The second listing page stays unavailable until the elected leader is shut down.
+#[derive(Clone, Default)]
+struct JobPeers {
+    release: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    loaded: std::sync::Arc<parking_lot::Mutex<Vec<u64>>>,
+}
+use open_proto::rpc::pb::{metastore::v1 as meta, worker::v1 as worker};
+use tonic::{Request, Response, Status};
+type TestRpc<T> = std::result::Result<Response<T>, Status>;
+#[tonic::async_trait]
+impl meta::meta_service_server::MetaService for JobPeers {
+    async fn lookup(&self, r: Request<meta::LookupRequest>) -> TestRpc<meta::InodeAttr> {
+        assert_eq!(r.get_ref().name, "ds");
+        Ok(Response::new(meta::InodeAttr {
+            inode_id: 2,
+            mount_id: 1,
+            kind: meta::InodeType::Directory.into(),
+            ..Default::default()
+        }))
+    }
+    async fn read_dir(&self, r: Request<meta::ReadDirRequest>) -> TestRpc<meta::ReadDirResponse> {
+        let first = r.get_ref().page_token.is_empty();
+        if !first && !self.release.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(Status::unavailable("paused"));
+        }
+        Ok(Response::new(meta::ReadDirResponse {
+            entries: vec![meta::DirEntry {
+                inode_id: if first { 3 } else { 4 },
+                kind: meta::InodeType::File.into(),
+                ..Default::default()
+            }],
+            next_page_token: if first { "first".into() } else { String::new() },
+        }))
+    }
+    async fn get_attr(&self, r: Request<meta::GetAttrRequest>) -> TestRpc<meta::InodeAttr> {
+        Ok(Response::new(meta::InodeAttr {
+            inode_id: r.get_ref().inode_id,
+            mount_id: 1,
+            mount_rev: 1,
+            kind: meta::InodeType::File.into(),
+            size: 1,
+            block_size: 1,
+            file_version: 1,
+            ..Default::default()
+        }))
+    }
+    async fn import(&self, _: Request<meta::ImportRequest>) -> TestRpc<meta::ImportResponse> {
+        unreachable!()
+    }
+    async fn refresh(&self, _: Request<meta::RefreshRequest>) -> TestRpc<meta::InodeAttr> {
+        unreachable!()
+    }
+}
+#[tonic::async_trait]
+impl worker::worker_control_service_server::WorkerControlService for JobPeers {
+    async fn submit_task(
+        &self,
+        r: Request<worker::SubmitTaskRequest>,
+    ) -> TestRpc<worker::SubmitTaskResponse> {
+        self.loaded.lock().push(r.get_ref().blocks[0].inode_id);
+        Ok(Response::new(worker::SubmitTaskResponse {}))
+    }
+    async fn cancel_job(
+        &self,
+        _: Request<worker::CancelJobRequest>,
+    ) -> TestRpc<worker::CancelJobResponse> {
+        unreachable!()
+    }
+    async fn get_worker_stats(
+        &self,
+        _: Request<worker::GetWorkerStatsRequest>,
+    ) -> TestRpc<worker::WorkerStats> {
+        unreachable!()
+    }
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn elected_successor_finishes_checkpointed_job() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        use job_service_client::JobServiceClient;
+        let peers = JobPeers::default();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let server = tokio::spawn(
+            tonic::transport::Server::builder()
+                .add_service(meta::meta_service_server::MetaServiceServer::new(
+                    peers.clone(),
+                ))
+                .add_service(
+                    worker::worker_control_service_server::WorkerControlServiceServer::new(
+                        peers.clone(),
+                    ),
+                )
+                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = config(dir.path());
+        cfg.worker_timeout_ms = 60_000;
+        cfg.metastore_addrs = vec![addr.clone()];
+        let sockets: Vec<_> = (0..3)
+            .map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap())
+            .collect();
+        for (idx, s) in sockets.iter().enumerate() {
+            cfg.raft
+                .peers
+                .insert(idx as u64 + 1, s.local_addr().unwrap());
+        }
+        drop(sockets);
+        let mut masters = vec![];
+        for id in 1..=3 {
+            cfg.raft.node_id = id;
+            cfg.data_dir = dir.path().join(id.to_string());
+            masters.push(start(cfg.clone()).await.unwrap());
+        }
+        let leader = loop {
+            let mut found = None;
+            for (idx, h) in masters.iter().enumerate() {
+                let mut mounts = MountServiceClient::connect(format!("http://{}", h.addr()))
+                    .await
+                    .unwrap();
+                if mounts.list_mounts(ListMountsRequest {}).await.is_ok() {
+                    mounts.create_mount(create("ds")).await.unwrap();
+                    found = Some(idx);
+                    break;
+                }
+            }
+            if let Some(idx) = found {
+                break idx;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        };
+        let url = format!("http://{}", masters[leader].addr());
+        ClusterServiceClient::connect(url.clone())
+            .await
+            .unwrap()
+            .register_worker(RegisterWorkerRequest {
+                control_addr: addr,
+                data_addr: "peer".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let mut jobs = JobServiceClient::connect(url).await.unwrap();
+        let j = jobs
+            .submit_job(SubmitJobRequest {
+                kind: JobKind::Load.into(),
+                mount_id: 1,
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        let query = GetJobStatusRequest { job_id: j.job_id };
+        while jobs
+            .get_job_status(query)
+            .await
+            .unwrap()
+            .into_inner()
+            .progress
+            .unwrap()
+            .done_blocks
+            != 1
+        {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        masters.swap_remove(leader).shutdown().await.unwrap();
+        peers
+            .release
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        'wait: loop {
+            for h in &masters {
+                let mut jobs = JobServiceClient::connect(format!("http://{}", h.addr()))
+                    .await
+                    .unwrap();
+                if let Ok(status) = jobs.get_job_status(query).await {
+                    let info = status.into_inner();
+                    assert_ne!(info.state(), JobState::Failed, "{}", info.error);
+                    if info.state() == JobState::Succeeded {
+                        let p = info.progress.unwrap();
+                        assert_eq!((p.total_blocks, p.done_blocks, p.failed_blocks), (2, 2, 0));
+                        break 'wait;
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(*peers.loaded.lock(), [3, 4]);
+        for h in masters {
+            h.shutdown().await.unwrap();
+        }
+        server.abort();
+    })
+    .await
+    .unwrap();
+}

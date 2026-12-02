@@ -1,3 +1,4 @@
+mod jobs;
 mod raft;
 mod service;
 mod state;
@@ -50,6 +51,7 @@ pub async fn start(config: MasterConfig) -> Result<MasterHandle> {
         node: node.clone(),
         store,
     };
+    let scheduler = tokio::spawn(jobs::run(svc.clone()));
     let monitor = svc.clone();
     let expiry = tokio::spawn(async move {
         let mut tick = tokio::time::interval(std::time::Duration::from_millis(
@@ -80,6 +82,8 @@ pub async fn start(config: MasterConfig) -> Result<MasterHandle> {
                 },
             )
             .await;
+        scheduler.abort();
+        let _ = scheduler.await;
         expiry.abort();
         transport.abort();
         let _ = transport.await;
