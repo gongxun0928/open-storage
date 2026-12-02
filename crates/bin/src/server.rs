@@ -1,0 +1,129 @@
+//! Running the roles: one per process, or a whole cluster in one process.
+
+#[cfg(any(
+    feature = "role-master",
+    feature = "role-metastore",
+    feature = "role-worker"
+))]
+use crate::config;
+
+#[cfg(all(
+    feature = "role-master",
+    feature = "role-metastore",
+    feature = "role-worker"
+))]
+use crate::cli::AllInOneArgs;
+#[cfg(feature = "role-master")]
+use crate::cli::MasterArgs;
+#[cfg(feature = "role-metastore")]
+use crate::cli::MetastoreArgs;
+#[cfg(feature = "role-worker")]
+use crate::cli::WorkerArgs;
+
+/// Waits for Ctrl-C. From then on a second Ctrl-C ends the process at once,
+/// should the graceful shutdown hang.
+async fn first_ctrl_c() {
+    tokio::signal::ctrl_c().await.expect("listening for Ctrl-C");
+    tokio::spawn(async {
+        tokio::signal::ctrl_c().await.expect("listening for Ctrl-C");
+        std::process::exit(130);
+    });
+}
+
+/// Run the Master until Ctrl-C.
+#[cfg(feature = "role-master")]
+pub async fn master(args: MasterArgs) -> anyhow::Result<()> {
+    open_master::serve(config::master_config(args)?, first_ctrl_c()).await?;
+    Ok(())
+}
+
+/// Run a MetaStore until Ctrl-C.
+#[cfg(feature = "role-metastore")]
+pub async fn metastore(args: MetastoreArgs) -> anyhow::Result<()> {
+    open_metastore::serve(config::metastore_config(args)?, first_ctrl_c()).await?;
+    Ok(())
+}
+
+/// Run a Worker until Ctrl-C.
+#[cfg(feature = "role-worker")]
+pub async fn worker(args: WorkerArgs) -> anyhow::Result<()> {
+    open_worker::serve(config::worker_config(args)?, first_ctrl_c()).await?;
+    Ok(())
+}
+
+/// Run a whole cluster in this process until Ctrl-C, then stop it.
+///
+/// Should a role fail to start, the process exits and takes the rest with it.
+#[cfg(all(
+    feature = "role-master",
+    feature = "role-metastore",
+    feature = "role-worker"
+))]
+pub async fn all_in_one(args: AllInOneArgs) -> anyhow::Result<()> {
+    let layout = config::Layout::new(&args)?;
+    // The Master goes first: the MetaStore syncs the mount table from it, and
+    // the workers register with it.
+    let master = open_master::start(layout.master).await?;
+    let metastore = open_metastore::start(layout.metastore).await?;
+    let mut workers = Vec::new();
+    for config in layout.workers {
+        workers.push(open_worker::start(config).await?);
+    }
+
+    tracing::info!("master listening on {}", master.addr());
+    tracing::info!("metastore listening on {}", metastore.addr());
+    for (i, worker) in workers.iter().enumerate() {
+        tracing::info!(
+            "worker {i} listening on data {} and control {}",
+            worker.data_addr(),
+            worker.control_addr()
+        );
+    }
+    tracing::info!("cluster is up; Ctrl-C stops it");
+
+    first_ctrl_c().await;
+    Running {
+        master,
+        metastore,
+        workers,
+    }
+    .shutdown()
+    .await
+}
+
+/// What `all-in-one` has running.
+#[cfg(all(
+    feature = "role-master",
+    feature = "role-metastore",
+    feature = "role-worker"
+))]
+struct Running {
+    master: open_master::MasterHandle,
+    metastore: open_metastore::MetaStoreHandle,
+    workers: Vec<open_worker::WorkerHandle>,
+}
+
+#[cfg(all(
+    feature = "role-master",
+    feature = "role-metastore",
+    feature = "role-worker"
+))]
+impl Running {
+    /// Stops the cluster: the workers first, then the MetaStore, the Master
+    /// last. Every role is asked however the others fared; the first failure
+    /// is the one reported.
+    async fn shutdown(mut self) -> anyhow::Result<()> {
+        let mut outcome = Ok(());
+        let mut note = |result: open_common::Result<()>| {
+            if outcome.is_ok() {
+                outcome = result.map_err(anyhow::Error::from);
+            }
+        };
+        for worker in self.workers.drain(..) {
+            note(worker.shutdown().await);
+        }
+        note(self.metastore.shutdown().await);
+        note(self.master.shutdown().await);
+        outcome
+    }
+}
