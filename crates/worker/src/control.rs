@@ -1,32 +1,134 @@
-use super::ShardedFoyerStore;
-use open_proto::rpc::pb::worker::v1::{worker_control_service_server::WorkerControlService, *};
-use std::sync::Arc;
+use super::{ShardedFoyerStore, mounts::Mounts};
+use open_common::BlockKey;
+use open_fetch::{
+    FetchBlockMeta, FetchPolicy, FetchPriority, FetchRequest, LocalBlockStore, P0FetchEngine,
+};
+use open_proto::rpc::pb::{
+    master::v1::JobKind,
+    worker::v1::{worker_control_service_server::WorkerControlService, *},
+};
+use parking_lot::Mutex;
+use std::{collections::HashMap, sync::Arc};
+use tokio::sync::watch;
 use tonic::{Request, Response, Status};
 
-pub(crate) struct Control(pub Arc<ShardedFoyerStore>);
+type Tasks = Mutex<HashMap<(u64, u64), watch::Sender<bool>>>;
+struct Running<'a>(&'a Tasks, (u64, u64));
+impl Drop for Running<'_> {
+    fn drop(&mut self) {
+        self.0.lock().remove(&self.1);
+    }
+}
+
+pub(crate) struct Control {
+    store: Arc<ShardedFoyerStore>,
+    mounts: Arc<Mounts>,
+    engine: P0FetchEngine,
+    tasks: Tasks,
+    shutdown: watch::Receiver<bool>,
+}
+impl Control {
+    pub fn new(
+        store: Arc<ShardedFoyerStore>,
+        mounts: Arc<Mounts>,
+        engine: P0FetchEngine,
+        shutdown: watch::Receiver<bool>,
+    ) -> Self {
+        Self {
+            store,
+            mounts,
+            engine,
+            tasks: Default::default(),
+            shutdown,
+        }
+    }
+    async fn execute(&self, req: SubmitTaskRequest, kind: JobKind) -> open_common::Result<()> {
+        let policy = if kind == JobKind::Replicate && !req.source_peer_hint.is_empty() {
+            FetchPolicy::PeerThenUfs {
+                peer_addr: req.source_peer_hint,
+            }
+        } else {
+            FetchPolicy::UfsOnly
+        };
+        for b in req.blocks {
+            self.mounts.validate(b.mount_id, b.mount_rev)?;
+            let key = BlockKey::new(b.inode_id, b.file_version, b.block_idx);
+            if kind == JobKind::Free {
+                self.store.remove(&key).await?;
+                continue;
+            }
+            open_common::validate_block_size(b.block_size)?;
+            self.engine
+                .fetch_without_file_size(FetchRequest {
+                    meta: FetchBlockMeta {
+                        key,
+                        mount_id: b.mount_id,
+                        mount_rev: b.mount_rev,
+                        block_size: b.block_size,
+                        file_size: 0,
+                        etag: b.etag,
+                        ufs_rel_path: b.ufs_rel_path,
+                    },
+                    policy: policy.clone(),
+                    priority: FetchPriority::Background,
+                })
+                .await?;
+        }
+        Ok(())
+    }
+}
 #[tonic::async_trait]
 impl WorkerControlService for Control {
     async fn get_worker_stats(
         &self,
         _: Request<GetWorkerStatsRequest>,
     ) -> Result<Response<WorkerStats>, Status> {
-        let disks = self.0.status();
+        let disks = self.store.status();
         Ok(Response::new(WorkerStats {
-            running_tasks: 0,
+            running_tasks: self.tasks.lock().len() as u64,
             cache_used_bytes: disks.iter().map(|d| d.used_bytes).sum(),
             disks,
         }))
     }
     async fn submit_task(
         &self,
-        _: Request<SubmitTaskRequest>,
+        request: Request<SubmitTaskRequest>,
     ) -> Result<Response<SubmitTaskResponse>, Status> {
-        Err(Status::unimplemented("background tasks"))
+        let req = request.into_inner();
+        let kind = req.kind();
+        if kind == JobKind::Unspecified {
+            return Err(Status::invalid_argument("unsupported job kind"));
+        }
+        let key = (req.job_id, req.task_id);
+        let (tx, mut cancelled) = watch::channel(false);
+        {
+            use std::collections::hash_map::Entry;
+            match self.tasks.lock().entry(key) {
+                Entry::Vacant(e) => {
+                    e.insert(tx);
+                }
+                Entry::Occupied(_) => return Err(Status::already_exists("task is running")),
+            }
+        }
+        let mut shutdown = self.shutdown.clone();
+        let _running = Running(&self.tasks, key);
+        tokio::select! {
+            biased;
+            _ = shutdown.wait_for(|stop| *stop) => return Err(Status::unavailable("worker stopping")),
+            _ = cancelled.changed() => return Err(Status::cancelled("job cancelled")),
+            result = self.execute(req, kind) => result.map_err(|e| Status::internal(e.to_string()))?,
+        }
+        Ok(Response::new(SubmitTaskResponse {}))
     }
     async fn cancel_job(
         &self,
-        _: Request<CancelJobRequest>,
+        request: Request<CancelJobRequest>,
     ) -> Result<Response<CancelJobResponse>, Status> {
-        Err(Status::unimplemented("background tasks"))
+        for ((job, _), tx) in self.tasks.lock().iter() {
+            if *job == request.get_ref().job_id {
+                tx.send_replace(true);
+            }
+        }
+        Ok(Response::new(CancelJobResponse {}))
     }
 }

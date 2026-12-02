@@ -1,8 +1,9 @@
-use super::mounts::Mounts;
+use super::{mounts::Mounts, peer::Routes};
 use bytes::Bytes;
 use open_common::{BlockKey, Error, Result, validate_block_size};
 use open_fetch::{FetchBlockMeta, FetchPolicy, FetchPriority, FetchRequest, P0FetchEngine};
 use open_proto::frame::*;
+use parking_lot::RwLock;
 use std::sync::Arc;
 use tokio::{
     net::{TcpListener, TcpStream},
@@ -10,9 +11,10 @@ use tokio::{
 };
 
 async fn read(
-    req: ReadBlockReq,
+    req: &ReadBlockReq,
     flags: u8,
     mounts: &Mounts,
+    routes: &RwLock<Routes>,
     engine: &P0FetchEngine,
 ) -> Result<Bytes> {
     mounts.validate(req.mount_id, req.mount_rev)?;
@@ -28,19 +30,23 @@ async fn read(
                 key: BlockKey::new(req.inode_id, req.file_version, req.block_idx),
                 mount_id: req.mount_id,
                 mount_rev: req.mount_rev,
-                ufs_rel_path: req.ufs_rel_path,
-                etag: req.etag,
+                ufs_rel_path: req.ufs_rel_path.clone(),
+                etag: req.etag.clone(),
                 block_size: req.block_size,
                 file_size: 0,
             },
             policy: if flags & FLAG_LOCAL_ONLY != 0 {
                 FetchPolicy::LocalOnly
             } else {
-                FetchPolicy::UfsOnly
+                routes.read().policy(req.inode_id, req.block_idx)
             },
             priority: FetchPriority::Foreground,
         })
         .await?;
+    // Local-only whole-block requests may return the shorter committed tail.
+    if flags & FLAG_LOCAL_ONLY != 0 && req.offset_in_block == 0 && req.length == req.block_size {
+        return Ok(data);
+    }
     if end as usize > data.len() {
         return Err(Error::OutOfRange(
             "range exceeds logical block length".into(),
@@ -61,8 +67,10 @@ fn status(error: &Error) -> FrameStatus {
 async fn connection(
     mut stream: TcpStream,
     mounts: Arc<Mounts>,
+    routes: Arc<RwLock<Routes>>,
     engine: P0FetchEngine,
 ) -> Result<()> {
+    let mut last_end = None;
     loop {
         let frame = Frame::read_from(&mut stream).await?;
         let response = |payload| Frame {
@@ -73,7 +81,7 @@ async fn connection(
         match frame.payload {
             Payload::Ping => response(Payload::Pong).write_to(&mut stream).await?,
             Payload::ReadBlockReq(req) => {
-                let data = match read(req, frame.flags, &mounts, &engine).await {
+                let data = match read(&req, frame.flags, &mounts, &routes, &engine).await {
                     Ok(data) => data,
                     Err(e) => {
                         response(Payload::ReadBlockRespHeader {
@@ -85,6 +93,32 @@ async fn connection(
                         continue;
                     }
                 };
+                if frame.flags & FLAG_LOCAL_ONLY == 0 && req.length > 0 {
+                    let start = u64::from(req.block_idx) * u64::from(req.block_size)
+                        + u64::from(req.offset_in_block);
+                    let end = start + u64::from(req.length);
+                    if last_end == Some((req.inode_id, req.file_version, start))
+                        && end.is_multiple_of(u64::from(req.block_size))
+                        && let Some(next) = req.block_idx.checked_add(1)
+                    {
+                        let routes = routes.read();
+                        if routes.local_primary(req.inode_id, next) {
+                            engine.submit_readahead(
+                                FetchBlockMeta {
+                                    key: BlockKey::new(req.inode_id, req.file_version, next),
+                                    mount_id: req.mount_id,
+                                    mount_rev: req.mount_rev,
+                                    block_size: req.block_size,
+                                    file_size: 0,
+                                    ufs_rel_path: req.ufs_rel_path,
+                                    etag: req.etag,
+                                },
+                                routes.policy(req.inode_id, next),
+                            );
+                        }
+                    }
+                    last_end = Some((req.inode_id, req.file_version, end));
+                }
                 let len = data.len() as u32;
                 response(Payload::ReadBlockRespHeader {
                     status: FrameStatus::Ok,
@@ -113,6 +147,7 @@ async fn connection(
 pub(crate) async fn serve(
     listener: TcpListener,
     mounts: Arc<Mounts>,
+    routes: Arc<RwLock<Routes>>,
     engine: P0FetchEngine,
     connections: &mut JoinSet<Result<()>>,
 ) -> Result<()> {
@@ -120,7 +155,7 @@ pub(crate) async fn serve(
         tokio::select! {
             result = listener.accept() => {
                 let (stream, _) = result?;
-                connections.spawn(connection(stream, mounts.clone(), engine.clone()));
+                connections.spawn(connection(stream, mounts.clone(), routes.clone(), engine.clone()));
             }
             Some(_)=connections.join_next()=>{}
         }
