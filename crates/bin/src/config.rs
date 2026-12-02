@@ -322,6 +322,9 @@ impl Layout {
     feature = "role-worker"
 ))]
 fn single_voter(addr: SocketAddr) -> anyhow::Result<RaftConfig> {
+    if addr.port() == 0 {
+        anyhow::bail!("{addr} must specify a non-zero port in all-in-one mode");
+    }
     let raft_port = addr.port().checked_add(1).ok_or_else(|| {
         anyhow::anyhow!("{addr} leaves no port for Raft, which listens one port above")
     })?;

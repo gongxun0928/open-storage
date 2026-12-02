@@ -68,11 +68,18 @@ impl InodeAttr {
     }
 
     pub(crate) fn from_wire(attr: metastore::InodeAttr) -> Result<Self> {
+        let kind = InodeKind::from_wire(attr.kind)?;
+        if kind == InodeKind::File && attr.block_size == 0 {
+            return Err(Error::Protocol(format!(
+                "file inode {} has block_size 0",
+                attr.inode_id
+            )));
+        }
         Ok(Self {
             inode_id: attr.inode_id,
             parent_id: attr.parent_id,
             name: attr.name,
-            kind: InodeKind::from_wire(attr.kind)?,
+            kind,
             mtime_ms: (attr.mtime_ms != 0).then_some(attr.mtime_ms),
             mount_id: attr.mount_id,
             mount_rev: attr.mount_rev,
