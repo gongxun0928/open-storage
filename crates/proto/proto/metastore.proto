@@ -1,0 +1,91 @@
+syntax = "proto3";
+
+// Directory tree and file version metadata.
+package open.metastore.v1;
+
+enum InodeType {
+  INODE_TYPE_UNSPECIFIED = 0;
+  INODE_TYPE_FILE = 1;
+  INODE_TYPE_DIRECTORY = 2;
+}
+
+// Attributes of one directory entry.
+message InodeAttr {
+  uint64 inode_id = 1;
+  // 0 for the root directory.
+  uint64 parent_id = 2;
+  string name = 3;
+  InodeType kind = 4;
+  // Modification time in milliseconds since the Unix epoch; 0 when unknown.
+  int64 mtime_ms = 5;
+
+  // Files only.
+  uint32 mount_id = 6;
+  uint64 mount_rev = 7;
+  string ufs_rel_path = 8;
+  // Starts at 1 and grows whenever the object's ETag changes.
+  uint64 file_version = 9;
+  string etag = 10;
+  uint64 size = 11;
+  uint32 block_size = 12;
+}
+
+message LookupRequest {
+  uint64 parent_id = 1;
+  string name = 2;
+}
+
+message GetAttrRequest {
+  uint64 inode_id = 1;
+}
+
+message DirEntry {
+  uint64 inode_id = 1;
+  string name = 2;
+  InodeType kind = 3;
+}
+
+message ReadDirRequest {
+  uint64 dir_id = 1;
+  // Entries per page; 0 picks the server default.
+  uint32 limit = 2;
+  // `next_page_token` of the previous page.
+  string page_token = 3;
+}
+
+message ReadDirResponse {
+  repeated DirEntry entries = 1;
+  // Empty on the last page.
+  string next_page_token = 2;
+}
+
+message ImportRequest {
+  uint32 mount_id = 1;
+  // Path relative to the mount root.
+  string ufs_rel_path = 2;
+  // Also import the subtree below a directory.
+  bool recursive = 3;
+}
+
+message ImportResponse {
+  uint64 imported_files = 1;
+  uint64 imported_dirs = 2;
+}
+
+message RefreshRequest {
+  uint64 inode_id = 1;
+  // `file_version` the caller holds.
+  uint64 expected_version = 2;
+}
+
+service MetaService {
+  // Fails with `NotFound` when `name` does not exist below `parent_id`.
+  rpc Lookup(LookupRequest) returns (InodeAttr);
+  rpc GetAttr(GetAttrRequest) returns (InodeAttr);
+  rpc ReadDir(ReadDirRequest) returns (ReadDirResponse);
+  rpc Import(ImportRequest) returns (ImportResponse);
+  // Re-stats the object behind a file and raises `file_version` when its ETag
+  // changed. Only checks UFS while the stored version equals
+  // `expected_version`; otherwise the stored attributes are returned as they are.
+  rpc Refresh(RefreshRequest) returns (InodeAttr);
+}

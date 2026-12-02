@@ -1,1 +1,73 @@
-// OpenDAL S3 adapter + fault-injecting Mock UFS (implemented in M0 by GLM-5.4[1m]).
+//! Read-only access to the underlying object store (UFS), the only source of
+//! data for the cache.
+//!
+//! Reads are version-bound: a block is fetched with `If-Match: <etag>`, so an
+//! object overwritten meanwhile surfaces as [`open_common::Error::StaleVersion`]
+//! (S3 `412 Precondition Failed`) instead of mixing two versions of an object.
+
+use async_trait::async_trait;
+use bytes::Bytes;
+use open_common::Result;
+
+mod mock;
+mod opendal_ufs;
+
+pub use mock::MockUfs;
+pub use opendal_ufs::{OpenDalUfs, S3Config};
+
+/// Objects per page returned by [`ObjectStore::list_prefix`]: one below the
+/// 1,000 keys S3 returns per list request, leaving room for the extra object
+/// that tells whether another page follows.
+pub const LIST_PAGE_SIZE: usize = 999;
+
+/// Attributes of the current version of one object.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObjectMeta {
+    pub size: u64,
+    /// Identity of the object version; changes whenever the content changes.
+    pub etag: String,
+    /// Modification time in milliseconds since the Unix epoch, when known.
+    pub mtime_ms: Option<i64>,
+}
+
+/// One object of a prefix listing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListEntry {
+    /// Key relative to the mount root.
+    pub path: String,
+    pub size: u64,
+    /// `None` on backends that do not report ETags while listing.
+    pub etag: Option<String>,
+    pub mtime_ms: Option<i64>,
+}
+
+/// One page of a prefix listing.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ListPage {
+    pub entries: Vec<ListEntry>,
+    /// Pass back to continue the listing; `None` marks the last page.
+    pub next_token: Option<String>,
+}
+
+/// One mounted bucket.
+///
+/// Call [`ObjectStore::check_capabilities`] before serving reads: a backend
+/// that cannot enforce `If-Match` must never be used for data reads.
+#[async_trait]
+pub trait ObjectStore: Send + Sync {
+    /// Attributes of the current version of the object at `path`.
+    async fn stat(&self, path: &str) -> Result<ObjectMeta>;
+
+    /// Read exactly `len` bytes of the object version identified by `etag`,
+    /// starting at `offset`. Fails with [`open_common::Error::StaleVersion`]
+    /// when the object's ETag no longer matches; a range that is not fully
+    /// inside the object is an error, never a short read.
+    async fn range_read(&self, path: &str, offset: u64, len: u64, if_match: &str) -> Result<Bytes>;
+
+    /// One page of the objects whose key starts with `prefix`, in key order.
+    async fn list_prefix(&self, prefix: &str, page_token: Option<&str>) -> Result<ListPage>;
+
+    /// Fail with [`open_common::Error::Unsupported`] unless the backend
+    /// provides everything version-consistent reads need.
+    async fn check_capabilities(&self) -> Result<()>;
+}
