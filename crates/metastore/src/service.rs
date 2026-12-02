@@ -36,20 +36,23 @@ pub fn s3(m: &master::MountInfo) -> open_common::Result<Arc<dyn ObjectStore>> {
         secret_access_key: sk,
     })?))
 }
-fn status(e: Error) -> Status {
+pub(crate) fn status(e: Error) -> Status {
     match e {
         Error::NotFound(_) => Status::not_found(e.to_string()),
         Error::InvalidArgument(_) => Status::invalid_argument(e.to_string()),
         _ => Status::unavailable(e.to_string()),
     }
 }
-fn internal(e: impl std::fmt::Display) -> Status {
+pub(crate) fn internal(e: impl std::fmt::Display) -> Status {
     Status::internal(e.to_string())
 }
 type Rpc<T> = Result<Response<T>, Status>;
 #[derive(Default)]
 pub struct Cache {
     mounts: HashMap<u32, master::MountInfo>,
+    pub(crate) missing: HashMap<(u32, String), std::time::Instant>,
+    pub(crate) listed: HashMap<u64, std::time::Instant>,
+    pub(crate) swept: Option<std::time::Instant>,
     stores: HashMap<u32, Arc<dyn ObjectStore>>,
 }
 pub struct Service {
@@ -58,6 +61,10 @@ pub struct Service {
     pub master: MountServiceClient<Channel>,
     pub factory: UfsFactory,
     pub cache: Mutex<Cache>,
+    pub peers: std::collections::BTreeMap<u64, Channel>,
+    pub negative_ttl: std::time::Duration,
+    pub listing_ttl: std::time::Duration,
+    pub listings: [Mutex<()>; 128],
     pub locks: [Mutex<()>; 128],
 }
 impl Service {
@@ -85,7 +92,10 @@ impl Service {
         }
         Ok(c)
     }
-    async fn mount(&self, id: u32) -> Result<(master::MountInfo, Arc<dyn ObjectStore>), Status> {
+    pub(crate) async fn mount(
+        &self,
+        id: u32,
+    ) -> Result<(master::MountInfo, Arc<dyn ObjectStore>), Status> {
         let mut c = self.registry(id).await?;
         let m = c.mounts[&id].clone();
         let u = match c.stores.get(&id) {
@@ -98,7 +108,7 @@ impl Service {
         };
         Ok((m, u))
     }
-    fn lock(&self, id: u32, path: &str) -> &Mutex<()> {
+    pub(crate) fn lock(&self, id: u32, path: &str) -> &Mutex<()> {
         let mut h = DefaultHasher::new();
         (id, path).hash(&mut h);
         &self.locks[h.finish() as usize % self.locks.len()]
@@ -110,7 +120,30 @@ impl Service {
             .map(|_| ())
             .map_err(|e| Status::unavailable(e.to_string()))
     }
-    fn inode(&self, id: u64) -> open_common::Result<Inode> {
+    async fn read_target<T>(
+        &self,
+        r: &mut Request<T>,
+    ) -> Result<Option<meta_service_client::MetaServiceClient<Channel>>, Status> {
+        if let Err(err) = self.read().await {
+            let metrics = self.node.metrics();
+            let leader = metrics.borrow().current_leader;
+            if r.metadata().contains_key("x-meta-forwarded") {
+                return Err(err);
+            }
+            let Some(channel) = leader.and_then(|id| self.peers.get(&id)) else {
+                return Err(err);
+            };
+            r.metadata_mut().insert(
+                "x-meta-forwarded",
+                tonic::metadata::MetadataValue::from_static("1"),
+            );
+            return Ok(Some(meta_service_client::MetaServiceClient::new(
+                channel.clone(),
+            )));
+        }
+        Ok(None)
+    }
+    pub(crate) fn inode(&self, id: u64) -> open_common::Result<Inode> {
         fetch(self.db.0.lock().as_ref(), &inode_key(id))?
             .ok_or_else(|| Error::NotFound("inode missing".into()))
     }
@@ -161,6 +194,16 @@ impl Service {
         } else {
             None
         };
+        self.persist(m, path, expected, object).await
+    }
+
+    pub(crate) async fn persist(
+        &self,
+        m: &master::MountInfo,
+        path: &str,
+        expected: u64,
+        object: Option<Object>,
+    ) -> Result<u64, Status> {
         let Reply::Imported(dirs) = self
             .write(Command::Import {
                 mount: m.mount_id,
@@ -178,7 +221,7 @@ impl Service {
         Ok(dirs)
     }
 }
-fn valid(path: &str) -> bool {
+pub(crate) fn valid(path: &str) -> bool {
     path.is_empty()
         || path
             .split('/')
@@ -186,42 +229,92 @@ fn valid(path: &str) -> bool {
 }
 #[tonic::async_trait]
 impl meta_service_server::MetaService for Service {
-    async fn get_attr(&self, r: Request<GetAttrRequest>) -> Rpc<InodeAttr> {
-        self.read().await?;
+    async fn get_attr(&self, mut r: Request<GetAttrRequest>) -> Rpc<InodeAttr> {
+        if let Some(mut client) = self.read_target(&mut r).await? {
+            return client.get_attr(r).await;
+        }
         Ok(Response::new(
             self.attr(self.inode(r.into_inner().inode_id).map_err(status)?)
                 .await?,
         ))
     }
-    async fn lookup(&self, r: Request<LookupRequest>) -> Rpc<InodeAttr> {
-        self.read().await?;
+    async fn lookup(&self, mut r: Request<LookupRequest>) -> Rpc<InodeAttr> {
+        if let Some(mut client) = self.read_target(&mut r).await? {
+            return client.lookup(r).await;
+        }
         let r = r.into_inner();
-        let id = fetch(self.db.0.lock().as_ref(), &child_key(r.parent_id, &r.name))
-            .map_err(internal)?
-            .ok_or_else(|| Status::not_found("entry missing"))?;
-        Ok(Response::new(
-            self.attr(self.inode(id).map_err(status)?).await?,
-        ))
+        if r.name.is_empty() || r.name.contains('/') || !valid(&r.name) {
+            return Err(Status::invalid_argument("invalid entry name"));
+        }
+        let n = if r.parent_id == ROOT_INODE_ID {
+            let m = self
+                .sync_mounts()
+                .await?
+                .mounts
+                .values()
+                .find(|m| m.name == r.name)
+                .cloned()
+                .ok_or_else(|| Status::not_found("mount missing"))?;
+            self.mount_root(&m).await?
+        } else if let Some(n) = self.child(r.parent_id, &r.name).map_err(status)? {
+            n
+        } else {
+            let dir = self.inode(r.parent_id).map_err(status)?;
+            if dir.version != 0 {
+                return Err(Status::failed_precondition("not a directory"));
+            }
+            let path = self.child_prefix(&dir).map_err(status)? + &r.name;
+            let (m, u) = self.mount(dir.mount).await?;
+            self.discover(&m, u.as_ref(), dir.id, &r.name, &path, None)
+                .await?
+        };
+        Ok(Response::new(self.attr(n).await?))
     }
-    async fn read_dir(&self, r: Request<ReadDirRequest>) -> Rpc<ReadDirResponse> {
-        self.read().await?;
+    async fn read_dir(&self, mut r: Request<ReadDirRequest>) -> Rpc<ReadDirResponse> {
+        if let Some(mut client) = self.read_target(&mut r).await? {
+            return client.read_dir(r).await;
+        }
         let r = r.into_inner();
         let dir = self.inode(r.dir_id).map_err(status)?;
         if dir.version != 0 {
             return Err(Status::failed_precondition("not a directory"));
         }
-        let live_mounts = if dir.mount != 0 {
-            let _ = self.registry(dir.mount).await?;
-            None
-        } else {
-            let c = self.sync_mounts().await?;
-            Some(c.mounts.keys().copied().collect::<std::collections::HashSet<_>>())
-        };
         let limit = if r.limit == 0 {
             256
         } else {
             r.limit.min(4096) as usize
         };
+        if dir.id == ROOT_INODE_ID {
+            let mut mounts: Vec<_> = self
+                .sync_mounts()
+                .await?
+                .mounts
+                .values()
+                .filter(|m| m.name > r.page_token)
+                .cloned()
+                .collect();
+            mounts.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+            let more = mounts.len() > limit;
+            let mut entries = Vec::new();
+            for m in mounts.iter().take(limit) {
+                let n = self.mount_root(m).await?;
+                entries.push(DirEntry {
+                    inode_id: n.id,
+                    kind: n.kind() as i32,
+                    name: n.name,
+                });
+            }
+            let next_page_token = if more {
+                entries.last().unwrap().name.clone()
+            } else {
+                String::new()
+            };
+            return Ok(Response::new(ReadDirResponse {
+                entries,
+                next_page_token,
+            }));
+        }
+        self.load_directory(&dir).await?;
         let mut start = child_key(r.dir_id, &r.page_token);
         if !r.page_token.is_empty() {
             start.push(0)
@@ -237,12 +330,6 @@ impl meta_service_server::MetaService for Service {
             let n: Inode = fetch(db.as_ref(), &inode_key(id))
                 .map_err(internal)?
                 .ok_or_else(|| Status::internal("dangling dirent"))?;
-            if let Some(ref live) = live_mounts
-                && n.mount != 0
-                && !live.contains(&n.mount)
-            {
-                continue;
-            }
             entries.push(DirEntry {
                 inode_id: id,
                 kind: n.kind() as i32,

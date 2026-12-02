@@ -54,15 +54,17 @@ impl Service {
             .map_err(|e| Status::unavailable(e.to_string()))
     }
     pub(crate) fn meta_routes(&self) -> Vec<MetaRoute> {
+        let count = self.cfg.metastore_addrs.len() as u128;
+        let boundary = |i: usize| (u128::from(u64::MAX) * i as u128 / count) as u64;
         self.cfg
             .metastore_addrs
-            .first()
-            .map(|address| MetaRoute {
-                inode_id_start: 1,
-                inode_id_end: u64::MAX,
+            .iter()
+            .enumerate()
+            .map(|(i, address)| MetaRoute {
+                inode_id_start: boundary(i) + 1,
+                inode_id_end: boundary(i + 1),
                 address: address.clone(),
             })
-            .into_iter()
             .collect()
     }
     fn view(&self, slot: Option<u64>, mount: u64) -> ClusterView {

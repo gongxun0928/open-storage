@@ -391,7 +391,12 @@ async fn elected_successor_finishes_checkpointed_job() {
         let dir = tempfile::tempdir().unwrap();
         let mut cfg = config(dir.path());
         cfg.worker_timeout_ms = 60_000;
-        cfg.metastore_addrs = vec![addr.clone()];
+        cfg.metastore_addrs = vec![
+            addr.clone(),
+            "meta-2".into(),
+            "meta-3".into(),
+            "meta-4".into(),
+        ];
         let sockets: Vec<_> = (0..3)
             .map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap())
             .collect();
@@ -435,6 +440,30 @@ async fn elected_successor_finishes_checkpointed_job() {
             })
             .await
             .unwrap();
+        let mut cluster = ClusterServiceClient::connect(url.clone()).await.unwrap();
+        let topology = cluster
+            .get_topology(GetTopologyRequest {})
+            .await
+            .unwrap()
+            .into_inner();
+        let routes = &topology.meta_routes;
+        assert_eq!(routes.len(), cfg.metastore_addrs.len());
+        let mut covered = 0u128;
+        for (route, address) in routes.iter().zip(&cfg.metastore_addrs) {
+            assert_eq!(route.address, *address);
+            assert_eq!(u128::from(route.inode_id_start), covered + 1);
+            let width = u128::from(route.inode_id_end) - covered;
+            assert!(width.abs_diff(u128::from(u64::MAX) / routes.len() as u128) <= 1);
+            covered += width;
+        }
+        assert_eq!(covered, u128::from(u64::MAX));
+        let mounts = MountServiceClient::connect(url.clone())
+            .await
+            .unwrap()
+            .list_mounts(ListMountsRequest {})
+            .await
+            .unwrap()
+            .into_inner();
         let mut jobs = JobServiceClient::connect(url).await.unwrap();
         let j = jobs
             .submit_job(SubmitJobRequest {
@@ -473,6 +502,26 @@ async fn elected_successor_finishes_checkpointed_job() {
                     if info.state() == JobState::Succeeded {
                         let p = info.progress.unwrap();
                         assert_eq!((p.total_blocks, p.done_blocks, p.failed_blocks), (2, 2, 0));
+                        let url = format!("http://{}", h.addr());
+                        let after = ClusterServiceClient::connect(url.clone())
+                            .await
+                            .unwrap()
+                            .get_topology(GetTopologyRequest {})
+                            .await
+                            .unwrap()
+                            .into_inner();
+                        assert_eq!(after.meta_routes, topology.meta_routes);
+                        assert_eq!(after.slot_table, topology.slot_table);
+                        assert_eq!(
+                            MountServiceClient::connect(url)
+                                .await
+                                .unwrap()
+                                .list_mounts(ListMountsRequest {})
+                                .await
+                                .unwrap()
+                                .into_inner(),
+                            mounts
+                        );
                         break 'wait;
                     }
                 }
