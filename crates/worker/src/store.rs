@@ -1,0 +1,359 @@
+use async_trait::async_trait;
+use bytes::Bytes;
+use foyer::{
+    BlockEngineConfig, Code, DeviceBuilder, FsDeviceBuilder, HybridCache, HybridCacheBuilder,
+    HybridCachePolicy,
+};
+use open_common::{BlockKey, DiskConfig, DiskId, Error, Result, pick_disk as select_disk};
+use open_fetch::LocalBlockStore;
+use open_proto::rpc::pb::master::v1::{DiskInfo, DiskStatus};
+use parking_lot::RwLock;
+use serde::{Deserialize, Serialize};
+use std::{
+    fs::{self, File},
+    hash::{BuildHasherDefault, Hash, Hasher},
+    io::{Read, Write},
+    path::Path,
+};
+use uuid::Uuid;
+use xxhash_rust::xxh3::Xxh3;
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+struct Key(BlockKey);
+impl Hash for Key {
+    fn hash<H: Hasher>(&self, h: &mut H) {
+        h.write(&self.0.to_be_bytes());
+    }
+}
+impl Code for Key {
+    fn encode(&self, out: &mut impl Write) -> std::result::Result<(), foyer::Error> {
+        out.write_all(&self.0.to_be_bytes())
+            .map_err(foyer::Error::io_error)
+    }
+    fn decode(input: &mut impl Read) -> std::result::Result<Self, foyer::Error> {
+        let mut buf = [0; 20];
+        input.read_exact(&mut buf).map_err(foyer::Error::io_error)?;
+        Ok(Self(BlockKey::from_be_bytes(buf)))
+    }
+    fn estimated_size(&self) -> usize {
+        20
+    }
+}
+
+// The length of the value is already stored by foyer's record envelope.
+#[derive(Debug)]
+struct Value(Bytes);
+impl Code for Value {
+    fn encode(&self, out: &mut impl Write) -> std::result::Result<(), foyer::Error> {
+        out.write_all(&self.0).map_err(foyer::Error::io_error)
+    }
+    fn decode(input: &mut impl Read) -> std::result::Result<Self, foyer::Error> {
+        let mut data = Vec::new();
+        input
+            .read_to_end(&mut data)
+            .map_err(foyer::Error::io_error)?;
+        Ok(Self(data.into()))
+    }
+    fn estimated_size(&self) -> usize {
+        self.0.len()
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct Meta {
+    disk_id: Uuid,
+    layout_version: u32,
+}
+
+fn identity(path: &Path) -> Result<(DiskId, File)> {
+    fs::create_dir_all(path)?;
+    let dir = File::open(path)?;
+    dir.try_lock().map_err(|e| Error::Io(e.into()))?;
+    let path_meta = path.join("disk.meta");
+    let meta = match fs::read(&path_meta) {
+        Ok(bytes) => serde_json::from_slice::<Meta>(&bytes)
+            .map_err(|e| Error::InvalidArgument(e.to_string()))?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let meta = Meta {
+                disk_id: Uuid::new_v4(),
+                layout_version: 1,
+            };
+            let tmp = path.join("disk.meta.tmp");
+            let mut file = File::create(&tmp)?;
+            serde_json::to_writer(&mut file, &meta).map_err(std::io::Error::other)?;
+            file.sync_all()?;
+            fs::rename(tmp, path_meta)?;
+            dir.sync_all()?;
+            meta
+        }
+        Err(e) => return Err(e.into()),
+    };
+    if meta.layout_version != 1 {
+        return Err(Error::Unsupported("unknown disk layout".into()));
+    }
+    Ok((*meta.disk_id.as_bytes(), dir))
+}
+
+type Cache = HybridCache<Key, Value, BuildHasherDefault<Xxh3>>;
+struct Disk {
+    id: DiskId,
+    config: DiskConfig,
+    cache: Cache,
+    error: RwLock<String>,
+    _lock: File,
+}
+pub struct ShardedFoyerStore {
+    disks: Vec<Disk>,
+    unavailable: Vec<DiskStatus>,
+}
+
+impl Disk {
+    async fn open(config: &DiskConfig) -> Result<Self> {
+        let (id, lock) = identity(&config.path)?;
+        let capacity = usize::try_from(config.capacity_bytes)
+            .map_err(|e| Error::InvalidArgument(e.to_string()))?;
+        let block_size = (capacity / 4).min(128 << 20) & !4095;
+        if block_size < 16384 {
+            return Err(Error::InvalidArgument("cache device too small".into()));
+        }
+        let device = FsDeviceBuilder::new(config.path.join("cache"))
+            .with_capacity(capacity)
+            .build()
+            .map_err(cache_error)?;
+        let cache = HybridCacheBuilder::new()
+            .with_policy(HybridCachePolicy::WriteOnInsertion)
+            .memory((capacity / 8).clamp(65536, 64 << 20))
+            .with_hash_builder(BuildHasherDefault::default())
+            .with_weighter(|_: &Key, v: &Value| v.0.len() + 20)
+            .storage()
+            .with_engine_config(
+                BlockEngineConfig::new(device)
+                    .with_block_size(block_size)
+                    .with_buffer_pool_size(block_size)
+                    .with_tombstone_log(true),
+            )
+            .build()
+            .await
+            .map_err(cache_error)?;
+        Ok(Self {
+            id,
+            config: config.clone(),
+            cache,
+            error: RwLock::default(),
+            _lock: lock,
+        })
+    }
+}
+
+fn cache_error(e: foyer::Error) -> Error {
+    Error::Io(std::io::Error::other(e))
+}
+
+impl ShardedFoyerStore {
+    pub async fn open(configs: &[DiskConfig]) -> Result<Self> {
+        let mut disks = Vec::new();
+        let mut unavailable = Vec::new();
+        for config in configs {
+            match Disk::open(config).await {
+                Ok(disk) if disks.iter().any(|d: &Disk| d.id == disk.id) => {
+                    return Err(Error::InvalidArgument("duplicate disk identity".into()));
+                }
+                Ok(disk) => disks.push(disk),
+                Err(e) => {
+                    tracing::warn!(path=?config.path,error=%e,"cache disk unavailable");
+                    unavailable.push(DiskStatus {
+                        error: format!("{}: {e}", config.path.display()),
+                        ..Default::default()
+                    });
+                }
+            }
+        }
+        Ok(Self { disks, unavailable })
+    }
+
+    fn route(&self, key: &BlockKey) -> Option<&Disk> {
+        let healthy = self
+            .disks
+            .iter()
+            .filter(|d| d.error.read().is_empty())
+            .map(|d| d.id)
+            .collect::<Vec<_>>();
+        let id = select_disk(&healthy, key)?;
+        self.disks.iter().find(|d| d.id == id)
+    }
+    pub(crate) fn info(&self) -> Vec<DiskInfo> {
+        self.disks
+            .iter()
+            .map(|d| DiskInfo {
+                disk_id: d.id.to_vec(),
+                path: d.config.path.display().to_string(),
+                capacity_bytes: d.config.capacity_bytes,
+            })
+            .collect()
+    }
+    /// A disk can disappear while every hot key is still in memory. Probe its
+    /// persistent identity on heartbeat so those hits cannot hide a lost mount.
+    pub(crate) async fn check_health(&self) {
+        for disk in &self.disks {
+            if !disk.error.read().is_empty() {
+                continue;
+            }
+            let probe = tokio::fs::read(disk.config.path.join("disk.meta"))
+                .await
+                .and_then(|data| {
+                    serde_json::from_slice::<Meta>(&data).map_err(std::io::Error::other)
+                });
+            let reason = match probe {
+                Ok(meta) if meta.disk_id.as_bytes() == &disk.id && meta.layout_version == 1 => {
+                    continue;
+                }
+                Ok(_) => "cache disk identity changed".to_owned(),
+                Err(error) => error.to_string(),
+            };
+            tracing::warn!(path=?disk.config.path, %reason, "cache disk offline");
+            *disk.error.write() = reason;
+        }
+    }
+
+    pub fn status(&self) -> Vec<DiskStatus> {
+        self.disks
+            .iter()
+            .map(|d| DiskStatus {
+                disk_id: d.id.to_vec(),
+                used_bytes: d.cache.storage().device().allocated() as u64,
+                error: d.error.read().clone(),
+            })
+            .chain(self.unavailable.iter().cloned())
+            .collect()
+    }
+    pub async fn close(&self) -> Result<()> {
+        let mut result = Ok(());
+        for d in &self.disks {
+            if let Err(e) = d.cache.close().await {
+                result = Err(cache_error(e));
+            }
+        }
+        result
+    }
+}
+#[async_trait]
+impl LocalBlockStore for ShardedFoyerStore {
+    async fn get(&self, key: &BlockKey) -> Result<Option<Bytes>> {
+        let Some(d) = self.route(key) else {
+            return Ok(None);
+        };
+        match d.cache.get(&Key(*key)).await {
+            Ok(entry) => Ok(entry.map(|e| e.value().0.clone())),
+            Err(e) => {
+                *d.error.write() = e.to_string();
+                Ok(None)
+            }
+        }
+    }
+    async fn put(&self, key: BlockKey, data: Bytes) -> Result<()> {
+        let d = self
+            .route(&key)
+            .ok_or_else(|| Error::Io(std::io::Error::other("no healthy cache disk")))?;
+        let key = Key(key);
+        d.cache.insert(key, Value(data));
+        // Foyer enqueues writes, and may decline an entry under pressure.
+        // Report that to the fetch engine after the write queue drains.
+        let storage = d.cache.storage();
+        storage.wait().await;
+        if !storage.may_contains(&key) {
+            return Err(Error::Io(std::io::Error::other(
+                "block was not admitted to disk cache",
+            )));
+        }
+        Ok(())
+    }
+    async fn remove(&self, key: &BlockKey) -> Result<()> {
+        if let Some(d) = self.route(key) {
+            d.cache.remove(&Key(*key));
+        }
+        Ok(())
+    }
+    async fn contains(&self, key: &BlockKey) -> bool {
+        self.route(key)
+            .is_some_and(|d| d.cache.contains(&Key(*key)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn offline_disk_leaves_routing_set() {
+        let root = tempfile::tempdir().unwrap();
+        let configs: Vec<_> = (0..2)
+            .map(|i| DiskConfig {
+                path: root.path().join(i.to_string()),
+                capacity_bytes: 32 << 20,
+            })
+            .collect();
+        let store = ShardedFoyerStore::open(&configs).await.unwrap();
+        let key = BlockKey::new(1, 1, 0);
+        let original = store.route(&key).unwrap();
+        fs::rename(
+            original.config.path.join("disk.meta"),
+            original.config.path.join("detached.meta"),
+        )
+        .unwrap();
+        store.check_health().await;
+        assert_ne!(original.id, store.route(&key).unwrap().id);
+        assert_eq!(
+            store
+                .status()
+                .iter()
+                .filter(|s| !s.error.is_empty())
+                .count(),
+            1
+        );
+        store.put(key, Bytes::from_static(b"abc")).await.unwrap();
+        assert_eq!(store.get(&key).await.unwrap().unwrap(), &b"abc"[..]);
+        store.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn reordered_and_missing_disks_recover_exact_blocks() {
+        let root = tempfile::tempdir().unwrap();
+        let mut configs: Vec<_> = (0..3)
+            .map(|i| DiskConfig {
+                path: root.path().join(i.to_string()),
+                capacity_bytes: 32 << 20,
+            })
+            .collect();
+        let store = ShardedFoyerStore::open(&configs).await.unwrap();
+        assert_eq!(store.disks.len(), 3, "{:?}", store.status());
+        let mut blocks = Vec::new();
+        for i in 0..96 {
+            let key = BlockKey::new(i, 7, 1);
+            let bytes = Bytes::from(vec![i as u8; if i % 2 == 0 { 1 } else { 4133 }]);
+            blocks.push((key, bytes.clone(), store.route(&key).unwrap().id));
+            store.put(key, bytes).await.unwrap();
+        }
+        store.close().await.unwrap();
+        drop(store);
+        configs.reverse();
+        let store = ShardedFoyerStore::open(&configs).await.unwrap();
+        for (key, value, disk) in &blocks {
+            assert_eq!(store.route(key).unwrap().id, *disk);
+            assert_eq!(
+                store.get(key).await.unwrap().as_ref(),
+                Some(value),
+                "key {key:?}"
+            );
+        }
+        let removed = store.disks[0].id;
+        store.close().await.unwrap();
+        drop(store);
+        configs.remove(0);
+        let store = ShardedFoyerStore::open(&configs).await.unwrap();
+        for (key, value, disk) in blocks.into_iter().filter(|(_, _, disk)| *disk != removed) {
+            assert_eq!(store.route(&key).unwrap().id, disk);
+            assert_eq!(store.get(&key).await.unwrap(), Some(value));
+        }
+        store.close().await.unwrap();
+    }
+}
