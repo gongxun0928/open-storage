@@ -9,7 +9,7 @@ use open_proto::rpc::pb::{
 };
 use parking_lot::Mutex;
 use std::{collections::HashMap, sync::Arc};
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 use tonic::{Request, Response, Status};
 
 type Tasks = Mutex<HashMap<(u64, u64), watch::Sender<bool>>>;
@@ -26,6 +26,7 @@ pub(crate) struct Control {
     engine: P0FetchEngine,
     tasks: Tasks,
     shutdown: watch::Receiver<bool>,
+    sync_now: Arc<Notify>,
 }
 impl Control {
     pub fn new(
@@ -33,6 +34,7 @@ impl Control {
         mounts: Arc<Mounts>,
         engine: P0FetchEngine,
         shutdown: watch::Receiver<bool>,
+        sync_now: Arc<Notify>,
     ) -> Self {
         Self {
             store,
@@ -40,6 +42,7 @@ impl Control {
             engine,
             tasks: Default::default(),
             shutdown,
+            sync_now,
         }
     }
     async fn execute(&self, req: SubmitTaskRequest, kind: JobKind) -> open_common::Result<()> {
@@ -116,7 +119,14 @@ impl WorkerControlService for Control {
             biased;
             _ = shutdown.wait_for(|stop| *stop) => return Err(Status::unavailable("worker stopping")),
             _ = cancelled.changed() => return Err(Status::cancelled("job cancelled")),
-            result = self.execute(req, kind) => result.map_err(|e| Status::internal(e.to_string()))?,
+            result = self.execute(req, kind) => result.map_err(|e| match e {
+                open_common::Error::InvalidMount(_) => {
+                    self.sync_now.notify_one();
+                    Status::unavailable(e.to_string())
+                }
+                open_common::Error::Cancelled(_) => Status::cancelled(e.to_string()),
+                _ => Status::internal(e.to_string()),
+            })?,
         }
         Ok(Response::new(SubmitTaskResponse {}))
     }

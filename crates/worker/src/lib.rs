@@ -98,6 +98,7 @@ pub async fn start_with_ufs_factory(
         Default::default(),
     );
     let (tx, rx) = oneshot::channel();
+    let sync_now = Arc::new(tokio::sync::Notify::new());
     let task = tokio::spawn(async move {
         let (stop_tasks, stopped_tasks) = tokio::sync::watch::channel(false);
         let control_service = WorkerControlServiceServer::new(control::Control::new(
@@ -105,11 +106,15 @@ pub async fn start_with_ufs_factory(
             mounts.clone(),
             engine.clone(),
             stopped_tasks,
+            sync_now.clone(),
         ));
         let heartbeat = async {
             let mut id = registration.worker_id;
             loop {
-                tokio::time::sleep(Duration::from_millis(config.heartbeat_interval_ms)).await;
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_millis(config.heartbeat_interval_ms)) => {}
+                    _ = sync_now.notified() => {}
+                }
                 store.check_health().await;
                 let request = HeartbeatRequest {
                     worker_id: id,
