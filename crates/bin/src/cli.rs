@@ -300,6 +300,11 @@ pub struct WorkerArgs {
     /// A cache disk. Repeat for every disk.
     #[arg(long, value_name = "PATH:CAPACITY_BYTES", value_parser = parse_disk)]
     pub disk: Vec<open_common::DiskConfig>,
+
+    /// HTTP address to serve the worker's Prometheus metrics on (`/metrics`)
+    /// and its liveness check (`/healthz`). Not served when left out.
+    #[arg(long, value_name = "ADDR")]
+    pub metrics_addr: Option<SocketAddr>,
 }
 
 #[cfg(feature = "role-worker")]
@@ -350,6 +355,12 @@ pub struct AllInOneArgs {
     /// Cache capacity of each worker's disk, in bytes.
     #[arg(long, value_name = "BYTES", default_value_t = 1 << 30)]
     pub disk_bytes: u64,
+
+    /// HTTP address to serve the workers' Prometheus metrics on (`/metrics`),
+    /// summed over the workers, and their liveness check (`/healthz`). Not
+    /// served when left out.
+    #[arg(long, value_name = "ADDR")]
+    pub metrics_addr: Option<SocketAddr>,
 }
 
 #[cfg(feature = "role-client")]
@@ -835,12 +846,15 @@ mod tests {
             "/nvme0/cache:1024",
             "--disk",
             "/nvme1/cache:4096",
+            "--metrics-addr",
+            "127.0.0.1:19400",
         ])
         .unwrap() else {
             panic!("expected a worker command")
         };
         assert_eq!(args.data_addr, Some(addr("127.0.0.1:19201")));
         assert_eq!(args.control_addr, Some(addr("127.0.0.1:19200")));
+        assert_eq!(args.metrics_addr, Some(addr("127.0.0.1:19400")));
         let disks: Vec<(&PathBuf, u64)> = args
             .disk
             .iter()
@@ -853,6 +867,12 @@ mod tests {
                 (&PathBuf::from("/nvme1/cache"), 4096)
             ]
         );
+        // Without the flag nothing is served: what there was before it.
+        let Command::Worker(args) = parse(&["worker", "--disk", "/nvme0/cache:1024"]).unwrap()
+        else {
+            panic!("expected a worker command")
+        };
+        assert_eq!(args.metrics_addr, None);
     }
 
     #[test]
@@ -869,6 +889,8 @@ mod tests {
             assert!(parse(&["worker", "--disk", word]).is_err(), "{word}");
         }
         assert!(parse(&["metastore", "--backend", "sqlite"]).is_err());
+        assert!(parse(&["worker", "--metrics-addr", "nowhere"]).is_err());
+        assert!(parse(&["all-in-one", "--metrics-addr", "nowhere"]).is_err());
     }
 
     #[test]
@@ -882,6 +904,7 @@ mod tests {
         assert_eq!(args.metastore_addr, addr("127.0.0.1:9100"));
         assert_eq!(args.backend, Backend::RocksDb);
         assert_eq!(args.disk_bytes, 1 << 30);
+        assert_eq!(args.metrics_addr, None);
 
         let Command::AllInOne(args) = parse(&[
             "all-in-one",
@@ -897,10 +920,13 @@ mod tests {
             "memory",
             "--disk-bytes",
             "123",
+            "--metrics-addr",
+            "127.0.0.1:19400",
         ])
         .unwrap() else {
             panic!("expected an all-in-one command")
         };
+        assert_eq!(args.metrics_addr, Some(addr("127.0.0.1:19400")));
         assert_eq!(
             (
                 args.data_dir,

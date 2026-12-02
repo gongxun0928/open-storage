@@ -1,5 +1,6 @@
 pub mod config;
 pub mod error;
+pub mod metrics;
 pub mod slot;
 pub mod types;
 

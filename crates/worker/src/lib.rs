@@ -1,8 +1,10 @@
 mod control;
 mod data;
+mod metrics;
 mod mounts;
 mod peer;
 mod store;
+pub use metrics::{MetricsServer, WorkerMetrics};
 use mounts::Mounts;
 pub use mounts::UfsFactory;
 use open_fetch::P0FetchEngine;
@@ -20,7 +22,7 @@ pub use store::ShardedFoyerStore;
 use tokio::net::TcpListener;
 use tokio_stream::wrappers::TcpListenerStream;
 
-use open_common::{Error, Result, WorkerConfig};
+use open_common::{Error, Result, WorkerConfig, metrics::Metrics};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
@@ -28,6 +30,7 @@ use tokio::task::JoinHandle;
 pub struct WorkerHandle {
     data_addr: SocketAddr,
     control_addr: SocketAddr,
+    metrics: WorkerMetrics,
     shutdown_tx: Option<oneshot::Sender<()>>,
     task: JoinHandle<Result<()>>,
 }
@@ -39,6 +42,11 @@ impl WorkerHandle {
 
     pub fn control_addr(&self) -> SocketAddr {
         self.control_addr
+    }
+
+    /// The worker's counters and gauges, to read or to serve while it runs.
+    pub fn metrics(&self) -> WorkerMetrics {
+        self.metrics.clone()
     }
 
     pub async fn shutdown(mut self) -> Result<()> {
@@ -82,7 +90,8 @@ pub async fn start_with_ufs_factory(
         .await
         .map_err(|e| Error::Internal(e.to_string()))?
         .into_inner();
-    let mounts = Arc::new(Mounts::new(factory));
+    let counted = Arc::new(Metrics::default());
+    let mounts = Arc::new(Mounts::new(factory, counted.clone()));
     let routes = Arc::new(parking_lot::RwLock::new(peer::Routes::default()));
     let mut revision = 0;
     if let Some(view) = registration.view {
@@ -94,9 +103,13 @@ pub async fn start_with_ufs_factory(
         store.clone(),
         mounts.clone(),
         256 << 20,
-        Some(Arc::new(PeerClient(Duration::from_secs(2)))),
+        Some(Arc::new(PeerClient::new(
+            Duration::from_secs(2),
+            counted.clone(),
+        ))),
         Default::default(),
     );
+    let metrics = WorkerMetrics::new(counted.clone(), engine.clone(), store.clone());
     let (tx, rx) = oneshot::channel();
     let sync_now = Arc::new(tokio::sync::Notify::new());
     let task = tokio::spawn(async move {
@@ -161,7 +174,7 @@ pub async fn start_with_ufs_factory(
         let mut connections = tokio::task::JoinSet::new();
         let result = tokio::select! {
             _ = rx => Ok(()),
-            r = data::serve(data, mounts.clone(), routes.clone(), engine.clone(), &mut connections) => r,
+            r = data::serve(data, mounts.clone(), routes.clone(), engine.clone(), counted.clone(), &mut connections) => r,
             r = &mut grpc => {
                 connections.shutdown().await;
                 engine.stop_readahead().await;
@@ -181,6 +194,7 @@ pub async fn start_with_ufs_factory(
     Ok(WorkerHandle {
         data_addr,
         control_addr,
+        metrics,
         shutdown_tx: Some(tx),
         task,
     })

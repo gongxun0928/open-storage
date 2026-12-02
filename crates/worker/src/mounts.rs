@@ -1,11 +1,14 @@
 use async_trait::async_trait;
 use bytes::Bytes;
-use open_common::{Error, Result};
+use open_common::{Error, Result, metrics::Metrics};
 use open_fetch::{FetchBlockMeta, FetchSource, UfsSource};
 use open_proto::rpc::pb::master::v1::{ClusterView, MountInfo, ufs_credentials::Kind};
 use open_ufs::{ObjectStore, OpenDalUfs, S3Config};
 use parking_lot::RwLock;
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::HashMap,
+    sync::{Arc, atomic::Ordering},
+};
 use tokio::sync::OnceCell;
 
 pub type UfsFactory = Arc<dyn Fn(&MountInfo) -> Result<Arc<dyn ObjectStore>> + Send + Sync>;
@@ -36,12 +39,14 @@ struct Mount {
 pub(crate) struct Mounts {
     table: RwLock<HashMap<u32, Arc<Mount>>>,
     factory: UfsFactory,
+    counted: Arc<Metrics>,
 }
 impl Mounts {
-    pub fn new(factory: UfsFactory) -> Self {
+    pub fn new(factory: UfsFactory, counted: Arc<Metrics>) -> Self {
         Self {
             table: Default::default(),
             factory,
+            counted,
         }
     }
     pub fn replace(&self, view: ClusterView) {
@@ -96,6 +101,10 @@ impl FetchSource for Mounts {
     }
     async fn fetch(&self, m: &FetchBlockMeta) -> Result<Bytes> {
         let mount = self.lookup(m.mount_id, m.mount_rev)?;
-        self.source(&mount).await?.fetch(m).await
+        let data = self.source(&mount).await?.fetch(m).await?;
+        self.counted
+            .ufs_fetch_bytes
+            .fetch_add(data.len() as u64, Ordering::Relaxed);
+        Ok(data)
     }
 }

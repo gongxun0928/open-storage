@@ -1,15 +1,31 @@
 use async_trait::async_trait;
 use bytes::Bytes;
-use open_common::{Error, Result};
+use open_common::{Error, Result, metrics::Metrics};
 use open_fetch::{FetchBlockMeta, FetchPolicy, PeerBlockReader};
 use open_proto::{
     frame::*,
     rpc::pb::master::v1::{ClusterView, SlotEntry},
 };
-use std::{collections::HashMap, time::Duration};
+use std::{
+    collections::HashMap,
+    sync::{Arc, atomic::Ordering},
+    time::Duration,
+};
 use tokio::net::TcpStream;
 
-pub struct PeerClient(pub Duration);
+/// Reads committed blocks from another worker, over the data plane.
+pub struct PeerClient {
+    /// How long one peer read may take, before UFS is asked instead.
+    timeout: Duration,
+    counted: Arc<Metrics>,
+}
+
+impl PeerClient {
+    pub fn new(timeout: Duration, counted: Arc<Metrics>) -> Self {
+        Self { timeout, counted }
+    }
+}
+
 #[async_trait]
 impl PeerBlockReader for PeerClient {
     async fn read_from_peer(&self, addr: &str, meta: &FetchBlockMeta) -> Result<Option<Bytes>> {
@@ -18,7 +34,7 @@ impl PeerBlockReader for PeerClient {
         } else {
             meta.expected_block_len()?
         };
-        tokio::time::timeout(self.0, async {
+        tokio::time::timeout(self.timeout, async {
             let mut stream = TcpStream::connect(addr).await?;
             Frame {
                 flags: FLAG_LOCAL_ONLY | FLAG_CRC32,
@@ -39,7 +55,12 @@ impl PeerBlockReader for PeerClient {
             .write_to(&mut stream)
             .await?;
             match read_block(&mut stream, 1, length).await? {
-                Ok(bytes) => Ok(Some(bytes)),
+                Ok(bytes) => {
+                    self.counted
+                        .peer_fetch_bytes
+                        .fetch_add(bytes.len() as u64, Ordering::Relaxed);
+                    Ok(Some(bytes))
+                }
                 Err(FrameStatus::Miss) => Ok(None),
                 Err(status) => Err(Error::Io(std::io::Error::other(format!(
                     "peer returned {status:?}"
