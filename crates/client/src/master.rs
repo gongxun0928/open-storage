@@ -1,0 +1,119 @@
+//! The Master: the mount registry and the cluster topology.
+
+use std::{future::Future, time::Duration};
+
+use open_common::{MountConfig, MountId, Result, UfsCredentials};
+use tonic::transport::Channel;
+
+use crate::{
+    MountInfo,
+    pb::master::v1::{
+        self as master, CreateMountRequest, DeleteMountRequest, GetTopologyRequest,
+        ListMountsRequest, UpdateMountCredentialsRequest,
+        cluster_service_client::ClusterServiceClient, mount_service_client::MountServiceClient,
+    },
+    rpc,
+    topology::Topology,
+};
+
+/// gRPC clients of the Master.
+pub(crate) struct MasterClient {
+    /// How long one call may take.
+    limit: Duration,
+    /// The Master's gRPC address.
+    pub(crate) addr: String,
+    mounts: MountServiceClient<Channel>,
+    cluster: ClusterServiceClient<Channel>,
+}
+
+impl MasterClient {
+    pub async fn connect(addr: &str, limit: Duration) -> Result<Self> {
+        let channel = rpc::connect(addr, "master").await?;
+        Ok(Self {
+            limit,
+            addr: addr.to_owned(),
+            mounts: MountServiceClient::new(channel.clone()),
+            cluster: ClusterServiceClient::new(channel),
+        })
+    }
+
+    /// Runs one call under the configured timeout.
+    async fn call<T>(&self, call: impl Future<Output = rpc::Answer<T>>) -> Result<T> {
+        rpc::within(self.limit, &format!("master at {}", self.addr), call).await
+    }
+
+    /// The Master's current cluster view: slot table, live workers, MetaStore routes.
+    pub async fn topology(&self) -> Result<Topology> {
+        let response = self
+            .call(self.cluster.clone().get_topology(GetTopologyRequest {}))
+            .await?;
+        Ok(response.into())
+    }
+
+    /// Registers a bucket. `name` is the directory the mount is exposed under.
+    ///
+    /// A `block_size` of 0 lets the Master pick its default.
+    pub async fn create_mount(&self, name: &str, mount: &MountConfig) -> Result<MountInfo> {
+        let request = CreateMountRequest {
+            name: name.to_owned(),
+            endpoint: mount.endpoint.clone(),
+            bucket: mount.bucket.clone(),
+            prefix: mount.prefix.clone(),
+            credentials: Some(wire_credentials(&mount.credentials)),
+            block_size: mount.block_size,
+            region: mount.region.clone(),
+        };
+        let response = self.call(self.mounts.clone().create_mount(request)).await?;
+        Ok(response.into())
+    }
+
+    pub async fn delete_mount(&self, mount_id: MountId) -> Result<()> {
+        self.call(
+            self.mounts
+                .clone()
+                .delete_mount(DeleteMountRequest { mount_id }),
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub async fn list_mounts(&self) -> Result<Vec<MountInfo>> {
+        let response = self
+            .call(self.mounts.clone().list_mounts(ListMountsRequest {}))
+            .await?;
+        Ok(response.mounts.into_iter().map(MountInfo::from).collect())
+    }
+
+    /// Rotates the credentials of a mount; the result carries the incremented `mount_rev`.
+    pub async fn update_mount_credentials(
+        &self,
+        mount_id: MountId,
+        credentials: &UfsCredentials,
+    ) -> Result<MountInfo> {
+        let request = UpdateMountCredentialsRequest {
+            mount_id,
+            credentials: Some(wire_credentials(credentials)),
+        };
+        let response = self
+            .call(self.mounts.clone().update_mount_credentials(request))
+            .await?;
+        Ok(response.into())
+    }
+}
+
+/// The wire form of a mount's credentials.
+fn wire_credentials(credentials: &UfsCredentials) -> master::UfsCredentials {
+    use master::ufs_credentials::{AccessKey, Kind};
+    let kind = match credentials {
+        UfsCredentials::Anonymous => None,
+        UfsCredentials::AccessKey {
+            access_key_id,
+            secret_access_key,
+        } => Some(Kind::AccessKey(AccessKey {
+            access_key_id: access_key_id.clone(),
+            secret_access_key: secret_access_key.clone(),
+        })),
+        UfsCredentials::Reference(reference) => Some(Kind::Reference(reference.clone())),
+    };
+    master::UfsCredentials { kind }
+}

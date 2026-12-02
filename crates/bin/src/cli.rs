@@ -1,0 +1,904 @@
+//! The command line: what running a role takes, and what acting on a running
+//! cluster takes.
+
+use std::path::PathBuf;
+
+use clap::{Args, Parser, Subcommand, ValueEnum};
+
+#[cfg(any(
+    feature = "role-master",
+    feature = "role-metastore",
+    feature = "role-worker"
+))]
+use std::net::SocketAddr;
+
+#[cfg(all(
+    feature = "role-master",
+    feature = "role-metastore",
+    feature = "role-worker"
+))]
+/// `127.0.0.1:port`, for defaults.
+fn local(port: u16) -> SocketAddr {
+    SocketAddr::from(([127, 0, 0, 1], port))
+}
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "open-store",
+    version,
+    about = "Distributed read-only object storage cache layer"
+)]
+pub struct Cli {
+    /// Events to log, from `error` (least) to `trace` (most).
+    ///
+    /// Without it `RUST_LOG` applies, and `info` when that is unset too.
+    #[arg(long, global = true, value_name = "LEVEL", value_enum)]
+    pub log_level: Option<LogLevel>,
+
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum LogLevel {
+    Error,
+    Warn,
+    Info,
+    Debug,
+    Trace,
+}
+
+impl std::fmt::Display for LogLevel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Error => "error",
+            Self::Warn => "warn",
+            Self::Info => "info",
+            Self::Debug => "debug",
+            Self::Trace => "trace",
+        })
+    }
+}
+
+/// What to do: run a role of the cluster, or act on a running one.
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    /// Run the Master: the mount registry and the cluster view.
+    #[cfg(feature = "role-master")]
+    Master(MasterArgs),
+
+    /// Run a MetaStore: the directory tree and the file versions.
+    #[cfg(feature = "role-metastore")]
+    Metastore(MetastoreArgs),
+
+    /// Run a Worker: serve cached blocks and fetch what is missing.
+    #[cfg(feature = "role-worker")]
+    Worker(WorkerArgs),
+
+    /// Run a whole cluster in this process: a Master, a MetaStore and workers.
+    #[cfg(all(
+        feature = "role-master",
+        feature = "role-metastore",
+        feature = "role-worker"
+    ))]
+    AllInOne(AllInOneArgs),
+
+    /// Register, list and remove buckets.
+    #[cfg(feature = "role-client")]
+    Mount(MountArgs),
+
+    /// Bring the objects of a mount into the namespace, where they can be read.
+    #[cfg(feature = "role-client")]
+    Import(ImportArgs),
+
+    /// Look at a file's object again, and move on to its new version if it changed.
+    #[cfg(feature = "role-client")]
+    Refresh(RefreshArgs),
+
+    /// List a directory.
+    #[cfg(feature = "role-client")]
+    Ls(LsArgs),
+
+    /// Show the attributes of a file or directory.
+    #[cfg(feature = "role-client")]
+    Stat(StatArgs),
+
+    /// Write a file to stdout.
+    #[cfg(feature = "role-client")]
+    Cat(CatArgs),
+}
+
+/// Where the MetaStore keeps the directory tree.
+#[cfg(feature = "role-metastore")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum Backend {
+    /// The production default, kept on disk.
+    #[value(name = "rocksdb")]
+    RocksDb,
+    /// In memory only, gone with the process. For tests.
+    Memory,
+}
+
+#[cfg(feature = "role-metastore")]
+impl From<Backend> for open_common::MetaBackend {
+    fn from(backend: Backend) -> Self {
+        match backend {
+            Backend::RocksDb => Self::RocksDb,
+            Backend::Memory => Self::Memory,
+        }
+    }
+}
+
+/// A `--config` file of a role: one TOML file with a section per role. The
+/// role reads its own section; its flags override what the section says.
+#[derive(Debug, Args)]
+pub struct ConfigArg {
+    /// Cluster config file to read this role's section from. The flags
+    /// override it.
+    #[arg(long, value_name = "FILE")]
+    pub config: Option<PathBuf>,
+}
+
+/// Run the Master: the mount registry and the cluster view.
+#[cfg(feature = "role-master")]
+#[derive(Debug, Args)]
+pub struct MasterArgs {
+    #[command(flatten)]
+    pub config: ConfigArg,
+
+    /// Control-plane gRPC address to listen on.
+    #[arg(long, value_name = "ADDR")]
+    pub listen: Option<SocketAddr>,
+
+    /// Directory for the Raft log and the snapshots.
+    #[arg(long, value_name = "DIR")]
+    pub data_dir: Option<PathBuf>,
+
+    /// This node's id among the Raft voters.
+    #[arg(long, value_name = "ID")]
+    pub raft_id: Option<u64>,
+
+    /// A Raft voter, this node included. Repeat for every voter.
+    #[arg(long, value_name = "ID=ADDR", value_parser = parse_voter)]
+    pub voter: Vec<(u64, SocketAddr)>,
+
+    /// Virtual slots the cluster spreads its blocks over.
+    #[arg(long)]
+    pub slot_count: Option<u32>,
+
+    /// Cache copies per slot, the primary included.
+    #[arg(long)]
+    pub replication_factor: Option<usize>,
+
+    /// gRPC address of a MetaStore shard, to hand out to clients. Repeat for each.
+    #[arg(long, value_name = "URL")]
+    pub metastore_addr: Vec<String>,
+}
+
+#[cfg(any(feature = "role-master", feature = "role-metastore"))]
+fn parse_voter(value: &str) -> Result<(u64, SocketAddr), String> {
+    let (id, address) = value.split_once('=').ok_or("expected `id=address`")?;
+    let id = id.parse().map_err(|_| format!("`{id}` is no voter id"))?;
+    let address = address
+        .parse()
+        .map_err(|_| format!("`{address}` is no socket address"))?;
+    Ok((id, address))
+}
+
+/// Run a MetaStore: the directory tree and the file versions.
+#[cfg(feature = "role-metastore")]
+#[derive(Debug, Args)]
+pub struct MetastoreArgs {
+    #[command(flatten)]
+    pub config: ConfigArg,
+
+    /// gRPC address to listen on.
+    #[arg(long, value_name = "ADDR")]
+    pub listen: Option<SocketAddr>,
+
+    /// Directory for the Raft log, the snapshots and the directory tree.
+    #[arg(long, value_name = "DIR")]
+    pub data_dir: Option<PathBuf>,
+
+    /// This node's id among the Raft voters.
+    #[arg(long, value_name = "ID")]
+    pub raft_id: Option<u64>,
+
+    /// A Raft voter, this node included. Repeat for every voter.
+    #[arg(long, value_name = "ID=ADDR", value_parser = parse_voter)]
+    pub voter: Vec<(u64, SocketAddr)>,
+
+    /// gRPC address of the Master to sync the mount table from.
+    #[arg(long, value_name = "URL")]
+    pub master: Option<String>,
+
+    /// Where to keep the directory tree.
+    #[arg(long, value_enum)]
+    pub backend: Option<Backend>,
+}
+
+/// Run a Worker: serve cached blocks and fetch what is missing.
+#[cfg(feature = "role-worker")]
+#[derive(Debug, Args)]
+pub struct WorkerArgs {
+    #[command(flatten)]
+    pub config: ConfigArg,
+
+    /// Data-plane TCP address, reachable from clients and peers.
+    #[arg(long, value_name = "ADDR")]
+    pub data_addr: Option<SocketAddr>,
+
+    /// Control-plane gRPC address, reachable from the Master.
+    #[arg(long, value_name = "ADDR")]
+    pub control_addr: Option<SocketAddr>,
+
+    /// gRPC address of the Master to register with.
+    #[arg(long, value_name = "URL")]
+    pub master: Option<String>,
+
+    /// A cache disk. Repeat for every disk.
+    #[arg(long, value_name = "PATH:CAPACITY_BYTES", value_parser = parse_disk)]
+    pub disk: Vec<open_common::DiskConfig>,
+}
+
+#[cfg(feature = "role-worker")]
+fn parse_disk(value: &str) -> Result<open_common::DiskConfig, String> {
+    let (path, capacity) = value
+        .rsplit_once(':')
+        .ok_or("expected `path:capacity_bytes`")?;
+    if path.is_empty() {
+        return Err("expected `path:capacity_bytes`".into());
+    }
+    let capacity_bytes = capacity
+        .parse()
+        .map_err(|_| format!("`{capacity}` is no number of bytes"))?;
+    Ok(open_common::DiskConfig {
+        path: PathBuf::from(path),
+        capacity_bytes,
+    })
+}
+
+/// Run a whole cluster in this process: a Master, a MetaStore and workers.
+#[cfg(all(
+    feature = "role-master",
+    feature = "role-metastore",
+    feature = "role-worker"
+))]
+#[derive(Debug, Args)]
+pub struct AllInOneArgs {
+    /// Directory for everyone's state: `master/`, `metastore/` and `worker-N/` below it.
+    #[arg(long, value_name = "DIR", default_value = "data")]
+    pub data_dir: PathBuf,
+
+    /// How many workers to run.
+    #[arg(long, value_name = "N", default_value_t = 1, value_parser = clap::value_parser!(u64).range(1..))]
+    pub workers: u64,
+
+    /// gRPC address for the Master to listen on. Raft listens one port above.
+    #[arg(long, value_name = "ADDR", default_value_t = local(9000))]
+    pub master_addr: SocketAddr,
+
+    /// gRPC address for the MetaStore to listen on. Raft listens one port above.
+    #[arg(long, value_name = "ADDR", default_value_t = local(9100))]
+    pub metastore_addr: SocketAddr,
+
+    /// Where to keep the directory tree.
+    #[arg(long, value_enum, default_value_t = Backend::RocksDb)]
+    pub backend: Backend,
+
+    /// Cache capacity of each worker's disk, in bytes.
+    #[arg(long, value_name = "BYTES", default_value_t = 1 << 30)]
+    pub disk_bytes: u64,
+}
+
+#[cfg(feature = "role-client")]
+mod client_args {
+    use super::*;
+
+    /// Every client command finds the cluster through its Master.
+    #[derive(Debug, Args)]
+    pub struct MasterAddress {
+        /// gRPC address of the Master.
+        #[arg(long, value_name = "URL", default_value = "http://127.0.0.1:9000")]
+        pub master: String,
+    }
+
+    /// Register, list and remove buckets.
+    #[derive(Debug, Args)]
+    pub struct MountArgs {
+        #[command(subcommand)]
+        pub command: MountCommand,
+    }
+
+    #[derive(Debug, Subcommand)]
+    pub enum MountCommand {
+        /// Register a bucket. It shows up as the directory `/<name>` once imported.
+        Create(MountCreateArgs),
+
+        /// List the registered mounts.
+        List(MountListArgs),
+
+        /// Remove a mount. Its files can no longer be read.
+        Delete(MountDeleteArgs),
+    }
+
+    /// Register a bucket.
+    #[derive(Debug, Args)]
+    pub struct MountCreateArgs {
+        #[command(flatten)]
+        pub cluster: MasterAddress,
+
+        /// Name of the directory the mount shows up as.
+        #[arg(long)]
+        pub name: String,
+
+        /// S3-compatible endpoint, for example `https://s3.us-west-2.amazonaws.com`.
+        #[arg(long)]
+        pub endpoint: String,
+
+        /// Signing region of the bucket.
+        #[arg(long)]
+        pub region: String,
+
+        /// Bucket of the object store.
+        #[arg(long)]
+        pub bucket: String,
+
+        /// Key prefix every path of the mount is relative to.
+        #[arg(long, default_value = "")]
+        pub prefix: String,
+
+        /// Access key of the bucket. Goes together with `--secret-key`;
+        /// neither means a public bucket.
+        #[arg(long, requires = "secret_key")]
+        pub access_key: Option<String>,
+
+        /// Secret key that goes with `--access-key`.
+        #[arg(long, requires = "access_key")]
+        pub secret_key: Option<String>,
+
+        /// Block size of the files of this mount, in bytes.
+        #[arg(long, default_value_t = open_common::DEFAULT_BLOCK_SIZE)]
+        pub block_size: u32,
+    }
+
+    /// List the registered mounts.
+    #[derive(Debug, Args)]
+    pub struct MountListArgs {
+        #[command(flatten)]
+        pub cluster: MasterAddress,
+    }
+
+    /// Remove a mount.
+    #[derive(Debug, Args)]
+    pub struct MountDeleteArgs {
+        #[command(flatten)]
+        pub cluster: MasterAddress,
+
+        /// The mount's id, as `mount list` shows.
+        pub mount_id: u32,
+    }
+
+    /// Bring the objects of a mount into the namespace, where they can be read.
+    #[derive(Debug, Args)]
+    pub struct ImportArgs {
+        #[command(flatten)]
+        pub cluster: MasterAddress,
+
+        /// The mount's id, as `mount list` shows.
+        pub mount_id: u32,
+
+        /// Object, or directory, relative to the root of the mount.
+        pub ufs_rel_path: String,
+
+        /// Also import everything below a directory.
+        #[arg(long)]
+        pub recursive: bool,
+    }
+
+    /// Look at a file's object again, and move on to its new version if it changed.
+    #[derive(Debug, Args)]
+    pub struct RefreshArgs {
+        #[command(flatten)]
+        pub cluster: MasterAddress,
+
+        /// The file.
+        #[arg(default_value = "/")]
+        pub path: String,
+    }
+
+    /// List a directory.
+    #[derive(Debug, Args)]
+    pub struct LsArgs {
+        #[command(flatten)]
+        pub cluster: MasterAddress,
+
+        #[arg(default_value = "/")]
+        pub path: String,
+    }
+
+    /// Show the attributes of a file or directory.
+    #[derive(Debug, Args)]
+    pub struct StatArgs {
+        #[command(flatten)]
+        pub cluster: MasterAddress,
+
+        #[arg(default_value = "/")]
+        pub path: String,
+    }
+
+    /// Write a file to stdout.
+    #[derive(Debug, Args)]
+    pub struct CatArgs {
+        #[command(flatten)]
+        pub cluster: MasterAddress,
+
+        #[arg(default_value = "/")]
+        pub path: String,
+
+        /// Byte offset to start at.
+        #[arg(long)]
+        pub offset: Option<u64>,
+
+        /// How many bytes to write. To the end of the file if unset.
+        #[arg(long)]
+        pub len: Option<u64>,
+    }
+}
+
+#[cfg(feature = "role-client")]
+pub use client_args::{
+    CatArgs, ImportArgs, LsArgs, MountArgs, MountCommand, MountCreateArgs, MountDeleteArgs,
+    MountListArgs, RefreshArgs, StatArgs,
+};
+
+#[cfg(all(
+    test,
+    feature = "role-master",
+    feature = "role-metastore",
+    feature = "role-worker",
+    feature = "role-client"
+))]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+    fn addr(text: &str) -> SocketAddr {
+        text.parse().unwrap()
+    }
+
+    /// Parses the command line `words` into the command it names.
+    fn parse(words: &[&str]) -> Result<Command, clap::Error> {
+        Cli::try_parse_from(std::iter::once("open-store").chain(words.iter().copied()))
+            .map(|cli| cli.command)
+    }
+
+    #[test]
+    fn the_command_line_is_well_formed() {
+        Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn a_role_reads_a_config_file_and_takes_overrides() {
+        let Command::Master(args) = parse(&[
+            "master",
+            "--config",
+            "cluster.toml",
+            "--listen",
+            "127.0.0.1:19000",
+            "--raft-id",
+            "2",
+            "--voter",
+            "1=127.0.0.1:19001",
+            "--voter",
+            "2=127.0.0.1:19002",
+            "--data-dir",
+            "/srv/master",
+            "--slot-count",
+            "64",
+            "--replication-factor",
+            "3",
+            "--metastore-addr",
+            "http://a:9100",
+            "--metastore-addr",
+            "http://b:9100",
+        ])
+        .unwrap() else {
+            panic!("expected a master command")
+        };
+        assert_eq!(args.config.config, Some(PathBuf::from("cluster.toml")));
+        assert_eq!(args.listen, Some(addr("127.0.0.1:19000")));
+        assert_eq!(args.raft_id, Some(2));
+        assert_eq!(
+            args.voter,
+            [(1, addr("127.0.0.1:19001")), (2, addr("127.0.0.1:19002"))]
+        );
+        assert_eq!(args.data_dir, Some(PathBuf::from("/srv/master")));
+        assert_eq!(
+            (args.slot_count, args.replication_factor),
+            (Some(64), Some(3))
+        );
+        assert_eq!(args.metastore_addr, ["http://a:9100", "http://b:9100"]);
+
+        let Command::Metastore(args) = parse(&[
+            "metastore",
+            "--backend",
+            "memory",
+            "--listen",
+            "127.0.0.1:19100",
+            "--master",
+            "http://127.0.0.1:19000",
+        ])
+        .unwrap() else {
+            panic!("expected a metastore command")
+        };
+        assert_eq!(args.backend, Some(Backend::Memory));
+        assert_eq!(args.listen, Some(addr("127.0.0.1:19100")));
+        assert_eq!(args.master.as_deref(), Some("http://127.0.0.1:19000"));
+        assert_eq!(
+            (args.config.config, args.data_dir, args.raft_id),
+            (None, None, None)
+        );
+
+        let Command::Worker(args) = parse(&[
+            "worker",
+            "--data-addr",
+            "127.0.0.1:19201",
+            "--control-addr",
+            "127.0.0.1:19200",
+            "--disk",
+            "/nvme0/cache:1024",
+            "--disk",
+            "/nvme1/cache:4096",
+        ])
+        .unwrap() else {
+            panic!("expected a worker command")
+        };
+        assert_eq!(args.data_addr, Some(addr("127.0.0.1:19201")));
+        assert_eq!(args.control_addr, Some(addr("127.0.0.1:19200")));
+        let disks: Vec<(&PathBuf, u64)> = args
+            .disk
+            .iter()
+            .map(|disk| (&disk.path, disk.capacity_bytes))
+            .collect();
+        assert_eq!(
+            disks,
+            [
+                (&PathBuf::from("/nvme0/cache"), 1024),
+                (&PathBuf::from("/nvme1/cache"), 4096)
+            ]
+        );
+    }
+
+    #[test]
+    fn voters_disks_and_backends_must_be_well_formed() {
+        for word in [
+            "1",
+            "=127.0.0.1:9001",
+            "1=localhost:9001",
+            "one=127.0.0.1:9001",
+        ] {
+            assert!(parse(&["master", "--voter", word]).is_err(), "{word}");
+        }
+        for word in ["/nvme0/cache", "/nvme0/cache:", ":1024", "/nvme0/cache:1k"] {
+            assert!(parse(&["worker", "--disk", word]).is_err(), "{word}");
+        }
+        assert!(parse(&["metastore", "--backend", "sqlite"]).is_err());
+    }
+
+    #[test]
+    fn all_in_one_defaults_to_a_local_cluster() {
+        let Command::AllInOne(args) = parse(&["all-in-one"]).unwrap() else {
+            panic!("expected an all-in-one command")
+        };
+        assert_eq!(args.data_dir, PathBuf::from("data"));
+        assert_eq!(args.workers, 1);
+        assert_eq!(args.master_addr, addr("127.0.0.1:9000"));
+        assert_eq!(args.metastore_addr, addr("127.0.0.1:9100"));
+        assert_eq!(args.backend, Backend::RocksDb);
+        assert_eq!(args.disk_bytes, 1 << 30);
+
+        let Command::AllInOne(args) = parse(&[
+            "all-in-one",
+            "--workers",
+            "3",
+            "--data-dir",
+            "/tmp/aio",
+            "--master-addr",
+            "127.0.0.1:19000",
+            "--metastore-addr",
+            "127.0.0.1:19100",
+            "--backend",
+            "memory",
+            "--disk-bytes",
+            "123",
+        ])
+        .unwrap() else {
+            panic!("expected an all-in-one command")
+        };
+        assert_eq!(
+            (
+                args.data_dir,
+                args.workers,
+                args.master_addr,
+                args.metastore_addr,
+                args.backend,
+                args.disk_bytes,
+            ),
+            (
+                PathBuf::from("/tmp/aio"),
+                3,
+                addr("127.0.0.1:19000"),
+                addr("127.0.0.1:19100"),
+                Backend::Memory,
+                123,
+            )
+        );
+        // A cluster without a worker serves nothing.
+        assert!(parse(&["all-in-one", "--workers", "0"]).is_err());
+    }
+
+    #[test]
+    fn client_commands_find_the_local_master_unless_told_otherwise() {
+        for words in [
+            vec!["ls"],
+            vec!["ls", "--master", "http://127.0.0.1:9000"],
+            vec!["ls", "/", "--master", "http://127.0.0.1:9000"],
+        ] {
+            let Command::Ls(args) = parse(&words).unwrap() else {
+                panic!("expected an ls command")
+            };
+            assert_eq!(
+                (args.cluster.master.as_str(), args.path.as_str()),
+                ("http://127.0.0.1:9000", "/"),
+                "{words:?}"
+            );
+        }
+        for words in [
+            vec!["ls", "/ds"],
+            vec!["ls", "/ds", "--master", "http://10.0.0.1:9000"],
+        ] {
+            let Command::Ls(args) = parse(&words).unwrap() else {
+                panic!("expected an ls command")
+            };
+            assert_eq!(args.path, "/ds", "{words:?}");
+        }
+        let Command::Ls(args) = parse(&["ls", "/ds", "--master", "http://10.0.0.1:9000"]).unwrap()
+        else {
+            panic!("expected an ls command")
+        };
+        assert_eq!(args.cluster.master, "http://10.0.0.1:9000");
+    }
+
+    #[test]
+    fn a_mount_is_registered_with_or_without_keys() {
+        let words = [
+            "mount",
+            "create",
+            "--name",
+            "ds",
+            "--endpoint",
+            "https://s3.example.com",
+            "--region",
+            "us-west-2",
+            "--bucket",
+            "b",
+            "--prefix",
+            "p/",
+            "--access-key",
+            "AK",
+            "--secret-key",
+            "SK",
+        ];
+        let Command::Mount(MountArgs {
+            command:
+                MountCommand::Create(MountCreateArgs {
+                    cluster,
+                    name,
+                    endpoint,
+                    region,
+                    bucket,
+                    prefix,
+                    access_key,
+                    secret_key,
+                    block_size,
+                }),
+        }) = parse(&words).unwrap()
+        else {
+            panic!("expected a mount create command")
+        };
+        assert_eq!(cluster.master, "http://127.0.0.1:9000");
+        assert_eq!(
+            (
+                name.as_str(),
+                endpoint.as_str(),
+                region.as_str(),
+                bucket.as_str(),
+                prefix.as_str()
+            ),
+            ("ds", "https://s3.example.com", "us-west-2", "b", "p/")
+        );
+        assert_eq!(
+            (access_key.as_deref(), secret_key.as_deref()),
+            (Some("AK"), Some("SK"))
+        );
+        assert_eq!(block_size, open_common::DEFAULT_BLOCK_SIZE);
+
+        // No keys: a public bucket. The block size is the one given.
+        let public: Vec<&str> = words
+            .iter()
+            .copied()
+            .filter(|word| !word.starts_with("--access") && !word.starts_with("--secret"))
+            .filter(|word| *word != "AK" && *word != "SK")
+            .chain(["--block-size", "65536"])
+            .collect();
+        let Command::Mount(MountArgs {
+            command:
+                MountCommand::Create(MountCreateArgs {
+                    access_key,
+                    secret_key,
+                    block_size,
+                    ..
+                }),
+        }) = parse(&public).unwrap()
+        else {
+            panic!("expected a mount create command")
+        };
+        assert_eq!((access_key, secret_key), (None, None));
+        assert_eq!(block_size, 65536);
+
+        // One key without the other is no credentials.
+        for (key, value) in [("--access-key", "AK"), ("--secret-key", "SK")] {
+            let words = [
+                "mount",
+                "create",
+                "--name",
+                "ds",
+                "--endpoint",
+                "e",
+                "--region",
+                "r",
+                "--bucket",
+                "b",
+                key,
+                value,
+            ];
+            assert!(parse(&words).is_err(), "{key}");
+        }
+
+        let Command::Mount(MountArgs {
+            command: MountCommand::List(MountListArgs { cluster }),
+        }) = parse(&["mount", "list"]).unwrap()
+        else {
+            panic!("expected a mount list command")
+        };
+        assert_eq!(cluster.master, "http://127.0.0.1:9000");
+
+        let Command::Mount(MountArgs {
+            command: MountCommand::Delete(MountDeleteArgs { cluster, mount_id }),
+        }) = parse(&["mount", "delete", "7"]).unwrap()
+        else {
+            panic!("expected a mount delete command")
+        };
+        assert_eq!(
+            (cluster.master.as_str(), mount_id),
+            ("http://127.0.0.1:9000", 7)
+        );
+    }
+
+    #[test]
+    fn every_client_command_takes_the_master_after_it() {
+        const URL: &str = "http://10.0.0.1:9000";
+
+        /// The Master address a client command was given.
+        fn master(words: &[&str]) -> String {
+            match parse(words).unwrap() {
+                Command::Mount(MountArgs {
+                    command: MountCommand::Create(MountCreateArgs { cluster, .. }),
+                })
+                | Command::Mount(MountArgs {
+                    command: MountCommand::List(MountListArgs { cluster }),
+                })
+                | Command::Mount(MountArgs {
+                    command: MountCommand::Delete(MountDeleteArgs { cluster, .. }),
+                })
+                | Command::Import(ImportArgs { cluster, .. })
+                | Command::Refresh(RefreshArgs { cluster, .. })
+                | Command::Ls(LsArgs { cluster, .. })
+                | Command::Stat(StatArgs { cluster, .. })
+                | Command::Cat(CatArgs { cluster, .. }) => cluster.master,
+                command => panic!("not a client command: {command:?}"),
+            }
+        }
+        for words in [
+            vec!["mount", "list", "--master", URL],
+            vec!["mount", "delete", "--master", URL, "7"],
+            vec![
+                "mount",
+                "create",
+                "--master",
+                URL,
+                "--name",
+                "ds",
+                "--endpoint",
+                "e",
+                "--region",
+                "r",
+                "--bucket",
+                "b",
+            ],
+            vec!["import", "--master", URL, "7", "a/b"],
+            vec!["import", "7", "a/b", "--master", URL],
+            vec!["refresh", "--master", URL],
+            vec!["ls", "--master", URL],
+            vec!["stat", "--master", URL],
+            vec!["cat", "--master", URL],
+        ] {
+            assert_eq!(master(&words), URL, "{words:?}");
+        }
+    }
+
+    #[test]
+    fn paths_default_to_the_root_and_ranges_are_optional() {
+        let Command::Import(args) = parse(&["import", "7", "a/b", "--recursive"]).unwrap() else {
+            panic!("expected an import command")
+        };
+        assert_eq!(
+            (args.mount_id, args.ufs_rel_path.as_str(), args.recursive),
+            (7, "a/b", true)
+        );
+        let Command::Import(args) = parse(&["import", "7", "a/b"]).unwrap() else {
+            panic!("expected an import command")
+        };
+        assert!(!args.recursive);
+
+        for words in [vec!["refresh"], vec!["refresh", "/ds/f"]] {
+            let Command::Refresh(args) = parse(&words).unwrap() else {
+                panic!("expected a refresh command")
+            };
+            assert_eq!(args.path, words.get(1).copied().unwrap_or("/"));
+        }
+        let Command::Stat(args) = parse(&["stat", "/ds"]).unwrap() else {
+            panic!("expected a stat command")
+        };
+        assert_eq!(args.path, "/ds");
+
+        let Command::Cat(args) = parse(&["cat", "/ds/f", "--offset", "3", "--len", "5"]).unwrap()
+        else {
+            panic!("expected a cat command")
+        };
+        assert_eq!(
+            (args.path.as_str(), args.offset, args.len),
+            ("/ds/f", Some(3), Some(5))
+        );
+        let Command::Cat(args) = parse(&["cat", "/"]).unwrap() else {
+            panic!("expected a cat command")
+        };
+        assert_eq!(
+            (args.path.as_str(), args.offset, args.len),
+            ("/", None, None)
+        );
+    }
+
+    #[test]
+    fn the_log_level_is_accepted_before_and_after_the_command() {
+        let level = |words: &[&str]| {
+            Cli::try_parse_from(std::iter::once("open-store").chain(words.iter().copied()))
+                .map(|cli| cli.log_level)
+        };
+        assert_eq!(
+            level(&["--log-level", "debug", "ls"]).unwrap(),
+            Some(LogLevel::Debug)
+        );
+        assert_eq!(
+            level(&["ls", "--log-level", "trace"]).unwrap(),
+            Some(LogLevel::Trace)
+        );
+        assert_eq!(level(&["ls"]).unwrap(), None);
+        assert_eq!(
+            LogLevel::Debug.to_string(),
+            "debug",
+            "the level names an `EnvFilter` directive"
+        );
+        assert!(level(&["--log-level", "loud", "ls"]).is_err());
+    }
+}
