@@ -19,7 +19,7 @@ use tokio::{net::TcpStream, time::timeout};
 use crate::rpc;
 
 /// Idle connections kept per worker; further ones are closed once used.
-const MAX_IDLE: usize = 4;
+const MAX_IDLE: usize = 64;
 
 /// Connections to one worker's data plane.
 struct WorkerPool {

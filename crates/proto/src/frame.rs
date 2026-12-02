@@ -1,5 +1,5 @@
 //! Version 1 data-plane frames. A TCP EOF never terminates a successful read.
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use prost::Message;
 use std::io::{self, ErrorKind};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -149,14 +149,25 @@ impl Frame {
         if len > MAX_PAYLOAD {
             return Err(invalid("oversize frame"));
         }
-        let mut body = vec![0; len];
-        input.read_exact(&mut body).await?;
+        let mut body = BytesMut::with_capacity(len);
+        if len > 0 {
+            let mut limited = input.take(len as u64);
+            while body.len() < len {
+                if limited.read_buf(&mut body).await? == 0 {
+                    return Err(io::Error::new(
+                        ErrorKind::UnexpectedEof,
+                        "early eof reading frame body",
+                    ));
+                }
+            }
+        }
+        let body = body.freeze();
         if flags & FLAG_CRC32 != 0 && input.read_u32().await? != checksum(&h, &body) {
             return Err(invalid("CRC32 mismatch"));
         }
         let payload = match kind {
             FrameType::ReadBlockReq => Payload::ReadBlockReq(ReadBlockReq::decode(&body[..])?),
-            FrameType::DataChunk => Payload::DataChunk(body.into()),
+            FrameType::DataChunk => Payload::DataChunk(body),
             FrameType::ReadBlockRespHeader | FrameType::ReadBlockEnd if len == 5 => {
                 let status = FrameStatus::try_from(i32::from(body[0]))
                     .map_err(|_| invalid("unknown status"))?;
@@ -208,15 +219,27 @@ pub async fn read_block(
     if expected_len > requested_len {
         return Err(invalid("response exceeds requested range"));
     }
-    let mut data = Vec::with_capacity(expected_len as usize);
+    let mut single: Option<Bytes> = None;
+    let mut multi: Option<Vec<u8>> = None;
+    let mut received = 0usize;
     loop {
         let frame = Frame::read_from(input).await?;
         if frame.request_id != request_id {
             return Err(invalid("wrong request id"));
         }
         match frame.payload {
-            Payload::DataChunk(chunk) if chunk.len() <= expected_len as usize - data.len() => {
-                data.extend_from_slice(&chunk)
+            Payload::DataChunk(chunk) if chunk.len() <= expected_len as usize - received => {
+                received += chunk.len();
+                if let Some(buf) = multi.as_mut() {
+                    buf.extend_from_slice(&chunk);
+                } else if let Some(first) = single.take() {
+                    let mut buf = Vec::with_capacity(expected_len as usize);
+                    buf.extend_from_slice(&first);
+                    buf.extend_from_slice(&chunk);
+                    multi = Some(buf);
+                } else {
+                    single = Some(chunk);
+                }
             }
             Payload::ReadBlockEnd {
                 final_status,
@@ -225,10 +248,15 @@ pub async fn read_block(
                 if final_status != FrameStatus::Ok {
                     return Ok(Err(final_status));
                 }
-                if total_bytes_sent != expected_len || data.len() != expected_len as usize {
+                if total_bytes_sent != expected_len || received != expected_len as usize {
                     return Err(invalid("incomplete block response"));
                 }
-                return Ok(Ok(data.into()));
+                let out = match (multi, single) {
+                    (Some(buf), _) => Bytes::from(buf),
+                    (None, Some(chunk)) => chunk,
+                    (None, None) => Bytes::new(),
+                };
+                return Ok(Ok(out));
             }
             _ => return Err(invalid("unexpected block response")),
         }

@@ -123,7 +123,7 @@ impl Disk {
             .map_err(cache_error)?;
         let cache = HybridCacheBuilder::new()
             .with_policy(HybridCachePolicy::WriteOnInsertion)
-            .memory((capacity / 8).clamp(65536, 64 << 20))
+            .memory((capacity / 8).clamp(65536, 256 << 20))
             .with_hash_builder(BuildHasherDefault::default())
             .with_weighter(|_: &Key, v: &Value| v.0.len() + 20)
             .storage()
