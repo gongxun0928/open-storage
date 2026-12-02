@@ -1,1 +1,351 @@
-// Binary TCP data-plane frame codec (implemented in M0 by gpt-6.2-astra).
+//! Version 1 data-plane frames. A TCP EOF never terminates a successful read.
+use bytes::Bytes;
+use prost::Message;
+use std::io::{self, ErrorKind};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+
+pub const FLAG_LOCAL_ONLY: u8 = 1;
+pub const FLAG_CRC32: u8 = 2;
+pub const MAX_PAYLOAD: usize = 4 << 20;
+pub const HEADER_LEN: usize = 20;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, prost::Enumeration)]
+#[repr(i32)]
+pub enum FrameStatus {
+    Ok = 0,
+    Miss = 1,
+    StaleVersion = 2,
+    InvalidMount = 3,
+    OutOfRange = 4,
+    IoError = 5,
+    Cancelled = 6,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, prost::Enumeration)]
+#[repr(i32)]
+pub enum FrameType {
+    ReadBlockReq = 1,
+    ReadBlockRespHeader = 2,
+    DataChunk = 3,
+    ReadBlockEnd = 4,
+    Ping = 5,
+    Pong = 6,
+}
+
+#[derive(Clone, PartialEq, Eq, Message)]
+pub struct ReadBlockReq {
+    #[prost(uint32, tag = "1")]
+    pub mount_id: u32,
+    #[prost(uint64, tag = "2")]
+    pub mount_rev: u64,
+    #[prost(uint64, tag = "3")]
+    pub inode_id: u64,
+    #[prost(uint64, tag = "4")]
+    pub file_version: u64,
+    #[prost(uint32, tag = "5")]
+    pub block_idx: u32,
+    #[prost(uint32, tag = "6")]
+    pub block_size: u32,
+    #[prost(uint32, tag = "7")]
+    pub offset_in_block: u32,
+    #[prost(uint32, tag = "8")]
+    pub length: u32,
+    #[prost(string, tag = "9")]
+    pub ufs_rel_path: String,
+    #[prost(string, tag = "10")]
+    pub etag: String,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Payload {
+    ReadBlockReq(ReadBlockReq),
+    ReadBlockRespHeader {
+        status: FrameStatus,
+        expected_len: u32,
+    },
+    DataChunk(Bytes),
+    ReadBlockEnd {
+        final_status: FrameStatus,
+        total_bytes_sent: u32,
+    },
+    Ping,
+    Pong,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Frame {
+    pub request_id: u64,
+    pub flags: u8,
+    pub payload: Payload,
+}
+
+fn invalid(message: &'static str) -> io::Error {
+    io::Error::new(ErrorKind::InvalidData, message)
+}
+fn checksum(header: &[u8], body: &[u8]) -> u32 {
+    let mut hash = crc32fast::Hasher::new();
+    hash.update(header);
+    hash.update(body);
+    hash.finalize()
+}
+fn status_bytes(status: FrameStatus, size: u32) -> Bytes {
+    let mut out = [0; 5];
+    out[0] = status as u8;
+    out[1..].copy_from_slice(&size.to_be_bytes());
+    Bytes::copy_from_slice(&out)
+}
+
+impl Frame {
+    pub async fn write_to(&self, out: &mut (impl AsyncWrite + Unpin)) -> io::Result<()> {
+        let (kind, body) = match &self.payload {
+            Payload::ReadBlockReq(req) => {
+                if req.encoded_len() > MAX_PAYLOAD {
+                    return Err(invalid("oversize request"));
+                }
+                (FrameType::ReadBlockReq, Bytes::from(req.encode_to_vec()))
+            }
+            Payload::ReadBlockRespHeader {
+                status,
+                expected_len,
+            } => (
+                FrameType::ReadBlockRespHeader,
+                status_bytes(*status, *expected_len),
+            ),
+            Payload::ReadBlockEnd {
+                final_status,
+                total_bytes_sent,
+            } => (
+                FrameType::ReadBlockEnd,
+                status_bytes(*final_status, *total_bytes_sent),
+            ),
+            Payload::DataChunk(bytes) => (FrameType::DataChunk, bytes.clone()),
+            Payload::Ping => (FrameType::Ping, Bytes::new()),
+            Payload::Pong => (FrameType::Pong, Bytes::new()),
+        };
+        if body.len() > MAX_PAYLOAD {
+            return Err(invalid("oversize frame"));
+        }
+        let mut h = [0; HEADER_LEN];
+        h[..5].copy_from_slice(&[0x4f, 0x53, 1, kind as u8, self.flags]);
+        h[5..13].copy_from_slice(&self.request_id.to_be_bytes());
+        h[13..17].copy_from_slice(&(body.len() as u32).to_be_bytes());
+        out.write_all(&h).await?;
+        out.write_all(&body).await?;
+        if self.flags & FLAG_CRC32 != 0 {
+            out.write_u32(checksum(&h, &body)).await?;
+        }
+        Ok(())
+    }
+
+    pub async fn read_from(input: &mut (impl AsyncRead + Unpin)) -> io::Result<Self> {
+        let mut h = [0; HEADER_LEN];
+        input.read_exact(&mut h).await?;
+        if h[..3] != [0x4f, 0x53, 1] {
+            return Err(invalid("bad magic or version"));
+        }
+        let kind =
+            FrameType::try_from(i32::from(h[3])).map_err(|_| invalid("unknown frame type"))?;
+        let flags = h[4];
+        let request_id = u64::from_be_bytes(h[5..13].try_into().unwrap());
+        let len = u32::from_be_bytes(h[13..17].try_into().unwrap()) as usize;
+        if len > MAX_PAYLOAD {
+            return Err(invalid("oversize frame"));
+        }
+        let mut body = vec![0; len];
+        input.read_exact(&mut body).await?;
+        if flags & FLAG_CRC32 != 0 && input.read_u32().await? != checksum(&h, &body) {
+            return Err(invalid("CRC32 mismatch"));
+        }
+        let payload = match kind {
+            FrameType::ReadBlockReq => Payload::ReadBlockReq(ReadBlockReq::decode(&body[..])?),
+            FrameType::DataChunk => Payload::DataChunk(body.into()),
+            FrameType::ReadBlockRespHeader | FrameType::ReadBlockEnd if len == 5 => {
+                let status = FrameStatus::try_from(i32::from(body[0]))
+                    .map_err(|_| invalid("unknown status"))?;
+                let size = u32::from_be_bytes(body[1..].try_into().unwrap());
+                if kind == FrameType::ReadBlockEnd {
+                    Payload::ReadBlockEnd {
+                        final_status: status,
+                        total_bytes_sent: size,
+                    }
+                } else {
+                    Payload::ReadBlockRespHeader {
+                        status,
+                        expected_len: size,
+                    }
+                }
+            }
+            FrameType::Ping if len == 0 => Payload::Ping,
+            FrameType::Pong if len == 0 => Payload::Pong,
+            _ => return Err(invalid("invalid control frame length")),
+        };
+        Ok(Self {
+            request_id,
+            flags,
+            payload,
+        })
+    }
+}
+
+/// Checks a successful response including its mandatory terminal frame.
+pub async fn read_block(
+    input: &mut (impl AsyncRead + Unpin),
+    request_id: u64,
+    requested_len: u32,
+) -> io::Result<Result<Bytes, FrameStatus>> {
+    let header = Frame::read_from(input).await?;
+    let Payload::ReadBlockRespHeader {
+        status,
+        expected_len,
+    } = header.payload
+    else {
+        return Err(invalid("expected response header"));
+    };
+    if header.request_id != request_id {
+        return Err(invalid("wrong request id"));
+    }
+    if status != FrameStatus::Ok {
+        return Ok(Err(status));
+    }
+    if expected_len > requested_len {
+        return Err(invalid("response exceeds requested range"));
+    }
+    let mut data = Vec::new();
+    loop {
+        let frame = Frame::read_from(input).await?;
+        if frame.request_id != request_id {
+            return Err(invalid("wrong request id"));
+        }
+        match frame.payload {
+            Payload::DataChunk(chunk) if chunk.len() <= expected_len as usize - data.len() => {
+                data.extend_from_slice(&chunk)
+            }
+            Payload::ReadBlockEnd {
+                final_status,
+                total_bytes_sent,
+            } => {
+                if final_status != FrameStatus::Ok {
+                    return Ok(Err(final_status));
+                }
+                if total_bytes_sent != expected_len || data.len() != expected_len as usize {
+                    return Err(invalid("incomplete block response"));
+                }
+                return Ok(Ok(data.into()));
+            }
+            _ => return Err(invalid("unexpected block response")),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[tokio::test]
+    async fn wire_roundtrip() {
+        for (i, payload) in [
+            Payload::ReadBlockReq(ReadBlockReq {
+                mount_id: 7,
+                etag: "abc".into(),
+                ..Default::default()
+            }),
+            Payload::DataChunk(Bytes::from_static(b"hello")),
+            Payload::ReadBlockRespHeader {
+                status: FrameStatus::Ok,
+                expected_len: 5,
+            },
+            Payload::ReadBlockEnd {
+                final_status: FrameStatus::Cancelled,
+                total_bytes_sent: 3,
+            },
+            Payload::Ping,
+            Payload::Pong,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let frame = Frame {
+                request_id: 42,
+                flags: FLAG_CRC32 | FLAG_LOCAL_ONLY,
+                payload,
+            };
+            let mut wire = vec![];
+            frame.write_to(&mut wire).await.unwrap();
+            assert_eq!(&wire[..5], &[0x4f, 0x53, 1, [1, 3, 2, 4, 5, 6][i], 3]);
+            assert_eq!(Frame::read_from(&mut &wire[..]).await.unwrap(), frame);
+            wire[5] ^= 1;
+            assert_eq!(
+                Frame::read_from(&mut &wire[..]).await.unwrap_err().kind(),
+                ErrorKind::InvalidData
+            );
+            wire.pop();
+            assert_eq!(
+                Frame::read_from(&mut &wire[..]).await.unwrap_err().kind(),
+                ErrorKind::UnexpectedEof
+            );
+        }
+    }
+    #[tokio::test]
+    async fn response_requires_matching_terminal_status_and_count() {
+        for (status, count, sent) in [
+            (FrameStatus::Ok, 2, 2),
+            (FrameStatus::Ok, 1, 2),
+            (FrameStatus::Ok, 2, 1),
+            (FrameStatus::StaleVersion, 1, 1),
+        ] {
+            let mut wire = Vec::new();
+            for payload in [
+                Payload::ReadBlockRespHeader {
+                    status: FrameStatus::Ok,
+                    expected_len: 2,
+                },
+                Payload::DataChunk(Bytes::from_static(&b"ab"[..sent])),
+                Payload::ReadBlockEnd {
+                    final_status: status,
+                    total_bytes_sent: count,
+                },
+            ] {
+                Frame {
+                    flags: FLAG_CRC32,
+                    request_id: 7,
+                    payload,
+                }
+                .write_to(&mut wire)
+                .await
+                .unwrap();
+            }
+            let result = read_block(&mut &wire[..], 7, 2).await;
+            if status != FrameStatus::Ok {
+                assert_eq!(result.unwrap(), Err(status));
+            } else if count == 2 && sent == 2 {
+                assert_eq!(result.unwrap().unwrap(), &b"ab"[..]);
+            } else {
+                assert_eq!(result.unwrap_err().kind(), ErrorKind::InvalidData);
+            }
+        }
+    }
+    #[tokio::test]
+    async fn missing_end_and_oversize() {
+        let mut wire = vec![];
+        Frame {
+            request_id: 1,
+            flags: 0,
+            payload: Payload::ReadBlockRespHeader {
+                status: FrameStatus::Ok,
+                expected_len: 0,
+            },
+        }
+        .write_to(&mut wire)
+        .await
+        .unwrap();
+        assert_eq!(
+            read_block(&mut &wire[..], 1, 0).await.unwrap_err().kind(),
+            ErrorKind::UnexpectedEof
+        );
+        wire[13..17].copy_from_slice(&u32::MAX.to_be_bytes());
+        assert_eq!(
+            Frame::read_from(&mut &wire[..HEADER_LEN])
+                .await
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidData
+        );
+    }
+}
