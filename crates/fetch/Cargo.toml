@@ -1,0 +1,14 @@
+[package]
+name = "open-fetch"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+bytes.workspace = true
+open-common.workspace = true
+open-proto.workspace = true
+open-ufs.workspace = true
+tokio.workspace = true
+tracing.workspace = true

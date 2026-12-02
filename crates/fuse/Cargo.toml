@@ -1,0 +1,13 @@
+[package]
+name = "open-fuse"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bytes.workspace = true
+fuser.workspace = true
+open-client.workspace = true
+open-common.workspace = true
+tokio.workspace = true
+tracing.workspace = true

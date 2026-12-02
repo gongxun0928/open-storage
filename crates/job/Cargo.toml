@@ -1,0 +1,13 @@
+[package]
+name = "open-job"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+open-common.workspace = true
+open-proto.workspace = true
+serde.workspace = true
+tokio.workspace = true
+tracing.workspace = true

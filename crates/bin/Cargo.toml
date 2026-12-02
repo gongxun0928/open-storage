@@ -1,0 +1,37 @@
+[package]
+name = "open-store"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = ["all-in-one"]
+role-master = ["dep:open-master"]
+role-metastore = ["dep:open-metastore"]
+role-worker = ["dep:open-worker"]
+role-client = ["dep:open-client"]
+role-fuse = ["role-client", "dep:open-fuse"]
+role-s3-gateway = ["role-client", "dep:open-s3-gateway"]
+all-in-one = [
+    "role-master",
+    "role-metastore",
+    "role-worker",
+    "role-client",
+    "role-fuse",
+    "role-s3-gateway",
+]
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+open-common.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+open-master = { workspace = true, optional = true }
+open-metastore = { workspace = true, optional = true }
+open-worker = { workspace = true, optional = true }
+open-client = { workspace = true, optional = true }
+open-fuse = { workspace = true, optional = true }
+open-s3-gateway = { workspace = true, optional = true }

@@ -1,0 +1,176 @@
+# Open-Storage (`open-store`) M0 架构与接口契约规范
+
+> **状态**：M0 冻结基线（供 `codex/gpt-6.2-astra`、`claudeAgent/GLM-5.4[1m]`、`wanqing/gemini-4-argon`、`cursor/grok-4.7` 共同遵循）  
+> **纪律**：100% Clean-Room 实现；**务实简洁、拒绝过度防御设计**。
+
+---
+
+## 1. 核心强类型与 Block 规则（`open-common`）
+
+### 1.1 基础标识类型
+| 类型 | 底层表示 | 语义与不变量 |
+| :--- | :--- | :--- |
+| `MountId` | `u32` | 集群内唯一挂载点 ID（单调分配，不复用） |
+| `MountRev` | `u64` | Mount 配置与凭据修订号；`umount` 或轮换凭据递增，Worker 拒绝旧 `mount_rev` 请求 |
+| `InodeId` | `u64` | 集群内全局唯一文件/目录 ID（单调分配，删除/跨分片/重启不复用） |
+| `FileVersion` | `u64` | 每次 S3 对象 `ETag` 变更并提交刷新时单调递增（从 1 开始） |
+| `BlockIdx` | `u32` | 文件内块序号，从 `0` 开始 |
+| `SlotId` | `u32` | 虚拟槽位编号，`0 .. slot_count`（默认 `4096`） |
+| `WorkerId` | `u64` | Worker 节点唯一 ID |
+| `DiskId` | `[u8; 16]` (UUID v4) | 持久化在盘根目录 `disk.meta` 的物理盘身份，与挂载顺序无关 |
+| `JobId` | `u64` | `open-job` 集群异步任务 ID |
+
+### 1.2 不可变缓存键 `BlockKey`
+```rust
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct BlockKey {
+    pub inode_id: InodeId,
+    pub file_version: FileVersion,
+    pub block_idx: BlockIdx,
+}
+```
+- **规范字节编码（固定 20 字节，大端序，全仓统一用于哈希、存储索引与网络传输）**：
+  `inode_id.to_be_bytes()[0..8] || file_version.to_be_bytes()[0..8] || block_idx.to_be_bytes()[0..4]`
+
+### 1.3 `BlockSize` 与尾块规则
+- **作用域**：按 `Mount` 配置默认 `block_size`（默认 `4 MiB = 4 * 1024 * 1024`，范围 `[64 KiB, 64 MiB]`，须为 `4096` 的整数倍）；文件创建/导入时将 `block_size` 固化在文件元数据中。若未来修改文件的 `block_size`，必须递增 `file_version`。
+- **零字节文件**：`size == 0` 时直接返回空字节，**不向 Worker 或 UFS 发送任何读块请求**。
+- **尾块逻辑长度**：`block_len(file_size, block_size, block_idx) = min(block_size, file_size - block_idx * block_size)`。
+  - 若 `block_idx * block_size >= file_size`，返回范围越界错误（`OutOfRange`）。
+  - 缓存引擎按块写入磁盘时若需 `O_DIRECT` 对齐填充，必须存储真实逻辑长度并在读取时裁剪，**绝不向调用方返回任何填充字节**。
+
+---
+
+## 2. `SlotTable` 确定性路由与多盘 HRW 规范（`open-common`）
+
+### 2.1 数据面虚拟槽位路由（Cluster Level）
+- **哈希算法与固定种子**：`XXH3-64`，固定种子 `SLOT_HASH_SEED = 0x4F50_454E_5354_4F52`（ASCII `"OPENSTOR"`）。
+- **槽位映射输入（固定 12 字节，大端序）**：
+  `inode_id.to_be_bytes()[0..8] || block_idx.to_be_bytes()[0..4]`
+  - 注：槽位映射**不包含 `file_version`**，保证同一文件更新版本后仍命中同一批 Worker，便于局部性复用与自然淘汰。
+- **槽位计算**：`slot_id = (xxh3_64_with_seed(key_12_bytes, SLOT_HASH_SEED) % (slot_count as u64)) as u32`。
+- **`SlotEntry` 结构**：
+  ```rust
+  pub struct SlotEntry {
+      pub slot_id: SlotId,
+      pub epoch: u64,
+      pub primary: WorkerId,
+      pub replicas: Vec<WorkerId>,      // 长度 = replication_factor - 1，不含 primary
+      pub prev_primary: Option<WorkerId>, // 槽位迁移过渡期用于 PeerSource 单跳拉块
+  }
+  ```
+- **M0 必交黄金测试向量**：`open-common` 必须提供确定性测试向量（覆盖 `slot_count = 4096` 与 `16`、边界 `inode_id` / `block_idx`、主/副本选择、`epoch` 与 `prev_primary` 切换），供测试端交叉校验。
+
+### 2.2 单机多盘路由（Worker Level — 方案 A）
+- 前提：同机多块缓存盘为同构 NVMe 盘；严禁使用配置顺序下标 `hash % disks.len()`。
+- **HRW（Highest Random Weight）选盘算法**：
+  - 对当前健康在线的每块盘 `disk_id: [u8; 16]`，构造 36 字节输入 `disk_id[0..16] || block_key.to_be_bytes()[0..20]`，计算 `score = xxh3_64_with_seed(input, DISK_HRW_SEED)`（`DISK_HRW_SEED = 0x4449_534B_5F48_5257`，ASCII `"DISK_HRW"`）。
+  - 选取 `score` 最大的盘（若得分相同，按 `disk_id` 字典序较大者打破平局）。
+  - 特性：调换配置文件盘顺序结果 100% 不变；拔掉 1 块故障盘，其余健康盘原有块 100% 仍在原盘命中。
+
+---
+
+## 3. 版本一致性与回源凭据契约
+
+1. **版本一致性（极简 `file_version + etag`）**：
+   - Client 打开文件/发起逻辑读时从 `open-metastore` 获取 `(mount_id, mount_rev, ufs_rel_path, inode_id, file_version, etag, size, block_size)`。
+   - 后续每块请求直接携带上述字段；UFS 回源强制带 `If-Match: etag`。
+   - **跨块重试边界**：
+     - 尚未向调用方交付任何字节前遇 `StaleVersion`（对应 S3 `412 PreconditionFailed`）→ 调 `open-metastore::refresh(inode_id, expected_version = file_version)`（CAS 防倒退）获取新版本并**整次重试 1 次**；
+     - 已交付 ≥1 字节后后续块遇 `StaleVersion` → **立即报错中止，严禁拼凑两个版本的数据**。
+2. **Worker 回源凭据**：
+   - `open-master` 的 Raft 状态机是 Mount 表唯一权威（含 `mount_id, mount_rev, endpoint, bucket, prefix, auth_config`）。
+   - Worker 启动与周期心跳时从 `open-master` 同步全量/增量 Mount 表到内存，按 `mount_id` 懒创建并复用 `OpenDAL Operator`；Client 永远不接触 AK/SK。
+   - `umount` 或凭据轮换时 `open-master` 递增 `mount_rev`，Worker 同步后移除/重建对应 Operator，收到过期 `mount_rev` 的读请求返回 `InvalidMount`。
+
+---
+
+## 4. 数据面二进制 TCP 帧协议（`crates/proto/src/frame.rs`）
+
+公共编解码放在 `open-proto`，同时服务 **Client → Worker** 与 **Worker ↔ Worker (`PeerSource`)**。
+
+### 4.1 通用帧头（固定 20 字节，大端序）
+```text
+ 0      2      3      4      5            13           17           20
++------+------+------+------+------------+------------+------------+
+|Magic | Ver  | Type |Flags | RequestId  | PayloadLen |  Reserved  |
+|0x4F53| 0x01 |  u8  |  u8  |    u64     |    u32     |  3 bytes   |
++------+------+------+------+------------+------------+------------+
+|                       Payload (PayloadLen bytes)                 |
++------------------------------------------------------------------+
+|                 Optional CRC32 (4 bytes if FLAG_CRC32)           |
++------------------------------------------------------------------+
+```
+- **Flags**：
+  - `FLAG_LOCAL_ONLY = 0x01`：Peer 跨节点回源强制携带；服务端**仅查本地已提交块**，若未命中或同 key 有在途回源 flight，必须立即返回 `Status::Miss`（彻底杜绝 A↔B 互等死锁）。
+  - `FLAG_CRC32 = 0x02`：帧尾附带 4 字节 IEEE CRC32（覆盖帧头 + Payload）。
+- **FrameType**：
+  - `1 = ReadBlockReq`：请求体（使用 `prost` 或紧凑二进制编码）包含 `mount_id, mount_rev, inode_id, file_version, block_idx, block_size, offset_in_block, length, ufs_rel_path, etag`。
+  - `2 = ReadBlockRespHeader`：包含 `status: FrameStatus`、`expected_len: u32`。
+  - `3 = DataChunk`：原始字节块（零拷贝 `Bytes`，单帧 Payload 上限 `4 MiB`）。
+  - `4 = ReadBlockEnd`：明确终止帧，包含 `final_status: FrameStatus` 与 `total_bytes_sent: u32`。**接收方只有收到 `ReadBlockEnd(Ok)` 且字节数等于 `expected_len` 才视为成功完成**，防止 TCP 连接提前断开被误判为成功 EOF。
+  - `5 = Ping` / `6 = Pong`。
+- **FrameStatus**：`0 = Ok`、`1 = Miss`、`2 = StaleVersion`、`3 = InvalidMount`、`4 = OutOfRange`、`5 = IoError`、`6 = Cancelled`。
+
+---
+
+## 5. 控制面 gRPC 契约（`crates/proto/proto/`）
+
+M0 冻结 3 份 `.proto` 文件（package 分别为 `open.master.v1`、`open.metastore.v1`、`open.worker.v1`）：
+1. **`master.proto`**：
+   - `MountService`：`CreateMount` / `DeleteMount` / `ListMounts` / `UpdateMountCredentials`
+   - `ClusterService`：`RegisterWorker` / `Heartbeat`（返回 `SlotTable` 增量/全量、`Mount` 表修订、`MetaRoute`）/ `GetTopology`
+   - `JobService`：`SubmitJob(kind: Load|Free|Replicate, mount_id, target_path, recursive, replicas, bandwidth_limit)` / `GetJobStatus` / `CancelJob`
+2. **`metastore.proto`**：
+   - `MetaService`：`Lookup` / `GetAttr` / `ReadDir` / `Import` / `Refresh(inode_id, expected_version)`
+3. **`worker.proto`**：
+   - `WorkerControlService`：`SubmitTask(job_id, task_id, kind: Load|Free|Replicate, blocks, source_peer_hint)` / `CancelJob(job_id)` / `GetWorkerStats`
+
+---
+
+## 6. 统一回源框架窄 Trait 契约（`crates/fetch/`）
+
+`open-fetch` 不依赖 `open-worker` / `open-client` / `open-master`，通过以下窄 Trait 实现依赖反转：
+- `LocalBlockStore`：`get(&BlockKey) -> Result<Option<Bytes>>`、`put(BlockKey, Bytes) -> Result<()>`、`remove(&BlockKey) -> Result<()>`、`contains(&BlockKey) -> bool`（注意：`contains` 仅作提示，不作为强保证）。
+- `PeerBlockReader`：`read_from_peer(peer_addr, &FetchBlockMeta) -> Result<Option<Bytes>>`（底层走 `FLAG_LOCAL_ONLY` TCP 帧）。
+- `FetchSource`：`fetch(&FetchBlockMeta) -> Result<Bytes>`（实现类：`UfsSource`、`PeerSource`）。
+- `FetchPriority`：`Foreground (P0)` / `Readahead (P1)` / `Background (P2)`。
+- `FetchPolicy`：`LocalOnly` / `UfsOnly` / `PeerThenUfs { peer_addr: String }`。
+- `FetchEngine`：M0 冻结 Trait 与核心请求/响应数据结构，M1 落地 `SingleFlight` + P0 背压引擎，M2 补齐 P1/P2 与 `PeerSource`。
+
+---
+
+## 7. 共识与崩溃安全持久化契约（`crates/consensus/`）
+
+- 基于 `openraft` 0.9.x 封装通用 `RaftNode`，同时服务 `open-master` 与 `open-metastore`。
+- **分段 WAL**：
+  - 每条记录格式：`len(u32) || crc32(u32) || payload(bytes)`；
+  - 刷盘执行 `fdatasync`；重启恢复时按序扫描，尾部遇到不完整或 CRC 失败的截断记录安全丢弃并截断至最后一条合法记录。
+- **原子 Snapshot**：
+  - 写入 `snapshot-<idx>.tmp` → `file.sync_all()` → `rename` 到正式名 → 对父目录执行 `dir.sync_all()`。
+- **M0 崩溃注入钩子（供 `grok-4.7` 验收）**：
+  - 支持在测试模式下注入以下 4 类崩溃点并验证恢复后已提交状态与 `last_applied` 100% 一致：
+    1. WAL 尾部半写/截断；
+    2. Snapshot `rename` 前 / `rename` 后；
+    3. 父目录 `fsync` 前 / 后；
+    4. 日志 `purge` 前 / 后。
+
+---
+
+## 8. 强制允许 Crate 依赖矩阵（CI 门禁）
+
+| Crate | 允许依赖的内部 Crate | 特殊限制 |
+| :--- | :--- | :--- |
+| `open-common` | 无 | 纯 Rust，零重型外部依赖 |
+| `open-proto` | `open-common` | 仅 `prost`/`tonic`/`bytes`/`crc32fast` |
+| `open-consensus` | `open-common` | 严禁依赖 `open-master`/`open-metastore` |
+| `open-ufs` | `open-common` | `opendal` S3 兼容适配 + Mock S3 |
+| `open-fetch` | `open-common`, `open-proto`, `open-ufs` | 严禁依赖 `open-worker`/`open-client`/`open-master` |
+| `open-job` | `open-common`, `open-proto` | 严禁直接依赖 `open-master` 内部实现（通过窄 `JobStore` trait 解耦） |
+| `open-master` | `open-common`, `open-proto`, `open-consensus`, `open-job` | 零 RocksDB |
+| `open-metastore` | `open-common`, `open-proto`, `open-consensus`, `open-ufs` | **全仓唯一允许依赖 `rocksdb` 的 crate** |
+| `open-worker` | `open-common`, `open-proto`, `open-ufs`, `open-fetch` | **零 RocksDB**，严禁依赖 `open-metastore`/`open-client` |
+| `open-client` | `open-common`, `open-proto`, `open-ufs` | **零 RocksDB**，严禁依赖服务端 crate |
+| `open-fuse` | `open-common`, `open-client` | **零 RocksDB** |
+| `open-s3-gateway` | `open-common`, `open-client` | **零 RocksDB** |
+| `open-store` (`crates/bin`) | 按 Cargo feature 装配 | CI 必须分别验证 `master`/`worker`/`client`/`fuse`/`s3-gateway` 独立 feature 闭包 **零 `rocksdb`、全仓零 `mysql`/`postgres`/`sqlite`/`sqlx`** |

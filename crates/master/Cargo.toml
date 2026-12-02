@@ -1,0 +1,13 @@
+[package]
+name = "open-master"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+open-common.workspace = true
+open-consensus.workspace = true
+open-job.workspace = true
+open-proto.workspace = true
+tokio.workspace = true
+tracing.workspace = true

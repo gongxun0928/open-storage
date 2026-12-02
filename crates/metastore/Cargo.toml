@@ -1,0 +1,13 @@
+[package]
+name = "open-metastore"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+open-common.workspace = true
+open-consensus.workspace = true
+open-proto.workspace = true
+open-ufs.workspace = true
+tokio.workspace = true
+tracing.workspace = true

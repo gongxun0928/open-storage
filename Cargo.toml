@@ -1,0 +1,59 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/common",
+    "crates/proto",
+    "crates/consensus",
+    "crates/ufs",
+    "crates/fetch",
+    "crates/job",
+    "crates/master",
+    "crates/metastore",
+    "crates/worker",
+    "crates/client",
+    "crates/fuse",
+    "crates/s3-gateway",
+    "crates/bin",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+open-common = { path = "crates/common" }
+open-proto = { path = "crates/proto" }
+open-consensus = { path = "crates/consensus" }
+open-ufs = { path = "crates/ufs" }
+open-fetch = { path = "crates/fetch" }
+open-job = { path = "crates/job" }
+open-master = { path = "crates/master" }
+open-metastore = { path = "crates/metastore" }
+open-worker = { path = "crates/worker" }
+open-client = { path = "crates/client" }
+open-fuse = { path = "crates/fuse" }
+open-s3-gateway = { path = "crates/s3-gateway" }
+
+anyhow = "1"
+async-trait = "0.1"
+bincode = "1"
+bytes = "1"
+clap = { version = "4", features = ["derive"] }
+crc32fast = "1"
+fuser = "0.15"
+futures = "0.3"
+opendal = { version = "0.51", features = ["services-s3", "services-memory", "services-fs"] }
+openraft = { version = "0.9", features = ["serde", "storage-v2"] }
+prost = "0.13"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tonic = "0.12"
+tonic-build = "0.12"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
