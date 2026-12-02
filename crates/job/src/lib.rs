@@ -1,1 +1,323 @@
-// Generic async job scheduler (Load / Free / Replicate; implemented in M2).
+//! Leader-driven, page-checkpointed background cache jobs.
+use async_trait::async_trait;
+use open_common::SlotTable;
+use open_proto::rpc::pb::{master::v1 as m, metastore::v1::InodeAttr, worker::v1 as w};
+use serde::{Deserialize, Serialize};
+use std::{collections::BTreeMap, sync::Arc};
+use tonic::{Code, Status};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum JobKind {
+    Load,
+    Free,
+    Replicate,
+}
+impl From<JobKind> for m::JobKind {
+    fn from(k: JobKind) -> Self {
+        match k {
+            JobKind::Load => Self::Load,
+            JobKind::Free => Self::Free,
+            JobKind::Replicate => Self::Replicate,
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum JobState {
+    Pending,
+    Running,
+    Succeeded,
+    Failed,
+    Cancelled,
+}
+impl JobState {
+    pub fn active(self) -> bool {
+        matches!(self, Self::Pending | Self::Running)
+    }
+}
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Progress {
+    pub total_blocks: u64,
+    pub done_blocks: u64,
+    pub failed_blocks: u64,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobRecord {
+    pub job_id: u64,
+    pub kind: JobKind,
+    pub mount_id: u32,
+    pub target_path: String,
+    pub recursive: bool,
+    pub replicas: u32,
+    pub bandwidth_limit: u64,
+    pub state: JobState,
+    pub list_cursor: Vec<u8>,
+    pub progress: Progress,
+    pub error: String,
+}
+
+#[async_trait]
+pub trait JobStore: Send + Sync {
+    async fn create(&self, job: JobRecord) -> Result<JobRecord, Status>;
+    async fn get(&self, id: u64) -> Result<JobRecord, Status>;
+    async fn active_jobs(&self) -> Result<Vec<JobRecord>, Status>;
+    /// Atomically replace only if the previous record still matches.
+    async fn checkpoint(&self, previous: &JobRecord, next: JobRecord) -> Result<(), Status>;
+    async fn mark_cancelled(&self, id: u64) -> Result<(), Status>;
+}
+pub struct View {
+    pub slot_version: u64,
+    pub slots: Option<SlotTable>,
+    pub workers: BTreeMap<u64, m::WorkerInfo>,
+    pub mounts: BTreeMap<u32, String>,
+    pub meta_routes: Vec<m::MetaRoute>,
+}
+pub trait ClusterSnapshot: Send + Sync {
+    /// A term is present only while this node is the leader.
+    fn leader_term(&self) -> Option<u64>;
+    fn snapshot(&self) -> View;
+    fn slot_version(&self) -> u64;
+}
+pub struct Page {
+    pub files: Vec<InodeAttr>,
+    pub next_cursor: Option<Vec<u8>>,
+}
+#[async_trait]
+pub trait MetaLister: Send + Sync {
+    async fn page(&self, job: &JobRecord, view: &View) -> Result<Page, Status>;
+}
+#[async_trait]
+pub trait WorkerDispatcher: Send + Sync {
+    /// Return success after every block is committed, including on replay.
+    async fn submit(
+        &self,
+        addr: &str,
+        task: w::SubmitTaskRequest,
+        bandwidth_limit: u64,
+        file_size: u64,
+    ) -> Result<(), Status>;
+    async fn cancel(&self, addr: &str, id: u64) -> Result<(), Status>;
+}
+
+pub struct JobScheduler {
+    store: Arc<dyn JobStore>,
+    cluster: Arc<dyn ClusterSnapshot>,
+    meta: Arc<dyn MetaLister>,
+    workers: Arc<dyn WorkerDispatcher>,
+}
+impl JobScheduler {
+    pub fn new(
+        store: Arc<dyn JobStore>,
+        cluster: Arc<dyn ClusterSnapshot>,
+        meta: Arc<dyn MetaLister>,
+        workers: Arc<dyn WorkerDispatcher>,
+    ) -> Self {
+        Self {
+            store,
+            cluster,
+            meta,
+            workers,
+        }
+    }
+
+    pub async fn cancel(&self, id: u64) -> Result<(), Status> {
+        self.store.mark_cancelled(id).await?;
+        // All live workers, including owners of earlier slot placements.
+        let mut calls = tokio::task::JoinSet::new();
+        for w in self.cluster.snapshot().workers.into_values() {
+            let client = self.workers.clone();
+            calls.spawn(async move { client.cancel(&w.control_addr, id).await });
+        }
+        let mut failure = None;
+        while let Some(result) = calls.join_next().await {
+            match result {
+                Ok(Ok(())) => (),
+                Ok(Err(e)) => failure = Some(e),
+                Err(e) => failure = Some(Status::internal(e.to_string())),
+            }
+        }
+        failure.map_or(Ok(()), Err)
+    }
+
+    /// A pass retries each active job from the last committed page, taking a fresh placement.
+    pub async fn tick(&self) -> Result<(), Status> {
+        let Some(term) = self.cluster.leader_term() else {
+            return Ok(());
+        };
+        for mut job in self.store.active_jobs().await? {
+            self.guard(term, &job).await?;
+            if job.state == JobState::Pending {
+                let before = job.clone();
+                job.state = JobState::Running;
+                self.store.checkpoint(&before, job.clone()).await?;
+            }
+            let mut next = job.clone();
+            match self.page(term, &job, &mut next).await {
+                Ok(()) => (),
+                Err(e)
+                    if matches!(
+                        e.code(),
+                        Code::Unavailable
+                            | Code::DeadlineExceeded
+                            | Code::Cancelled
+                            | Code::Aborted
+                            | Code::ResourceExhausted
+                    ) =>
+                {
+                    continue;
+                }
+                Err(e) => {
+                    next.state = JobState::Failed;
+                    next.error = e.to_string();
+                }
+            }
+            self.guard(term, &job).await?;
+            self.store.checkpoint(&job, next).await?;
+        }
+        Ok(())
+    }
+    async fn guard(&self, term: u64, job: &JobRecord) -> Result<(), Status> {
+        if self.cluster.leader_term() != Some(term) {
+            return Err(Status::aborted("leadership changed"));
+        }
+        if self.store.get(job.job_id).await? != *job {
+            return Err(Status::aborted("job changed"));
+        }
+        Ok(())
+    }
+    async fn page(&self, term: u64, job: &JobRecord, next: &mut JobRecord) -> Result<(), Status> {
+        let view = self.cluster.snapshot();
+        let page = self.meta.page(job, &view).await?;
+        for file in page.files {
+            if file.mount_id != job.mount_id || file.block_size == 0 {
+                return Err(Status::failed_precondition("invalid file metadata"));
+            }
+            let count = file.size.div_ceil(file.block_size.into());
+            if count > u64::from(u32::MAX) + 1 {
+                return Err(Status::out_of_range("block index exceeds u32"));
+            }
+            next.progress.total_blocks += count;
+            for start in (0..count).step_by(64) {
+                let end = count.min(start + 64);
+                if let Err(e) = self.batch(term, job, &view, &file, start..end).await {
+                    next.progress.failed_blocks += end - start;
+                    return Err(e);
+                }
+                next.progress.done_blocks += end - start;
+            }
+        }
+        if self.cluster.slot_version() != view.slot_version {
+            return Err(Status::aborted("slot owners changed"));
+        }
+        match page.next_cursor {
+            Some(cursor) => next.list_cursor = cursor,
+            None => next.state = JobState::Succeeded,
+        }
+        Ok(())
+    }
+    async fn batch(
+        &self,
+        term: u64,
+        job: &JobRecord,
+        view: &View,
+        file: &InodeAttr,
+        range: std::ops::Range<u64>,
+    ) -> Result<(), Status> {
+        let slots = view
+            .slots
+            .as_ref()
+            .ok_or_else(|| Status::unavailable("no slot owners"))?;
+        let mut primary = BTreeMap::<u64, Vec<w::BlockMeta>>::new();
+        let mut copies = BTreeMap::<(u64, u64), Vec<w::BlockMeta>>::new();
+        for idx in range {
+            let block_idx = idx as u32;
+            let slot = slots.get(file.inode_id, block_idx);
+            if job.kind != JobKind::Free && job.replicas as usize > slot.replicas.len() + 1 {
+                return Err(if job.replicas as usize > slots.replication_factor() {
+                    Status::failed_precondition("requested copies exceed slot replication factor")
+                } else {
+                    Status::unavailable("waiting for replica owners")
+                });
+            }
+            let block = w::BlockMeta {
+                mount_id: file.mount_id,
+                mount_rev: file.mount_rev,
+                inode_id: file.inode_id,
+                file_version: file.file_version,
+                block_idx,
+                block_size: file.block_size,
+                ufs_rel_path: file.ufs_rel_path.clone(),
+                etag: file.etag.clone(),
+            };
+            primary.entry(slot.primary).or_default().push(block.clone());
+            let copies_wanted = if job.kind == JobKind::Replicate && job.replicas > 0 {
+                job.replicas as usize - 1
+            } else {
+                slot.replicas.len()
+            };
+            for &owner in slot.replicas.iter().take(copies_wanted) {
+                if job.kind == JobKind::Free {
+                    primary.entry(owner).or_default().push(block.clone());
+                } else {
+                    copies
+                        .entry((owner, slot.primary))
+                        .or_default()
+                        .push(block.clone());
+                }
+            }
+        }
+        let kind = if job.kind == JobKind::Free {
+            m::JobKind::Free
+        } else {
+            m::JobKind::Load
+        };
+        let tasks = primary
+            .into_iter()
+            .map(|(owner, blocks)| (owner, None, kind, blocks))
+            .chain(copies.into_iter().map(|((owner, source), blocks)| {
+                (owner, Some(source), m::JobKind::Replicate, blocks)
+            }));
+        for (owner, source, kind, blocks) in tasks {
+            self.guard(term, job).await?;
+            if self.cluster.slot_version() != view.slot_version {
+                return Err(Status::aborted("slot owners changed"));
+            }
+            let missing = || Status::unavailable("owner left cluster");
+            let target = view.workers.get(&owner).ok_or_else(missing)?;
+            let hint = match source {
+                Some(id) => view.workers.get(&id).ok_or_else(missing)?.data_addr.clone(),
+                None => String::new(),
+            };
+            // Stable across restart; a changed placement or block set denotes a different task.
+            let mut id = open_common::slot_hash(file.inode_id, kind as u32);
+            for value in [
+                file.file_version,
+                file.mount_rev,
+                owner,
+                source.unwrap_or(0),
+            ]
+            .into_iter()
+            .chain(blocks.iter().map(|b| u64::from(b.block_idx)))
+            {
+                id = open_common::slot_hash(id ^ value, 0);
+            }
+            self.workers
+                .submit(
+                    &target.control_addr,
+                    w::SubmitTaskRequest {
+                        job_id: job.job_id,
+                        task_id: id,
+                        kind: kind.into(),
+                        blocks,
+                        source_peer_hint: hint,
+                    },
+                    job.bandwidth_limit,
+                    file.size,
+                )
+                .await?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests;

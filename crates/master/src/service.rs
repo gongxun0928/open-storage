@@ -39,29 +39,44 @@ impl Service {
             .await
             .map_err(|e| Status::unavailable(e.to_string()))?;
         match bincode::deserialize(&res.data).map_err(|e| Status::internal(e.to_string()))? {
-            Reply::Missing => Err(Status::not_found("unknown mount or worker")),
+            Reply::Missing => Err(Status::not_found("unknown mount, worker or job")),
+            Reply::Conflict => Err(Status::aborted("job state changed")),
             Reply::Duplicate => Err(Status::already_exists("mount name in use")),
             Reply::Exhausted => Err(Status::resource_exhausted("id space exhausted")),
             r => Ok(r),
         }
     }
-    async fn read(&self) -> Result<(), Status> {
+    pub(crate) async fn read(&self) -> Result<(), Status> {
         self.node
             .ensure_linearizable()
             .await
             .map(|_| ())
             .map_err(|e| Status::unavailable(e.to_string()))
     }
+    pub(crate) fn meta_routes(&self) -> Vec<MetaRoute> {
+        self.cfg
+            .metastore_addrs
+            .first()
+            .map(|address| MetaRoute {
+                inode_id_start: 1,
+                inode_id_end: u64::MAX,
+                address: address.clone(),
+            })
+            .into_iter()
+            .collect()
+    }
     fn view(&self, slot: Option<u64>, mount: u64) -> ClusterView {
         self.store.inspect(|_, s| ClusterView {
             slot_table: slot.is_none_or(|v| v < s.slot_version).then(|| SlotTable {
                 slot_count: s
+                    .placement
                     .slots
                     .as_ref()
                     .map_or(self.cfg.slot_count, |s| s.slot_count()),
                 version: s.slot_version,
                 full: true,
                 entries: s
+                    .placement
                     .slots
                     .iter()
                     .flat_map(|t| t.entries().iter().cloned().map(Into::into))
@@ -82,17 +97,7 @@ impl Service {
                     data_addr: w.data.clone(),
                 })
                 .collect(),
-            meta_routes: self
-                .cfg
-                .metastore_addrs
-                .first()
-                .map(|address| MetaRoute {
-                    inode_id_start: 1,
-                    inode_id_end: u64::MAX,
-                    address: address.clone(),
-                })
-                .into_iter()
-                .collect(),
+            meta_routes: self.meta_routes(),
         })
     }
 }
@@ -206,17 +211,5 @@ impl cluster_service_server::ClusterService for Service {
             workers: v.workers,
             meta_routes: v.meta_routes,
         }))
-    }
-}
-#[tonic::async_trait]
-impl job_service_server::JobService for Service {
-    async fn submit_job(&self, _: Request<SubmitJobRequest>) -> Rpc<JobInfo> {
-        Err(Status::unimplemented("jobs arrive in M2"))
-    }
-    async fn get_job_status(&self, _: Request<GetJobStatusRequest>) -> Rpc<JobInfo> {
-        Err(Status::unimplemented("jobs arrive in M2"))
-    }
-    async fn cancel_job(&self, _: Request<CancelJobRequest>) -> Rpc<CancelJobResponse> {
-        Err(Status::unimplemented("jobs arrive in M2"))
     }
 }
