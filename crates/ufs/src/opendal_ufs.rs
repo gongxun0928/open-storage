@@ -518,9 +518,9 @@ mod tests {
         let mut lines = head.split("\r\n");
         let mut request_line = lines.next().unwrap().split(' ');
         let (method, target) = (request_line.next().unwrap(), request_line.next().unwrap());
-        let headers: HashMap<&str, &str> = lines
+        let headers: HashMap<String, &str> = lines
             .filter_map(|line| line.split_once(':'))
-            .map(|(name, value)| (name, value.trim()))
+            .map(|(name, value)| (name.to_ascii_lowercase(), value.trim()))
             .collect();
         requests.lock().unwrap().push(format!("{method} {target}"));
 
