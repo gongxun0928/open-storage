@@ -11,3 +11,4 @@ open-client.workspace = true
 open-common.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+libc = "0.2"
