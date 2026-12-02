@@ -1,3 +1,10 @@
+mod backend;
+mod machine;
+#[path = "../../master/src/raft.rs"]
+mod raft;
+mod service;
+mod tree;
+pub use service::UfsFactory;
 use std::future::Future;
 use std::net::SocketAddr;
 
@@ -28,10 +35,56 @@ impl MetaStoreHandle {
 }
 
 /// Start an `open-metastore` server in the background and return its bound address and handle.
-pub async fn start(_config: MetaStoreConfig) -> Result<MetaStoreHandle> {
-    Err(Error::Unsupported(
-        "open-metastore not yet implemented".into(),
-    ))
+pub async fn start(config: MetaStoreConfig) -> Result<MetaStoreHandle> {
+    start_with_ufs_factory(config, std::sync::Arc::new(service::s3)).await
+}
+pub async fn start_with_ufs_factory(
+    config: MetaStoreConfig,
+    factory: UfsFactory,
+) -> Result<MetaStoreHandle> {
+    use open_proto::rpc::pb::{
+        master::v1::mount_service_client::MountServiceClient,
+        metastore::v1::meta_service_server::MetaServiceServer,
+    };
+    let listener = tokio::net::TcpListener::bind(config.listen_addr).await?;
+    let addr = listener.local_addr()?;
+    let master = tonic::transport::Endpoint::from_shared(config.master_addr)
+        .map_err(|e| Error::InvalidArgument(e.to_string()))?
+        .timeout(std::time::Duration::from_secs(5))
+        .connect_lazy();
+    let db = backend::Store::open(config.backend, &config.data_dir)?;
+    let (node, transport) = raft::start(&config.raft, &config.data_dir, db.clone()).await?;
+    let svc = service::Service {
+        node: node.clone(),
+        db,
+        master: MountServiceClient::new(master),
+        factory,
+        cache: Default::default(),
+        locks: std::array::from_fn(|_| Default::default()),
+    };
+    let (tx, rx) = oneshot::channel();
+    let task = tokio::spawn(async move {
+        let res = tonic::transport::Server::builder()
+            .add_service(MetaServiceServer::new(svc))
+            .serve_with_incoming_shutdown(
+                tokio_stream::wrappers::TcpListenerStream::new(listener),
+                async {
+                    let _ = rx.await;
+                },
+            )
+            .await;
+        transport.abort();
+        let _ = transport.await;
+        node.shutdown()
+            .await
+            .map_err(|e| Error::Consensus(e.to_string()))?;
+        res.map_err(|e| Error::Internal(e.to_string()))
+    });
+    Ok(MetaStoreHandle {
+        addr,
+        shutdown_tx: Some(tx),
+        task,
+    })
 }
 
 /// Run an `open-metastore` server until `shutdown` resolves.
@@ -43,3 +96,6 @@ pub async fn serve(
     shutdown.await;
     handle.shutdown().await
 }
+
+#[cfg(test)]
+mod tests;
