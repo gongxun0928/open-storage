@@ -235,6 +235,166 @@ async fn tcp_reads_and_mount_rotation() {
     server.abort();
 }
 
+/// `GET path` on `addr`: the status line with its headers, and the body.
+async fn http(addr: std::net::SocketAddr, path: &str) -> (String, String) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut tcp = TcpStream::connect(addr).await.unwrap();
+    tcp.write_all(format!("GET {path} HTTP/1.1\r\nHost: x\r\n\r\n").as_bytes())
+        .await
+        .unwrap();
+    let mut raw = Vec::new();
+    tcp.read_to_end(&mut raw).await.unwrap();
+    let text = String::from_utf8(raw).unwrap();
+    let (head, body) = text.split_once("\r\n\r\n").unwrap();
+    (head.to_owned(), body.to_owned())
+}
+
+/// The body of a scrape of the worker's metrics.
+async fn scrape(server: &open_worker::MetricsServer) -> String {
+    let (head, body) = http(server.addr(), "/metrics").await;
+    assert!(head.starts_with("HTTP/1.1 200 OK"), "{head}");
+    assert!(
+        head.contains("Content-Type: text/plain; version=0.0.4"),
+        "{head}"
+    );
+    body
+}
+
+/// The value of the sample `series` of a scrape, as `series` spells its
+/// labels: `name` or `name{source="ufs"}`.
+fn sample(text: &str, series: &str) -> u64 {
+    text.lines()
+        .find_map(|line| line.strip_prefix(series)?.strip_prefix(' '))
+        .unwrap_or_else(|| panic!("no sample {series} in:\n{text}"))
+        .parse()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn metrics_endpoint_reports_what_the_worker_did() {
+    let dir = tempfile::tempdir().unwrap();
+    let master = Master::default();
+    *master.0.lock() = ClusterView {
+        mount_table_rev: 1,
+        mounts: vec![MountInfo {
+            mount_id: 3,
+            mount_rev: 1,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(
+        tonic::transport::Server::builder()
+            .add_service(ClusterServiceServer::new(master))
+            .serve_with_incoming(TcpListenerStream::new(listener)),
+    );
+    let ufs = Arc::new(MockUfs::new());
+    let worker = open_worker::start_with_ufs_factory(
+        WorkerConfig {
+            data_addr: "127.0.0.1:0".parse().unwrap(),
+            control_addr: "127.0.0.1:0".parse().unwrap(),
+            master_addr: format!("http://{addr}"),
+            heartbeat_interval_ms: 10,
+            disks: vec![DiskConfig {
+                path: dir.path().into(),
+                capacity_bytes: 32 << 20,
+            }],
+        },
+        {
+            let ufs = ufs.clone();
+            Arc::new(move |_| Ok(ufs.clone()))
+        },
+    )
+    .await
+    .unwrap();
+    let metrics =
+        open_worker::MetricsServer::start("127.0.0.1:0".parse().unwrap(), vec![worker.metrics()])
+            .await
+            .unwrap();
+
+    let (head, body) = http(metrics.addr(), "/healthz").await;
+    assert!(head.starts_with("HTTP/1.1 200 OK"), "{head}");
+    assert_eq!(body, "ok\n");
+    assert!(
+        http(metrics.addr(), "/nope")
+            .await
+            .0
+            .starts_with("HTTP/1.1 404 Not Found\r\n")
+    );
+
+    let mut tcp = TcpStream::connect(worker.data_addr()).await.unwrap();
+    let mut req = ReadBlockReq {
+        mount_id: 3,
+        mount_rev: 1,
+        inode_id: 42,
+        file_version: 1,
+        block_idx: 0,
+        block_size: 65536,
+        offset_in_block: 0,
+        length: 3,
+        ufs_rel_path: "a".into(),
+        etag: ufs.put("a", vec![8; 65537]),
+    };
+    // A cold read fetches the whole block from UFS and writes it to the disk.
+    assert_eq!(read(&mut tcp, &req, 0).await.unwrap(), &[8; 3][..]);
+    let text = scrape(&metrics).await;
+    assert_eq!(sample(&text, "open_store_cache_hits_total"), 0);
+    assert_eq!(sample(&text, "open_store_cache_misses_total"), 1);
+    assert_eq!(
+        sample(&text, "open_store_fetch_bytes_total{source=\"ufs\"}"),
+        65536
+    );
+    assert_eq!(
+        sample(&text, "open_store_fetch_bytes_total{source=\"peer\"}"),
+        0
+    );
+    assert_eq!(sample(&text, "open_store_cache_write_failed_total"), 0);
+    assert_eq!(sample(&text, "open_store_worker_healthy_disks"), 1);
+    assert_eq!(sample(&text, "open_store_worker_unhealthy_disks"), 0);
+
+    // A hot read comes from the disk: UFS is not asked again.
+    assert_eq!(
+        read(&mut tcp, &req, FLAG_LOCAL_ONLY).await.unwrap(),
+        &[8; 3][..]
+    );
+    let text = scrape(&metrics).await;
+    assert_eq!(sample(&text, "open_store_cache_hits_total"), 1);
+    assert_eq!(
+        sample(&text, "open_store_fetch_bytes_total{source=\"ufs\"}"),
+        65536
+    );
+
+    // The object overwritten in UFS: the stale block is refused and counted.
+    ufs.put("a", vec![9; 65537]);
+    req.block_idx = 1;
+    assert_eq!(
+        read(&mut tcp, &req, 0).await,
+        Err(FrameStatus::StaleVersion)
+    );
+    assert_eq!(
+        sample(&scrape(&metrics).await, "open_store_stale_version_total"),
+        1
+    );
+
+    // A disk that went away is one on the next heartbeat, so on the next
+    // scrape: the gauges follow the worker, not its startup.
+    std::fs::rename(dir.path().join("disk.meta"), dir.path().join("away.meta")).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while sample(&scrape(&metrics).await, "open_store_worker_unhealthy_disks") == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let text = scrape(&metrics).await;
+    assert_eq!(sample(&text, "open_store_worker_healthy_disks"), 0);
+    assert_eq!(sample(&text, "open_store_worker_unhealthy_disks"), 1);
+    worker.shutdown().await.unwrap();
+    server.abort();
+}
+
 struct CountStore {
     ufs: MockUfs,
     gets: AtomicUsize,
@@ -384,6 +544,13 @@ async fn run_tasks() {
     }
     assert_eq!(read(&mut tcp, &req, 0).await.unwrap(), "test");
     assert_eq!(store.gets.load(Ordering::SeqCst), 1);
+    // Both blocks this worker holds came from the previous primary over the
+    // data plane, the one of the replicate task and this one: 4 bytes each,
+    // and nothing from UFS.
+    let stats = new.metrics().snapshot();
+    assert_eq!(stats.peer_fetch_bytes.load(Ordering::SeqCst), 8);
+    assert_eq!(stats.ufs_fetch_bytes.load(Ordering::SeqCst), 0);
+    assert_eq!(stats.cache_misses.load(Ordering::SeqCst), 2);
     old.shutdown().await.unwrap();
     b.submit_task(task(JobKind::Free)).await.unwrap();
     assert_eq!(read(&mut tcp, &req, 0).await.unwrap(), "test");

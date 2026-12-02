@@ -1,10 +1,10 @@
 use super::{mounts::Mounts, peer::Routes};
 use bytes::Bytes;
-use open_common::{BlockKey, Error, Result, validate_block_size};
+use open_common::{BlockKey, Error, Result, metrics::Metrics, validate_block_size};
 use open_fetch::{FetchBlockMeta, FetchPolicy, FetchPriority, FetchRequest, P0FetchEngine};
 use open_proto::frame::*;
 use parking_lot::RwLock;
-use std::sync::Arc;
+use std::sync::{Arc, atomic::Ordering};
 use tokio::{
     net::{TcpListener, TcpStream},
     task::JoinSet,
@@ -69,6 +69,7 @@ async fn connection(
     mounts: Arc<Mounts>,
     routes: Arc<RwLock<Routes>>,
     engine: P0FetchEngine,
+    counted: Arc<Metrics>,
 ) -> Result<()> {
     let mut last_end = None;
     loop {
@@ -84,6 +85,9 @@ async fn connection(
                 let data = match read(&req, frame.flags, &mounts, &routes, &engine).await {
                     Ok(data) => data,
                     Err(e) => {
+                        if matches!(e, Error::StaleVersion(_)) {
+                            counted.stale_version.fetch_add(1, Ordering::Relaxed);
+                        }
                         response(Payload::ReadBlockRespHeader {
                             status: status(&e),
                             expected_len: 0,
@@ -149,13 +153,14 @@ pub(crate) async fn serve(
     mounts: Arc<Mounts>,
     routes: Arc<RwLock<Routes>>,
     engine: P0FetchEngine,
+    counted: Arc<Metrics>,
     connections: &mut JoinSet<Result<()>>,
 ) -> Result<()> {
     loop {
         tokio::select! {
             result = listener.accept() => {
                 let (stream, _) = result?;
-                connections.spawn(connection(stream, mounts.clone(), routes.clone(), engine.clone()));
+                connections.spawn(connection(stream, mounts.clone(), routes.clone(), engine.clone(), counted.clone()));
             }
             Some(_)=connections.join_next()=>{}
         }

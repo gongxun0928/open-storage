@@ -1,5 +1,8 @@
 //! Running the roles: one per process, or a whole cluster in one process.
 
+#[cfg(feature = "role-worker")]
+use std::net::SocketAddr;
+
 #[cfg(any(
     feature = "role-master",
     feature = "role-metastore",
@@ -63,8 +66,32 @@ pub async fn metastore(args: MetastoreArgs) -> anyhow::Result<()> {
 /// Run a Worker until Ctrl-C.
 #[cfg(feature = "role-worker")]
 pub async fn worker(args: WorkerArgs) -> anyhow::Result<()> {
-    open_worker::serve(config::worker_config(args)?, first_ctrl_c()).await?;
+    let metrics_addr = args.metrics_addr;
+    let worker = open_worker::start(config::worker_config(args)?).await?;
+    let metrics = serve_metrics(metrics_addr, std::slice::from_ref(&worker)).await?;
+    first_ctrl_c().await;
+    drop(metrics);
+    worker.shutdown().await?;
     Ok(())
+}
+
+/// Serves the metrics of `workers` on `addr`, and nothing when there is no
+/// address: the endpoint is opt-in.
+#[cfg(feature = "role-worker")]
+async fn serve_metrics(
+    addr: Option<SocketAddr>,
+    workers: &[open_worker::WorkerHandle],
+) -> anyhow::Result<Option<open_worker::MetricsServer>> {
+    let Some(addr) = addr else {
+        return Ok(None);
+    };
+    let sources = workers
+        .iter()
+        .map(open_worker::WorkerHandle::metrics)
+        .collect();
+    let server = open_worker::MetricsServer::start(addr, sources).await?;
+    tracing::info!("worker metrics served on http://{}/metrics", server.addr());
+    Ok(Some(server))
 }
 
 /// Mount the cluster read-only at a directory until Ctrl-C.
@@ -123,6 +150,7 @@ fn client_config(master: &str) -> open_common::ClientConfig {
     feature = "role-worker"
 ))]
 pub async fn all_in_one(args: AllInOneArgs) -> anyhow::Result<()> {
+    let metrics_addr = args.metrics_addr;
     let layout = config::Layout::new(&args)?;
     // The Master goes first: the MetaStore syncs the mount table from it, and
     // the workers register with it.
@@ -132,6 +160,7 @@ pub async fn all_in_one(args: AllInOneArgs) -> anyhow::Result<()> {
     for config in layout.workers {
         workers.push(open_worker::start(config).await?);
     }
+    let metrics = serve_metrics(metrics_addr, &workers).await?;
 
     tracing::info!("master listening on {}", master.addr());
     tracing::info!("metastore listening on {}", metastore.addr());
@@ -145,6 +174,7 @@ pub async fn all_in_one(args: AllInOneArgs) -> anyhow::Result<()> {
     tracing::info!("cluster is up; Ctrl-C stops it");
 
     first_ctrl_c().await;
+    drop(metrics);
     Running {
         master,
         metastore,
