@@ -13,10 +13,14 @@ use crate::config;
     feature = "role-worker"
 ))]
 use crate::cli::AllInOneArgs;
+#[cfg(feature = "role-fuse")]
+use crate::cli::FuseArgs;
 #[cfg(feature = "role-master")]
 use crate::cli::MasterArgs;
 #[cfg(feature = "role-metastore")]
 use crate::cli::MetastoreArgs;
+#[cfg(feature = "role-s3-gateway")]
+use crate::cli::S3GatewayArgs;
 #[cfg(feature = "role-worker")]
 use crate::cli::WorkerArgs;
 
@@ -61,6 +65,53 @@ pub async fn metastore(args: MetastoreArgs) -> anyhow::Result<()> {
 pub async fn worker(args: WorkerArgs) -> anyhow::Result<()> {
     open_worker::serve(config::worker_config(args)?, first_ctrl_c()).await?;
     Ok(())
+}
+
+/// Mount the cluster read-only at a directory until Ctrl-C.
+#[cfg(feature = "role-fuse")]
+pub async fn fuse(args: FuseArgs) -> anyhow::Result<()> {
+    let FuseArgs {
+        cluster,
+        mountpoint,
+        attr_ttl_ms,
+        entry_ttl_ms,
+        allow_other,
+    } = args;
+    // What is left out is what the mount makes of it.
+    let mut config = open_fuse::FuseMountConfig::new(mountpoint, client_config(&cluster.master));
+    if let Some(ms) = attr_ttl_ms {
+        config.attr_ttl_ms = ms;
+    }
+    if let Some(ms) = entry_ttl_ms {
+        config.entry_ttl_ms = ms;
+    }
+    config.allow_other = allow_other;
+    open_fuse::serve(config, first_ctrl_c()).await?;
+    Ok(())
+}
+
+/// Serve the cluster as a read-only S3 endpoint until Ctrl-C.
+#[cfg(feature = "role-s3-gateway")]
+pub async fn s3_gateway(args: S3GatewayArgs) -> anyhow::Result<()> {
+    open_s3_gateway::serve(
+        open_s3_gateway::S3GatewayConfig {
+            listen_addr: args.listen,
+            client: client_config(&args.cluster.master),
+        },
+        first_ctrl_c(),
+    )
+    .await?;
+    Ok(())
+}
+
+/// How the roles that serve readers find the cluster: through its Master,
+/// with the timeouts as they come.
+#[cfg(any(feature = "role-fuse", feature = "role-s3-gateway"))]
+fn client_config(master: &str) -> open_common::ClientConfig {
+    open_common::ClientConfig {
+        master_addr: master.to_owned(),
+        ..open_common::ClientConfig::default()
+    }
 }
 
 /// Run a whole cluster in this process until Ctrl-C, then stop it.

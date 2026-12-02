@@ -4,6 +4,11 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+# The in-memory stand-ins for a cluster, for the tests of the crates built on
+# this one. Off: nothing of it is meant for a production build.
+mock = []
+
 [dependencies]
 async-trait.workspace = true
 bytes.workspace = true

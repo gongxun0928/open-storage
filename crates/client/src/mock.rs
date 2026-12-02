@@ -1,8 +1,15 @@
-//! In-memory stand-ins for the Master, for MetaStore shards and for the data
-//! plane of a worker. Compiled for tests only.
+//! In-memory stand-ins for a whole cluster: the Master, MetaStore shards and
+//! the data plane of workers, wired together by [`Cluster`].
+//!
+//! Compiled for the tests of this crate, and for those of the crates built on
+//! it with its `mock` feature. Nothing of it is meant for a production build.
 //!
 //! Each stand-in is a cheap handle on shared state; the state itself serves
-//! the protocol.
+//! the protocol, the way the real server does: pages of a directory come in
+//! name order, a job starts out pending.
+//!
+//! `new()` is how a test names what it stands up; a `Default` would not say.
+#![allow(clippy::new_without_default)]
 
 use std::{
     collections::{BTreeMap, HashMap},
@@ -17,9 +24,10 @@ use std::{
 use async_trait::async_trait;
 use bytes::Bytes;
 use open_common::{
-    BlockIdx, DEFAULT_BLOCK_SIZE, FileVersion, InodeId, MountId, ROOT_INODE_ID, WorkerId,
+    BlockIdx, ClientConfig, DEFAULT_BLOCK_SIZE, FileVersion, InodeId, JobId, MountId,
+    ROOT_INODE_ID, WorkerId,
 };
-use open_proto::frame::{Frame, FrameStatus, Payload, ReadBlockReq};
+use open_proto::frame::{Frame, Payload, ReadBlockReq};
 use parking_lot::Mutex;
 use tokio::{
     net::{TcpListener, TcpStream},
@@ -28,12 +36,81 @@ use tokio::{
 };
 use tonic::{Request, Response, Status};
 
-use crate::pb::{
-    master::v1::{
-        self as master, cluster_service_server::ClusterService, mount_service_server::MountService,
+use crate::{
+    CacheFileSystem,
+    pb::{
+        master::v1::{
+            self as master, cluster_service_server::ClusterService, job_service_server::JobService,
+            mount_service_server::MountService,
+        },
+        metastore::v1::{self as metastore, meta_service_server::MetaService},
     },
-    metastore::v1::{self as metastore, meta_service_server::MetaService},
 };
+
+/// How a worker answers a block request badly; see [`MockWorker::fail`].
+pub use open_proto::frame::FrameStatus;
+
+/// A mock cluster: a Master, MetaStore shards and workers, wired together.
+pub struct Cluster {
+    /// The Master: the mounts and the cluster view.
+    pub master: MockMaster,
+    /// The MetaStore shards. With several, the first serves the inodes up to
+    /// 100 and the last one the rest.
+    pub meta: Vec<MockMetaStore>,
+    pub workers: Vec<MockWorker>,
+    /// Data plane address of each worker.
+    pub addresses: Vec<String>,
+    /// What a client needs to connect: where the Master is.
+    pub config: ClientConfig,
+}
+
+impl Cluster {
+    /// A cluster of `shards` MetaStore shards and `workers`, every worker on
+    /// this machine, spread over `slot_count` virtual slots.
+    pub async fn start(shards: usize, workers: Vec<MockWorker>, slot_count: u32) -> Self {
+        let master = MockMaster::new();
+        let mut meta = Vec::new();
+        let mut routes = Vec::new();
+        for shard in 0..shards {
+            let store = MockMetaStore::new();
+            let (address, _server) = store.serve().await;
+            let (start, end) = match shard {
+                0 if shards > 1 => (0, 100),
+                _ => (if shards > 1 { 101 } else { 0 }, u64::MAX),
+            };
+            meta.push(store);
+            routes.push((start, end, address));
+        }
+        let mut addresses = Vec::new();
+        for worker in &workers {
+            addresses.push(worker.serve().await);
+        }
+        let placed: Vec<(WorkerId, &str)> = addresses
+            .iter()
+            .enumerate()
+            .map(|(i, address)| (i as WorkerId + 1, address.as_str()))
+            .collect();
+        master.route(1, &routes);
+        master.place(1, slot_count, &placed);
+        let (master_addr, _server) = master.serve().await;
+        Self {
+            master,
+            meta,
+            workers,
+            addresses,
+            config: ClientConfig {
+                master_addr,
+                rpc_timeout_ms: 1_000,
+                read_timeout_ms: 1_000,
+            },
+        }
+    }
+
+    /// A client connected to the cluster's Master.
+    pub async fn connect(&self) -> CacheFileSystem {
+        CacheFileSystem::connect(self.config.clone()).await.unwrap()
+    }
+}
 
 /// Bytes per `DataChunk` frame. Tiny, so that every block takes several frames.
 const CHUNK_LEN: usize = 3;
@@ -49,8 +126,8 @@ fn incoming(listener: TcpListener) -> impl futures::Stream<Item = io::Result<Tcp
     })
 }
 
-/// A local address nothing listens on.
-pub(crate) async fn dead_address() -> String {
+/// A local address nothing listens on: for whatever should fail to connect.
+pub async fn dead_address() -> String {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     format!("http://{}", listener.local_addr().unwrap())
 }
@@ -78,11 +155,16 @@ struct Registry {
     topology_calls: usize,
     /// `MountService` calls so far, one line each.
     calls: Vec<String>,
+    /// The jobs the Master knows, by id.
+    jobs: BTreeMap<JobId, master::JobInfo>,
+    next_job_id: JobId,
+    /// `JobService` calls so far, one line each.
+    job_calls: Vec<String>,
 }
 
 /// The Master. A cheap handle: clone it freely.
 #[derive(Clone)]
-pub(crate) struct MockMaster(Arc<Mutex<Registry>>);
+pub struct MockMaster(Arc<Mutex<Registry>>);
 
 /// How a mount's credentials were handed over, without the secret.
 fn describe(credentials: &Option<master::UfsCredentials>) -> String {
@@ -146,9 +228,52 @@ impl MockMaster {
         self.0.lock().topology_calls
     }
 
+    /// Registers a mount below the root, the way `create_mount` does; it does
+    /// not count as a call. Returns the mount's id.
+    pub fn mount(&self, name: &str) -> MountId {
+        let mut registry = self.0.lock();
+        registry.next_mount_id += 1;
+        let mount_id = registry.next_mount_id;
+        registry.mounts.insert(
+            mount_id,
+            master::MountInfo {
+                mount_id,
+                name: name.to_owned(),
+                mount_rev: 1,
+                block_size: DEFAULT_BLOCK_SIZE,
+                ..Default::default()
+            },
+        );
+        mount_id
+    }
+
     /// `MountService` calls so far, one line each.
     pub fn calls(&self) -> Vec<String> {
         self.0.lock().calls.clone()
+    }
+
+    /// `JobService` calls so far, one line each.
+    pub fn job_calls(&self) -> Vec<String> {
+        self.0.lock().job_calls.clone()
+    }
+
+    /// Makes the Master report job `job_id` as in `state`, with `error` and
+    /// `progress`: what its workers got through, say.
+    pub fn set_job(
+        &self,
+        job_id: JobId,
+        state: master::JobState,
+        error: &str,
+        progress: master::JobProgress,
+    ) {
+        let mut registry = self.0.lock();
+        let info = registry
+            .jobs
+            .get_mut(&job_id)
+            .expect("a job the Master knows");
+        info.state = state as i32;
+        info.error = error.to_owned();
+        info.progress = Some(progress);
     }
 
     /// Serves the Master on a fresh local port. Returns its gRPC address and
@@ -163,8 +288,9 @@ impl MockMaster {
                     registry.clone(),
                 ))
                 .add_service(master::cluster_service_server::ClusterServiceServer::new(
-                    registry,
+                    registry.clone(),
                 ))
+                .add_service(master::job_service_server::JobServiceServer::new(registry))
                 .serve_with_incoming(incoming(listener))
                 .await
                 .unwrap();
@@ -305,6 +431,83 @@ impl ClusterService for RegistryServer {
     }
 }
 
+#[async_trait]
+impl JobService for RegistryServer {
+    async fn submit_job(
+        &self,
+        request: Request<master::SubmitJobRequest>,
+    ) -> Result<Response<master::JobInfo>, Status> {
+        let request = request.into_inner();
+        let kind = master::JobKind::try_from(request.kind)
+            .map_err(|_| Status::invalid_argument("unknown job kind"))?;
+        let mut registry = self.0.lock();
+        registry.job_calls.push(format!(
+            "submit {} {} {} recursive={} replicas={} bandwidth_limit={}",
+            kind.as_str_name(),
+            request.mount_id,
+            request.target_path,
+            request.recursive,
+            request.replicas,
+            request.bandwidth_limit
+        ));
+        registry.next_job_id += 1;
+        // A job starts out queued: nothing ran yet, so nothing is counted.
+        let info = master::JobInfo {
+            job_id: registry.next_job_id,
+            kind: request.kind,
+            mount_id: request.mount_id,
+            target_path: request.target_path,
+            recursive: request.recursive,
+            replicas: request.replicas,
+            bandwidth_limit: request.bandwidth_limit,
+            state: master::JobState::Pending as i32,
+            error: String::new(),
+            progress: Some(master::JobProgress::default()),
+        };
+        registry.jobs.insert(info.job_id, info.clone());
+        Ok(Response::new(info))
+    }
+
+    async fn get_job_status(
+        &self,
+        request: Request<master::GetJobStatusRequest>,
+    ) -> Result<Response<master::JobInfo>, Status> {
+        let request = request.into_inner();
+        let mut registry = self.0.lock();
+        registry
+            .job_calls
+            .push(format!("status {}", request.job_id));
+        let info = registry
+            .jobs
+            .get(&request.job_id)
+            .ok_or_else(|| Status::not_found(format!("no job {}", request.job_id)))?;
+        Ok(Response::new(info.clone()))
+    }
+
+    async fn cancel_job(
+        &self,
+        request: Request<master::CancelJobRequest>,
+    ) -> Result<Response<master::CancelJobResponse>, Status> {
+        let request = request.into_inner();
+        let mut registry = self.0.lock();
+        registry
+            .job_calls
+            .push(format!("cancel {}", request.job_id));
+        let info = registry
+            .jobs
+            .get_mut(&request.job_id)
+            .ok_or_else(|| Status::not_found(format!("no job {}", request.job_id)))?;
+        let running = matches!(
+            master::JobState::try_from(info.state),
+            Ok(master::JobState::Pending | master::JobState::Running)
+        );
+        if running {
+            info.state = master::JobState::Cancelled as i32;
+        }
+        Ok(Response::new(master::CancelJobResponse {}))
+    }
+}
+
 // ---------------------------------------------------------------------------
 // MetaStore shard
 // ---------------------------------------------------------------------------
@@ -312,7 +515,7 @@ impl ClusterService for RegistryServer {
 #[derive(Default)]
 struct Tree {
     inodes: BTreeMap<InodeId, metastore::InodeAttr>,
-    /// Ordered children of every directory.
+    /// Children of every directory, in name order.
     children: BTreeMap<InodeId, Vec<InodeId>>,
     next_id: InodeId,
     /// Entries per `ReadDir` page.
@@ -331,7 +534,7 @@ struct Tree {
 
 /// One MetaStore shard. A cheap handle: clone it freely.
 #[derive(Clone)]
-pub(crate) struct MockMetaStore(Arc<Mutex<Tree>>);
+pub struct MockMetaStore(Arc<Mutex<Tree>>);
 
 fn attrs(
     inode_id: InodeId,
@@ -427,7 +630,7 @@ impl MockMetaStore {
         tree.inodes
             .insert(inode_id, attrs(inode_id, parent, name, kind));
         tree.children.entry(inode_id).or_default();
-        tree.children.entry(parent).or_default().push(inode_id);
+        link(&mut tree, parent, inode_id, name);
     }
 
     /// The object behind `inode` is overwritten by one of `new_size` bytes.
@@ -446,10 +649,10 @@ impl MockMetaStore {
         let mut tree = self.0.lock();
         let inode_id = tree.next_id;
         tree.next_id += 1;
-        tree.inodes
-            .insert(inode_id, attrs(inode_id, parent, name, kind));
+        let attr = attrs(inode_id, parent, name, kind);
+        tree.inodes.insert(inode_id, attr);
         tree.children.entry(inode_id).or_default();
-        tree.children.entry(parent).or_default().push(inode_id);
+        link(&mut tree, parent, inode_id, name);
         inode_id
     }
 
@@ -472,6 +675,14 @@ impl MockMetaStore {
     }
 }
 
+/// Lists `inode_id` below `parent`, in name order among its children: the
+/// order a directory is read in.
+fn link(tree: &mut Tree, parent: InodeId, inode_id: InodeId, name: &str) {
+    let children = tree.children.entry(parent).or_default();
+    let at = children.partition_point(|child| tree.inodes[child].name.as_str() < name);
+    children.insert(at, inode_id);
+}
+
 /// What the gRPC server of a shard holds.
 #[derive(Clone)]
 struct ShardServer(Arc<Mutex<Tree>>);
@@ -488,7 +699,9 @@ impl ShardServer {
             }
             tree.delay.unwrap_or_default()
         };
-        sleep(delay).await;
+        if !delay.is_zero() {
+            sleep(delay).await;
+        }
         None
     }
 }
@@ -559,7 +772,10 @@ impl MetaService for ShardServer {
         let children = tree.children.get(&request.dir_id).ok_or_else(|| {
             Status::not_found(format!("inode {} is no directory", request.dir_id))
         })?;
-        let start: usize = request.page_token.parse().unwrap_or(0);
+        // Children come in name order; a page starts past the name the token names.
+        let start = children.partition_point(|child| {
+            tree.inodes[child].name.as_str() <= request.page_token.as_str()
+        });
         let page = if request.limit == 0 {
             tree.page_size
         } else {
@@ -579,8 +795,9 @@ impl MetaService for ShardServer {
         let next = start + entries.len();
         Ok(Response::new(metastore::ReadDirResponse {
             entries,
+            // The token is the last name of the page: the next page starts after it.
             next_page_token: if next < children.len() {
-                next.to_string()
+                tree.inodes[&children[next - 1]].name.clone()
             } else {
                 String::new()
             },
@@ -671,7 +888,7 @@ struct Worker {
 
 /// The data plane of one worker. A cheap handle: clone it freely.
 #[derive(Clone)]
-pub(crate) struct MockWorker(Arc<Worker>);
+pub struct MockWorker(Arc<Worker>);
 
 impl MockWorker {
     pub fn new() -> Self {

@@ -1,10 +1,14 @@
 //! `CacheFileSystem`: the read-only view of a cluster, and the file handles
 //! pinned to one version of their object.
 
-use std::{fmt, sync::Arc, time::Duration};
+use std::{
+    fmt,
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
 
 use bytes::Bytes;
-use futures::{future::BoxFuture, stream};
+use futures::{StreamExt, future::BoxFuture, stream};
 use open_common::{
     BlockIdx, ClientConfig, Error, FileVersion, InodeId, MountConfig, MountId, ROOT_INODE_ID,
     Result, UfsCredentials,
@@ -14,7 +18,7 @@ use parking_lot::RwLock;
 use tonic::transport::Channel;
 
 use crate::{
-    BlockStream, DirEntry, ImportStats, InodeAttr, InodeKind, MountInfo,
+    BlockStream, DirEntry, DirPage, ImportStats, InodeAttr, InodeKind, MountInfo,
     data::DataPlane,
     master::MasterClient,
     meta::MetaRouter,
@@ -22,6 +26,7 @@ use crate::{
         self as metastore, GetAttrRequest, ImportRequest, LookupRequest, ReadDirRequest,
         RefreshRequest, meta_service_client::MetaServiceClient,
     },
+    reader::OpenFileReader,
     rpc::{self, Answer, boxed},
     topology::Topology,
 };
@@ -358,39 +363,63 @@ impl CacheFileSystem {
         Ok(attr)
     }
 
-    /// Entries of the directory `dir_id`, every page joined.
+    /// Entries of the directory `dir_id`, every page joined: in name order.
     pub async fn read_dir(&self, dir_id: InodeId) -> Result<Vec<DirEntry>> {
         let mut entries = Vec::new();
         let mut page_token = String::new();
         loop {
-            let response = self
-                .inner
-                .meta(dir_id, |mut client| {
-                    let page_token = page_token.clone();
-                    boxed(async move {
-                        client
-                            .read_dir(ReadDirRequest {
-                                dir_id,
-                                limit: READ_DIR_PAGE,
-                                page_token,
-                            })
-                            .await
-                    })
-                })
+            let page = self
+                .read_dir_page(dir_id, &page_token, READ_DIR_PAGE)
                 .await?;
-            let page = response.next_page_token;
-            entries.extend(
-                response
-                    .entries
-                    .into_iter()
-                    .map(DirEntry::from_wire)
-                    .collect::<Result<Vec<_>>>()?,
-            );
-            if page.is_empty() {
+            entries.extend(page.entries);
+            if page.next_page_token.is_empty() {
                 return Ok(entries);
             }
-            page_token = page;
+            page_token = page.next_page_token;
         }
+    }
+
+    /// One page of the entries of the directory `dir_id`.
+    ///
+    /// Entries come in ascending name order. A page starts with the first
+    /// entry whose name is greater than `page_token` — the `next_page_token`
+    /// of the page before, empty for the first — and holds at most `limit`
+    /// entries, or as many as the MetaStore allows in a page.
+    ///
+    /// Walking a large directory a page at a time, and starting from a name,
+    /// is what keeps a listing of it cheap; see [`Self::read_dir`] for the
+    /// whole of one.
+    pub async fn read_dir_page(
+        &self,
+        dir_id: InodeId,
+        page_token: &str,
+        limit: u32,
+    ) -> Result<DirPage> {
+        let page_token = page_token.to_owned();
+        self.inner
+            .meta(dir_id, move |mut client| {
+                let page_token = page_token.clone();
+                boxed(async move {
+                    client
+                        .read_dir(ReadDirRequest {
+                            dir_id,
+                            limit,
+                            page_token,
+                        })
+                        .await
+                })
+            })
+            .await
+            .and_then(|response| {
+                Ok(DirPage {
+                    entries: response
+                        .entries
+                        .into_iter()
+                        .map(DirEntry::from_wire)
+                        .collect::<Result<Vec<_>>>()?,
+                    next_page_token: response.next_page_token,
+                })
+            })
     }
 
     /// Entries of the directory at `path`.
@@ -405,12 +434,40 @@ impl CacheFileSystem {
     /// Opens the file at `path`, pinned to its current version.
     pub async fn open(&self, path: &str) -> Result<OpenFile> {
         let attr = self.walk(path).await?;
+        self.opened(attr, path)
+    }
+
+    /// Opens a file that is found already: `attr`, as a `lookup`, a `stat` or
+    /// a directory listing handed it back. That saves walking the path to it
+    /// again, segment by segment.
+    ///
+    /// The handle is pinned to the version `attr` reports, as [`Self::open`]
+    /// would pin the file it names.
+    pub fn open_attr(&self, attr: InodeAttr) -> Result<OpenFile> {
+        let name = attr.name.clone();
+        self.opened(attr, &name)
+    }
+
+    /// The Master's clients, for the calls of the other modules.
+    pub(crate) fn master(&self) -> &MasterClient {
+        &self.inner.master
+    }
+
+    /// Opens the file at `path` for `tokio::io` style reading; see
+    /// [`OpenFileReader`].
+    pub async fn open_reader(&self, path: &str) -> Result<OpenFileReader> {
+        Ok(self.open(path).await?.reader())
+    }
+
+    /// The handle for `attr`: `name` is what it goes by in the error when it
+    /// is no file, or a file that cannot be read.
+    fn opened(&self, attr: InodeAttr, name: &str) -> Result<OpenFile> {
         if attr.kind != InodeKind::File {
-            return Err(Error::InvalidArgument(format!("{path} is not a file")));
+            return Err(Error::InvalidArgument(format!("{name} is not a file")));
         }
         if attr.block_size == 0 {
             return Err(Error::Protocol(format!(
-                "{path} has no block size to read by"
+                "{name} has no block size to read by"
             )));
         }
         Ok(OpenFile {
@@ -493,6 +550,11 @@ impl OpenFile {
         self.read_at(0, u64::MAX).await
     }
 
+    /// The file as a reader for `tokio::io`; see [`OpenFileReader`].
+    pub fn reader(&self) -> OpenFileReader {
+        OpenFileReader::new(self.clone())
+    }
+
     /// Streams up to `len` bytes starting at `offset`, one piece per block.
     /// A block is only read once the consumer asks for its piece.
     ///
@@ -500,22 +562,77 @@ impl OpenFile {
     /// out, a stale answer starts the range over on the refreshed version.
     /// Once a piece did reach the consumer the version is settled. A later
     /// block answering stale then ends the stream with [`Error::StaleVersion`]
-    /// right there: bytes of two versions are never handed out as one file.
+    /// right there, and nothing comes after that error, however often the
+    /// consumer asks on: bytes of two versions are never handed out as one
+    /// file.
     ///
     /// A start-over moves the stream to a newer version than
     /// [`OpenFile::attr`] reports, cut at that version's end. A caller that
     /// describes the bytes it hands out, by size or ETag, cannot take that
-    /// description from the handle's attributes.
+    /// description from the handle's attributes: [`OpenFile::stream`] gives it.
     pub fn read_stream(&self, offset: u64, len: u64) -> BlockStream {
-        Box::pin(stream::unfold(
-            Some(Cursor::new(self, offset, len)),
-            |cursor| async move {
-                // `None` follows a failed piece: nothing comes after an error.
+        self.shared(Cursor::new(self, offset, len)).1
+    }
+
+    /// Streams up to `len` bytes starting at `offset`, one piece per block
+    /// like [`OpenFile::read_stream`], and says which version it settled on.
+    ///
+    /// This returns once the first piece is in, as `None` when the range holds
+    /// nothing; the stream yields the pieces after it. The one start-over a
+    /// stream may make happened by then, if it made one: the attributes
+    /// returned describe the version every piece belongs to. They may be a
+    /// newer version's than [`OpenFile::attr`] reports, with another size.
+    ///
+    /// Nothing of the range is left on that version, an empty file, or a range
+    /// past its end: the first piece is `None` then, and the stream is empty.
+    /// No worker was asked then, so the attributes are still the pinned ones.
+    pub async fn stream(
+        &self,
+        offset: u64,
+        len: u64,
+    ) -> Result<(InodeAttr, Option<Bytes>, BlockStream)> {
+        let (settled, mut rest) = self.shared(Cursor::new(self, offset, len));
+        // The first piece may still start the stream over, so it is read
+        // here: whatever goes wrong with it fails this call.
+        let first = rest.next().await.transpose()?;
+        let version = settled.get().cloned().unwrap_or_else(|| self.attr.clone());
+        Ok((version, first, rest))
+    }
+
+    /// A stream of a read whose version is settled already, on a later range
+    /// of it: a stale answer fails it, as the stream of the first range would
+    /// fail once a piece is out.
+    pub(crate) fn settled_stream(&self, offset: u64, len: u64) -> BlockStream {
+        let mut cursor = Cursor::new(self, offset, len);
+        cursor.refreshed = true;
+        self.shared(cursor).1
+    }
+
+    /// The stream of `cursor`, and the cell the version it settles on lands in.
+    fn shared(&self, cursor: Cursor) -> (Arc<OnceLock<InodeAttr>>, BlockStream) {
+        let settled = cursor.settled.clone();
+        // Fused: asked on after its end, the stream keeps answering that.
+        let pieces = Box::pin(
+            stream::unfold(Some(cursor), |cursor| async move {
                 let mut cursor = cursor?;
-                let piece = cursor.next_piece().await?;
-                Some((piece, Some(cursor)))
-            },
-        ))
+                match cursor.next_piece().await? {
+                    Ok(piece) => Some((Ok(piece), Some(cursor))),
+                    // Nothing follows a failed piece.
+                    Err(error) => Some((Err(error), None)),
+                }
+            })
+            .fuse(),
+        );
+        (settled, pieces)
+    }
+
+    /// This file's handle, pinned to `attr` instead: a handle of the same
+    /// cluster, for another version of the file.
+    pub(crate) fn on_version(&self, attr: InodeAttr) -> Self {
+        Self {
+            fs: self.fs.clone(),
+            attr,
+        }
     }
 }
 
@@ -531,6 +648,9 @@ struct Cursor {
     yielded: bool,
     /// Whether the stream already started over on a refreshed version.
     refreshed: bool,
+    /// The version the stream settled on, once it cannot change any more:
+    /// after a start-over, or with the first piece out.
+    settled: Arc<OnceLock<InodeAttr>>,
 }
 
 impl Cursor {
@@ -543,6 +663,7 @@ impl Cursor {
             spans: BlockSpans::new(file.attr.size, file.attr.block_size, offset, len),
             yielded: false,
             refreshed: false,
+            settled: Arc::new(OnceLock::new()),
         }
     }
 
@@ -552,6 +673,9 @@ impl Cursor {
             let span = self.spans.next()?;
             match self.fs.inner.read_block(&self.file, span).await {
                 Ok(piece) => {
+                    if !self.yielded {
+                        let _ = self.settled.set(self.file.clone());
+                    }
                     self.yielded = true;
                     return Some(Ok(piece));
                 }
@@ -582,6 +706,8 @@ impl Cursor {
         self.spans = BlockSpans::new(file.size, file.block_size, self.offset, self.len);
         self.file = file;
         self.refreshed = true;
+        // No second start-over follows: this is the version, whatever comes out.
+        let _ = self.settled.set(self.file.clone());
     }
 }
 

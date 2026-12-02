@@ -13,7 +13,9 @@ mod config;
 #[cfg(any(
     feature = "role-master",
     feature = "role-metastore",
-    feature = "role-worker"
+    feature = "role-worker",
+    feature = "role-fuse",
+    feature = "role-s3-gateway"
 ))]
 mod server;
 
@@ -48,6 +50,10 @@ async fn run(command: cli::Command) -> anyhow::Result<()> {
             feature = "role-worker"
         ))]
         cli::Command::AllInOne(args) => server::all_in_one(args).await,
+        #[cfg(feature = "role-fuse")]
+        cli::Command::Fuse(args) => server::fuse(args).await,
+        #[cfg(feature = "role-s3-gateway")]
+        cli::Command::S3Gateway(args) => server::s3_gateway(args).await,
         #[cfg(feature = "role-client")]
         cli::Command::Mount(args) => client::mount(args).await,
         #[cfg(feature = "role-client")]
@@ -60,6 +66,12 @@ async fn run(command: cli::Command) -> anyhow::Result<()> {
         cli::Command::Stat(args) => client::stat(args).await,
         #[cfg(feature = "role-client")]
         cli::Command::Cat(args) => client::cat(args).await,
+        #[cfg(feature = "role-client")]
+        cli::Command::Job(args) => client::job(args).await,
+        #[cfg(feature = "role-client")]
+        cli::Command::Load(args) => client::submit(&args.cluster.master, args.spec()).await,
+        #[cfg(feature = "role-client")]
+        cli::Command::Free(args) => client::submit(&args.cluster.master, args.spec()).await,
     }
 }
 

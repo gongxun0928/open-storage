@@ -18,20 +18,32 @@
 //!   piece is out it recovers the same way. After it, a stale answer ends the
 //!   stream with [`open_common::Error::StaleVersion`]: the consumer keeps a
 //!   prefix of one version and an error, never a splice of two.
+//!   [`OpenFile::stream`] does the same, and says which version it settled on:
+//!   that is what a caller needs that describes the bytes it hands out.
+//! * [`OpenFileReader`] reads the way `tokio::io` does, and keeps to the
+//!   version its first read settled on for its whole life.
 //!
 //! An empty file, or a range at or past the end of a file, is answered without
 //! contacting any worker.
+//!
+//! # Jobs
+//!
+//! [`CacheFileSystem::submit_job`], [`CacheFileSystem::get_job_status`] and
+//! [`CacheFileSystem::cancel_job`] hand background work to the Master: bring
+//! the blocks of a dataset in, drop them, or spread them to replicas.
 
 mod data;
 mod fs;
+mod job;
 mod master;
 mod meta;
+mod reader;
 mod rpc;
 mod topology;
 mod types;
 
-#[cfg(test)]
-mod mock;
+#[cfg(any(test, feature = "mock"))]
+pub mod mock;
 #[cfg(test)]
 mod tests;
 
@@ -42,8 +54,12 @@ pub use fs::{CacheFileSystem, OpenFile};
 // Polling that stream takes these two. Re-exported, so that a caller needs no
 // dependency on `futures` of its own.
 pub use futures::{Stream, StreamExt};
+pub use reader::OpenFileReader;
 pub use topology::{MetaRoute, SlotTable, Topology, WorkerInfo};
-pub use types::{DirEntry, ImportStats, InodeAttr, InodeKind, MountInfo};
+pub use types::{
+    DirEntry, DirPage, ImportStats, InodeAttr, InodeKind, JobInfo, JobKind, JobProgress, JobSpec,
+    JobState, MountInfo,
+};
 
 /// What [`OpenFile::read_stream`] returns: one piece per block.
 pub type BlockStream = futures::stream::BoxStream<'static, open_common::Result<Bytes>>;
