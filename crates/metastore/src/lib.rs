@@ -138,7 +138,8 @@ pub async fn start_with_options(
         let res = tonic::transport::Server::builder()
             .add_service(MetaServiceServer::new(svc))
             .serve_with_incoming_shutdown(
-                tokio_stream::wrappers::TcpListenerStream::new(listener),
+                tonic::transport::server::TcpIncoming::from_listener(listener, true, None)
+                    .expect("pre-bound TCP listener"),
                 async {
                     let _ = rx.await;
                 },

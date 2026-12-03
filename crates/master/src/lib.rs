@@ -76,7 +76,8 @@ pub async fn start(config: MasterConfig) -> Result<MasterHandle> {
             .add_service(ClusterServiceServer::new(svc.clone()))
             .add_service(JobServiceServer::new(svc))
             .serve_with_incoming_shutdown(
-                tokio_stream::wrappers::TcpListenerStream::new(listener),
+                tonic::transport::server::TcpIncoming::from_listener(listener, true, None)
+                    .expect("pre-bound TCP listener"),
                 async {
                     let _ = rx.await;
                 },
