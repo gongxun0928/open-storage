@@ -21,6 +21,11 @@ impl Service {
     }
 
     pub(crate) async fn mount_root(&self, m: &MountInfo) -> Result<Inode, Status> {
+        if let Some(root) = self.child(ROOT_INODE_ID, &m.name).map_err(status)?
+            && root.mount == m.mount_id
+        {
+            return Ok(root);
+        }
         let _guard = self.lock(m.mount_id, "").lock().await;
         if let Some(root) = self.child(ROOT_INODE_ID, &m.name).map_err(status)?
             && root.mount == m.mount_id
@@ -126,6 +131,17 @@ impl Service {
             return Ok(());
         }
         let prefix = self.child_prefix(dir).map_err(status)?;
+        let key = crate::tree::listed_key(dir.mount, prefix.trim_end_matches('/'));
+        if self
+            .db
+            .0
+            .lock()
+            .get(&key)
+            .map_err(crate::service::internal)?
+            .is_some()
+        {
+            return Ok(());
+        }
         let mut token = None;
         let mut previous = String::new();
         loop {

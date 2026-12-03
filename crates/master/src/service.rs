@@ -127,19 +127,26 @@ impl mount_service_server::MountService for Service {
         let Reply::Mount(m) = self.write(Command::Create(r.name, c)).await? else {
             unreachable!()
         };
+        tokio::time::sleep(open_proto::rpc::MOUNT_LEASE).await;
         Ok(Response::new(m.into()))
     }
     async fn delete_mount(&self, r: Request<DeleteMountRequest>) -> Rpc<DeleteMountResponse> {
         self.write(Command::Remove(r.into_inner().mount_id)).await?;
+        tokio::time::sleep(open_proto::rpc::MOUNT_LEASE).await;
         Ok(Response::new(DeleteMountResponse {}))
     }
     async fn list_mounts(&self, _: Request<ListMountsRequest>) -> Rpc<ListMountsResponse> {
         self.read().await?;
-        Ok(Response::new(ListMountsResponse {
+        let mut response = Response::new(ListMountsResponse {
             mounts: self
                 .store
                 .inspect(|_, s| s.mounts.values().cloned().map(Into::into).collect()),
-        }))
+        });
+        response.metadata_mut().insert(
+            open_proto::rpc::MOUNT_LEASE_HEADER,
+            tonic::metadata::MetadataValue::from_static("1"),
+        );
+        Ok(response)
     }
     async fn update_mount_credentials(
         &self,
@@ -152,6 +159,7 @@ impl mount_service_server::MountService for Service {
         else {
             unreachable!()
         };
+        tokio::time::sleep(open_proto::rpc::MOUNT_LEASE).await;
         Ok(Response::new(m.into()))
     }
 }

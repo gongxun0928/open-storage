@@ -43,6 +43,7 @@ async fn write<T: Serialize>(s: &mut TcpStream, value: &T) -> io::Result<()> {
     s.write_all(&bytes).await
 }
 async fn dispatch(mut s: TcpStream, node: RaftNode) -> io::Result<()> {
+    s.set_nodelay(true)?;
     match read(&mut s).await? {
         Rpc::Append(r) => {
             write(
@@ -80,6 +81,7 @@ impl Peer {
     {
         tokio::time::timeout(opt.hard_ttl(), async {
             let mut s = TcpStream::connect(&self.0).await?;
+            s.set_nodelay(true)?;
             write(&mut s, &r).await?;
             read(&mut s).await
         })

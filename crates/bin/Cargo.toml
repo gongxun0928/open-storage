@@ -38,3 +38,6 @@ open-worker = { workspace = true, optional = true }
 open-client = { workspace = true, optional = true }
 open-fuse = { workspace = true, optional = true }
 open-s3-gateway = { workspace = true, optional = true }
+
+[dev-dependencies]
+tempfile.workspace = true

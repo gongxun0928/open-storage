@@ -514,6 +514,7 @@ impl JobService for RegistryServer {
 
 #[derive(Default)]
 struct Tree {
+    supports_stat_path: bool,
     inodes: BTreeMap<InodeId, metastore::InodeAttr>,
     /// Children of every directory, in name order.
     children: BTreeMap<InodeId, Vec<InodeId>>,
@@ -568,6 +569,11 @@ impl MockMetaStore {
             ..Tree::default()
         };
         Self(Arc::new(Mutex::new(tree)))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn enable_stat_path(&self) {
+        self.0.lock().supports_stat_path = true;
     }
 
     /// Makes every call wait this long before answering: a slow shard.
@@ -708,6 +714,31 @@ impl ShardServer {
 
 #[async_trait]
 impl MetaService for ShardServer {
+    async fn stat_path(
+        &self,
+        request: Request<metastore::StatPathRequest>,
+    ) -> std::result::Result<Response<metastore::InodeAttr>, Status> {
+        let path = request.into_inner().path;
+        let mut tree = self.0.lock();
+        if !tree.supports_stat_path {
+            return Err(Status::unimplemented("legacy peer"));
+        }
+        tree.calls.push(format!("stat_path {path}"));
+        let mut id = ROOT_INODE_ID;
+        for name in path.split('/').filter(|name| !name.is_empty()) {
+            id = *tree
+                .children
+                .get(&id)
+                .and_then(|children| {
+                    children
+                        .iter()
+                        .find(|child| tree.inodes[child].name == name)
+                })
+                .ok_or_else(|| Status::not_found("missing child"))?;
+        }
+        Ok(Response::new(tree.inodes[&id].clone()))
+    }
+
     async fn lookup(
         &self,
         request: Request<metastore::LookupRequest>,

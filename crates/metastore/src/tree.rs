@@ -51,7 +51,7 @@ impl From<Inode> for InodeAttr {
         }
     }
 }
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Object {
     pub etag: String,
     pub size: u64,
@@ -66,22 +66,29 @@ impl From<open_ufs::ObjectMeta> for Object {
         }
     }
 }
+#[derive(Clone, Serialize, Deserialize)]
+pub struct ImportEntry {
+    pub mount: u32,
+    pub rev: u64,
+    pub name: String,
+    pub block: u32,
+    pub path: String,
+    pub expected: u64,
+    pub object: Option<Object>,
+}
 #[derive(Serialize, Deserialize)]
 pub enum Command {
-    Import {
-        mount: u32,
-        rev: u64,
-        name: String,
-        block: u32,
-        path: String,
-        expected: u64,
-        object: Option<Object>,
-    },
+    Import(ImportEntry),
     Refresh {
         id: u64,
         expected: u64,
         rev: u64,
         object: Object,
+    },
+    ImportBatch(Vec<ImportEntry>),
+    Listed {
+        mount: u32,
+        paths: Vec<String>,
     },
 }
 #[derive(Serialize, Deserialize)]
@@ -99,8 +106,38 @@ fn update(n: &mut Inode, o: Object, rev: u64) {
     n.size = o.size;
     n.rev = rev.max(n.rev)
 }
+pub fn listed_key(mount: u32, path: &str) -> Vec<u8> {
+    [b"listed".as_slice(), &mount.to_be_bytes(), path.as_bytes()].concat()
+}
+fn staged<T: serde::de::DeserializeOwned>(
+    db: &dyn MetaBackendStore,
+    batch: &Records,
+    key: &[u8],
+) -> io::Result<Option<T>> {
+    match batch.get(key) {
+        Some(v) => decode(v).map(Some),
+        None => fetch(db, key),
+    }
+}
 pub fn apply(db: &dyn MetaBackendStore, batch: &mut Records, cmd: Command) -> io::Result<Outcome> {
     match cmd {
+        Command::Listed { mount, paths } => {
+            for path in paths {
+                batch.insert(listed_key(mount, &path), Vec::new());
+            }
+            Ok(Ok(Reply::Imported(0)))
+        }
+        Command::ImportBatch(commands) => {
+            let mut dirs = 0;
+            for command in commands {
+                match apply(db, batch, Command::Import(command))? {
+                    Ok(Reply::Imported(n)) => dirs += n,
+                    Ok(_) => return Ok(Err("invalid import batch".into())),
+                    Err(e) => return Ok(Err(e)),
+                }
+            }
+            Ok(Ok(Reply::Imported(dirs)))
+        }
         Command::Refresh {
             id,
             expected,
@@ -116,7 +153,7 @@ pub fn apply(db: &dyn MetaBackendStore, batch: &mut Records, cmd: Command) -> io
             }
             Ok(Ok(Reply::Attr(n)))
         }
-        Command::Import {
+        Command::Import(ImportEntry {
             mount,
             rev,
             name,
@@ -124,10 +161,10 @@ pub fn apply(db: &dyn MetaBackendStore, batch: &mut Records, cmd: Command) -> io
             path,
             expected,
             mut object,
-        } => {
+        }) => {
             let mut parent = ROOT_INODE_ID;
-            let mut next =
-                fetch::<u64>(db, b"next")?.ok_or_else(|| io::Error::other("missing allocator"))?;
+            let mut next = staged::<u64>(db, batch, b"next")?
+                .ok_or_else(|| io::Error::other("missing allocator"))?;
             let mut dirs = 0;
             let mut components = std::iter::once(name.as_str())
                 .chain(path.split('/').filter(|v| !v.is_empty()))
@@ -135,8 +172,8 @@ pub fn apply(db: &dyn MetaBackendStore, batch: &mut Records, cmd: Command) -> io
             while let Some(component) = components.next() {
                 let file = components.peek().is_none() && object.is_some();
                 let key = child_key(parent, component);
-                let existing = if let Some(id) = fetch::<u64>(db, &key)? {
-                    let n = fetch::<Inode>(db, &inode_key(id))?
+                let existing = if let Some(id) = staged::<u64>(db, batch, &key)? {
+                    let n = staged::<Inode>(db, batch, &inode_key(id))?
                         .ok_or_else(|| io::Error::other("dangling directory entry"))?;
                     // A deleted mount name may be rebound to a newer id. A delayed
                     // command from the old mount must never reclaim it.

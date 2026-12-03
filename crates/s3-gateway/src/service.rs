@@ -56,18 +56,25 @@ impl Gateway {
     /// A key names one entry after the other. An empty name names nothing,
     /// and a file has nothing below it, so a key that runs into either is the
     /// key of no object.
-    async fn object(&self, bucket: &InodeAttr, key: &str) -> S3Result<OpenFile> {
-        let mut attr = bucket.clone();
-        for name in key.split('/') {
-            if name.is_empty() || attr.kind != InodeKind::Directory {
+    async fn object(&self, bucket: &str, key: &str) -> S3Result<OpenFile> {
+        if bucket.contains('/') || bucket.is_empty() {
+            return Err(s3_error!(NoSuchBucket));
+        }
+        if key.split('/').any(str::is_empty) {
+            self.bucket(bucket).await?;
+            return Err(s3_error!(NoSuchKey));
+        }
+        let attr = match self.fs.stat(&format!("{bucket}/{key}")).await {
+            Ok(attr) => attr,
+            Err(Error::NotFound(_)) => {
+                self.bucket(bucket).await?;
                 return Err(s3_error!(NoSuchKey));
             }
-            attr = match self.fs.lookup(attr.inode_id, name).await {
-                Ok(attr) => attr,
-                Err(Error::NotFound(_)) => return Err(s3_error!(NoSuchKey)),
-                Err(error) => return Err(internal(error)),
-            };
-        }
+            Err(Error::InvalidArgument(message)) if message.ends_with(" is not a directory") => {
+                return Err(s3_error!(NoSuchKey));
+            }
+            Err(e) => return Err(internal(e)),
+        };
         if attr.kind != InodeKind::File {
             return Err(s3_error!(NoSuchKey));
         }
@@ -231,8 +238,7 @@ impl S3 for Gateway {
             if_none_match,
             ..
         } = req.input;
-        let dir = self.bucket(&bucket).await?;
-        let file = self.object(&dir, &key).await?;
+        let file = self.object(&bucket, &key).await?;
         let attr = file.attr();
         check_conditions(if_match, if_none_match, &attr.etag)?;
         let output = HeadObjectOutput {
@@ -266,8 +272,7 @@ impl S3 for Gateway {
             range,
             ..
         } = req.input;
-        let dir = self.bucket(&bucket).await?;
-        let file = self.object(&dir, &key).await?;
+        let file = self.object(&bucket, &key).await?;
         let pinned = file.attr();
         check_conditions(if_match.clone(), if_none_match.clone(), &pinned.etag)?;
         // What the range asks for. How much of it there is, is the version's

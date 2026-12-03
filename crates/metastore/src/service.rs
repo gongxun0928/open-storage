@@ -49,7 +49,9 @@ pub(crate) fn internal(e: impl std::fmt::Display) -> Status {
 type Rpc<T> = Result<Response<T>, Status>;
 #[derive(Default)]
 pub struct Cache {
+    mount_expiry: Option<std::time::Instant>,
     mounts: HashMap<u32, master::MountInfo>,
+    mount_names: HashMap<String, u32>,
     pub(crate) missing: HashMap<(u32, String), std::time::Instant>,
     pub(crate) listed: HashMap<u64, std::time::Instant>,
     pub(crate) swept: Option<std::time::Instant>,
@@ -58,10 +60,11 @@ pub struct Cache {
 pub struct Service {
     pub db: Store,
     pub node: RaftNode,
-    pub masters: Vec<MountServiceClient<Channel>>,
+    pub masters: Vec<Channel>,
     pub master_idx: std::sync::atomic::AtomicUsize,
     pub factory: UfsFactory,
     pub cache: Mutex<Cache>,
+    pub mount_refresh: Mutex<()>,
     pub peers: std::collections::BTreeMap<u64, Channel>,
     pub negative_ttl: std::time::Duration,
     pub listing_ttl: std::time::Duration,
@@ -70,19 +73,43 @@ pub struct Service {
 }
 impl Service {
     pub(crate) async fn sync_mounts(&self) -> Result<tokio::sync::MutexGuard<'_, Cache>, Status> {
+        let cache = self.cache.lock().await;
+        if cache
+            .mount_expiry
+            .is_some_and(|t| t > std::time::Instant::now())
+        {
+            return Ok(cache);
+        }
+        drop(cache);
+        let _refresh = self.mount_refresh.lock().await;
+        let cache = self.cache.lock().await;
+        if cache
+            .mount_expiry
+            .is_some_and(|t| t > std::time::Instant::now())
+        {
+            return Ok(cache);
+        }
+        drop(cache);
+        let mut expiry = None;
         let start = self.master_idx.load(std::sync::atomic::Ordering::Relaxed) % self.masters.len();
         let mut last_err = Status::unavailable("no master endpoints");
         let mut fetched = None;
         for step in 0..self.masters.len() {
             let idx = (start + step) % self.masters.len();
-            match self.masters[idx]
-                .clone()
+            let sent = std::time::Instant::now();
+            match MountServiceClient::new(self.masters[idx].clone())
                 .list_mounts(master::ListMountsRequest {})
                 .await
             {
                 Ok(resp) => {
                     self.master_idx
                         .store(idx, std::sync::atomic::Ordering::Relaxed);
+                    if resp
+                        .metadata()
+                        .contains_key(open_proto::rpc::MOUNT_LEASE_HEADER)
+                    {
+                        expiry = Some(sent + open_proto::rpc::MOUNT_LEASE);
+                    }
                     fetched = Some(resp.into_inner().mounts);
                     break;
                 }
@@ -95,10 +122,29 @@ impl Service {
             .map(|m| (m.mount_id, m))
             .collect();
         let mut c = self.cache.lock().await;
-        let old = std::mem::replace(&mut c.mounts, mounts.clone());
-        c.stores
-            .retain(|id, _| mounts.get(id).is_some_and(|m| old.get(id) == Some(m)));
+        c.mount_expiry = expiry;
+        let Cache {
+            stores,
+            mounts: old,
+            mount_names,
+            ..
+        } = &mut *c;
+        stores.retain(|id, _| mounts.get(id).is_some_and(|m| old.get(id) == Some(m)));
+        *mount_names = mounts
+            .values()
+            .map(|m| (m.name.clone(), m.mount_id))
+            .collect();
+        *old = mounts;
         Ok(c)
+    }
+    async fn named_mount(&self, name: &str) -> Result<master::MountInfo, Status> {
+        let cache = self.sync_mounts().await?;
+        cache
+            .mount_names
+            .get(name)
+            .and_then(|id| cache.mounts.get(id))
+            .cloned()
+            .ok_or_else(|| Status::not_found("mount missing"))
     }
     async fn registry(&self, id: u32) -> Result<tokio::sync::MutexGuard<'_, Cache>, Status> {
         let c = self.sync_mounts().await?;
@@ -127,6 +173,60 @@ impl Service {
         let mut h = DefaultHasher::new();
         (id, path).hash(&mut h);
         &self.locks[h.finish() as usize % self.locks.len()]
+    }
+    /// Once a path leaves the root shard, use the authoritative topology to
+    /// route each remaining Lookup by its parent, just as legacy clients do.
+    async fn walk_shards<'a>(
+        &self,
+        mut parent: InodeAttr,
+        parts: impl Iterator<Item = &'a str> + Send,
+    ) -> Rpc<InodeAttr> {
+        let mut routes = None;
+        let mut last = Status::unavailable("no master endpoints");
+        let start = self.master_idx.load(std::sync::atomic::Ordering::Relaxed);
+        for step in 0..self.masters.len() {
+            let channel = self.masters[(start + step) % self.masters.len()].clone();
+            let mut master = master::cluster_service_client::ClusterServiceClient::new(channel);
+            match master.get_topology(master::GetTopologyRequest {}).await {
+                Ok(response) => {
+                    routes = Some(response.into_inner().meta_routes);
+                    break;
+                }
+                Err(e) => last = e,
+            }
+        }
+        let routes = routes.ok_or(last)?;
+        let mut clients = HashMap::new();
+        for name in parts {
+            if parent.kind != InodeType::Directory as i32 {
+                return Err(Status::invalid_argument(format!(
+                    "{} is not a directory",
+                    parent.name
+                )));
+            }
+            let route = routes
+                .iter()
+                .find(|r| (r.inode_id_start..=r.inode_id_end).contains(&parent.inode_id))
+                .ok_or_else(|| Status::unavailable("no shard for parent"))?;
+            let client = match clients.entry(&route.address) {
+                std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    let channel = tonic::transport::Endpoint::from_shared(route.address.clone())
+                        .map_err(internal)?
+                        .timeout(std::time::Duration::from_secs(5))
+                        .connect_lazy();
+                    e.insert(meta_service_client::MetaServiceClient::new(channel))
+                }
+            };
+            parent = client
+                .lookup(LookupRequest {
+                    parent_id: parent.inode_id,
+                    name: name.to_owned(),
+                })
+                .await?
+                .into_inner();
+        }
+        Ok(Response::new(parent))
     }
     async fn read(&self) -> Result<(), Status> {
         self.node
@@ -188,28 +288,63 @@ impl Service {
     ) -> Result<u64, Status> {
         let _guard = self.lock(m.mount_id, path).lock().await;
         self.read().await?;
-        let expected = {
-            let db = self.db.0.lock();
-            let mut id = Some(ROOT_INODE_ID);
-            for name in
-                std::iter::once(m.name.as_str()).chain(path.split('/').filter(|s| !s.is_empty()))
-            {
-                let Some(parent) = id else { break };
-                id = fetch(db.as_ref(), &child_key(parent, name)).map_err(internal)?;
-            }
-            id.map(|id| fetch::<Inode>(db.as_ref(), &inode_key(id)))
-                .transpose()
-                .map_err(internal)?
-                .flatten()
-                .filter(|n| n.mount == m.mount_id)
-                .map_or(0, |n| n.version)
-        };
+        let expected = self.expected(m, path).map_err(internal)?;
         let object = if file {
             Some(u.stat(path).await.map_err(status)?.into())
         } else {
             None
         };
         self.persist(m, path, expected, object).await
+    }
+
+    async fn flush_import(
+        &self,
+        mount: &master::MountInfo,
+        store: &dyn ObjectStore,
+        batch: &mut Vec<ImportEntry>,
+    ) -> Result<u64, Status> {
+        if batch.is_empty() {
+            return Ok(0);
+        }
+        match self.write(Command::ImportBatch(batch.clone())).await {
+            Ok(Reply::Imported(dirs)) => {
+                batch.clear();
+                Ok(dirs)
+            }
+            Ok(_) => unreachable!(),
+            // The state machine rolls back the whole batch on a conflict. Replay
+            // in listing order under the original per-path lock and CAS rules.
+            Err(error) if error.code() == tonic::Code::FailedPrecondition => {
+                let mut dirs = 0;
+                for entry in batch.drain(..) {
+                    dirs += self
+                        .import_path(mount, store, &entry.path, entry.object.is_some())
+                        .await?;
+                }
+                Ok(dirs)
+            }
+            Err(error) => {
+                batch.clear();
+                Err(error)
+            }
+        }
+    }
+    fn expected(&self, m: &master::MountInfo, path: &str) -> std::io::Result<u64> {
+        Ok({
+            let db = self.db.0.lock();
+            let mut id = Some(ROOT_INODE_ID);
+            for name in
+                std::iter::once(m.name.as_str()).chain(path.split('/').filter(|s| !s.is_empty()))
+            {
+                let Some(parent) = id else { break };
+                id = fetch(db.as_ref(), &child_key(parent, name))?;
+            }
+            id.map(|id| fetch::<Inode>(db.as_ref(), &inode_key(id)))
+                .transpose()?
+                .flatten()
+                .filter(|n| n.mount == m.mount_id)
+                .map_or(0, |n| n.version)
+        })
     }
 
     pub(crate) async fn persist(
@@ -220,7 +355,7 @@ impl Service {
         object: Option<Object>,
     ) -> Result<u64, Status> {
         let Reply::Imported(dirs) = self
-            .write(Command::Import {
+            .write(Command::Import(ImportEntry {
                 mount: m.mount_id,
                 rev: m.mount_rev,
                 name: m.name.clone(),
@@ -228,7 +363,7 @@ impl Service {
                 path: path.into(),
                 expected,
                 object,
-            })
+            }))
             .await?
         else {
             unreachable!()
@@ -244,6 +379,51 @@ pub(crate) fn valid(path: &str) -> bool {
 }
 #[tonic::async_trait]
 impl meta_service_server::MetaService for Service {
+    async fn stat_path(&self, mut r: Request<StatPathRequest>) -> Rpc<InodeAttr> {
+        if let Some(mut client) = self.read_target(&mut r).await? {
+            return client.stat_path(r).await;
+        }
+        let request = r.into_inner();
+        let mut parts = request.path.split('/').filter(|s| !s.is_empty());
+        let Some(name) = parts.next() else {
+            return Ok(Response::new(
+                self.inode(ROOT_INODE_ID).map_err(status)?.into(),
+            ));
+        };
+        if !valid(name) {
+            return Err(Status::invalid_argument("invalid entry name"));
+        }
+        let m = self.named_mount(name).await?;
+        let mut n = self.mount_root(&m).await?;
+        while let Some(name) = parts.next() {
+            if request.root_shard_end != 0 && n.id > request.root_shard_end {
+                return self
+                    .walk_shards(n.into(), std::iter::once(name).chain(parts))
+                    .await;
+            }
+            if n.version != 0 {
+                return Err(Status::invalid_argument(format!(
+                    "{} is not a directory",
+                    n.name
+                )));
+            }
+            if !valid(name) {
+                return Err(Status::invalid_argument("invalid entry name"));
+            }
+            n = match self.child(n.id, name).map_err(status)? {
+                Some(child) => child,
+                None => {
+                    let path = self.child_prefix(&n).map_err(status)? + name;
+                    let (_, store) = self.mount(m.mount_id).await?;
+                    self.discover(&m, store.as_ref(), n.id, name, &path, None)
+                        .await?
+                }
+            };
+        }
+        let mut attr: InodeAttr = n.into();
+        attr.mount_rev = m.mount_rev;
+        Ok(Response::new(attr))
+    }
     async fn get_attr(&self, mut r: Request<GetAttrRequest>) -> Rpc<InodeAttr> {
         if let Some(mut client) = self.read_target(&mut r).await? {
             return client.get_attr(r).await;
@@ -262,14 +442,7 @@ impl meta_service_server::MetaService for Service {
             return Err(Status::invalid_argument("invalid entry name"));
         }
         let n = if r.parent_id == ROOT_INODE_ID {
-            let m = self
-                .sync_mounts()
-                .await?
-                .mounts
-                .values()
-                .find(|m| m.name == r.name)
-                .cloned()
-                .ok_or_else(|| Status::not_found("mount missing"))?;
+            let m = self.named_mount(&r.name).await?;
             self.mount_root(&m).await?
         } else if let Some(n) = self.child(r.parent_id, &r.name).map_err(status)? {
             n
@@ -387,6 +560,7 @@ impl meta_service_server::MetaService for Service {
             format!("{path}/")
         };
         let mut token = None;
+        let mut listed_dirs = std::collections::BTreeSet::from([path.to_owned()]);
         let mut files = 0;
         let mut dirs = 0;
         loop {
@@ -400,34 +574,84 @@ impl meta_service_server::MetaService for Service {
                 }
                 dirs += self.import_path(&m, u.as_ref(), path, false).await?;
             }
-            for entry in page.entries {
-                let rel = entry
-                    .path
-                    .strip_prefix(&prefix)
-                    .ok_or_else(|| Status::internal("invalid listing prefix"))?;
-                if rel.is_empty() {
-                    continue;
+            let mut batch = Vec::with_capacity(256);
+            let prepared: Result<(), Status> = async {
+                for entry in page.entries {
+                    let rel = entry
+                        .path
+                        .strip_prefix(&prefix)
+                        .ok_or_else(|| Status::internal("invalid listing prefix"))?;
+                    if rel.is_empty() {
+                        continue;
+                    }
+                    let key = entry.path.trim_end_matches('/');
+                    if !valid(key) {
+                        return Err(Status::failed_precondition("invalid object name"));
+                    }
+                    let (path, file) = match (!r.recursive, rel.split_once('/')) {
+                        (true, Some((first, _))) => (format!("{prefix}{first}"), false),
+                        _ => (key.to_owned(), !entry.path.ends_with('/')),
+                    };
+                    if r.recursive {
+                        let mut parent = if file {
+                            path.rsplit_once('/').map(|(p, _)| p)
+                        } else {
+                            Some(path.as_str())
+                        };
+                        while let Some(dir) = parent {
+                            if !listed_dirs.insert(dir.to_owned()) {
+                                break;
+                            }
+                            parent = dir.rsplit_once('/').map(|(p, _)| p);
+                        }
+                    }
+                    let expected = self.expected(&m, &path).map_err(internal)?;
+                    let object = if !file {
+                        None
+                    } else if expected == 0 && entry.etag.is_some() {
+                        Some(Object {
+                            etag: entry.etag.unwrap(),
+                            size: entry.size,
+                            mtime: entry.mtime_ms.unwrap_or_default(),
+                        })
+                    } else {
+                        Some(u.stat(&path).await.map_err(status)?.into())
+                    };
+                    batch.push(ImportEntry {
+                        mount: m.mount_id,
+                        rev: m.mount_rev,
+                        name: m.name.clone(),
+                        block: m.block_size,
+                        path,
+                        expected,
+                        object,
+                    });
+                    files += u64::from(file);
+                    if batch.len() == 256 {
+                        dirs += self.flush_import(&m, u.as_ref(), &mut batch).await?;
+                    }
                 }
-                let key = entry.path.trim_end_matches('/');
-                if !valid(key) {
-                    return Err(Status::failed_precondition("invalid object name"));
-                }
-                if !r.recursive
-                    && let Some((first, _)) = rel.split_once('/')
-                {
-                    dirs += self
-                        .import_path(&m, u.as_ref(), &format!("{prefix}{first}"), false)
-                        .await?;
-                    continue;
-                }
-                let file = !entry.path.ends_with('/');
-                dirs += self.import_path(&m, u.as_ref(), key, file).await?;
-                files += u64::from(file);
+                Ok(())
             }
+            .await;
+            dirs += self.flush_import(&m, u.as_ref(), &mut batch).await?;
+            prepared?;
             token = page.next_token;
             if token.is_none() {
                 break;
             }
+        }
+        let mut dirs_iter = listed_dirs.into_iter();
+        loop {
+            let paths: Vec<_> = dirs_iter.by_ref().take(256).collect();
+            if paths.is_empty() {
+                break;
+            }
+            self.write(Command::Listed {
+                mount: m.mount_id,
+                paths,
+            })
+            .await?;
         }
         Ok(Response::new(ImportResponse {
             imported_files: files,
