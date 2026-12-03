@@ -9,14 +9,17 @@ use open_proto::rpc::pb::{
 };
 use std::sync::Arc;
 use tonic::{Request, Response, Status};
-struct Registry;
+#[derive(Default)]
+struct Registry {
+    deleted: std::sync::atomic::AtomicBool,
+}
 #[tonic::async_trait]
 impl MountService for Registry {
     async fn list_mounts(
         &self,
         _: Request<ListMountsRequest>,
     ) -> std::result::Result<Response<ListMountsResponse>, Status> {
-        Ok(Response::new(ListMountsResponse {
+        let mut response = Response::new(ListMountsResponse {
             mounts: vec![MountInfo {
                 mount_id: 7,
                 mount_rev: 3,
@@ -24,7 +27,14 @@ impl MountService for Registry {
                 block_size: 65536,
                 ..Default::default()
             }],
-        }))
+        });
+        if self.deleted.load(std::sync::atomic::Ordering::SeqCst) {
+            response.get_mut().mounts.clear();
+        }
+        response
+            .metadata_mut()
+            .insert(open_proto::rpc::MOUNT_LEASE_HEADER, "1".parse().unwrap());
+        Ok(response)
     }
     async fn create_mount(
         &self,
@@ -36,7 +46,10 @@ impl MountService for Registry {
         &self,
         _: Request<DeleteMountRequest>,
     ) -> std::result::Result<Response<DeleteMountResponse>, Status> {
-        unreachable!()
+        self.deleted
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        tokio::time::sleep(open_proto::rpc::MOUNT_LEASE).await;
+        Ok(Response::new(DeleteMountResponse {}))
     }
     async fn update_mount_credentials(
         &self,
@@ -58,7 +71,7 @@ async fn exercise(backend: MetaBackend) {
     config.raft.peers.insert(1, config.listen_addr);
     let registry = tokio::spawn(
         tonic::transport::Server::builder()
-            .add_service(MountServiceServer::new(Registry))
+            .add_service(MountServiceServer::new(Registry::default()))
             .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
     );
     let u = Arc::new(open_ufs::MockUfs::new());
@@ -304,7 +317,7 @@ async fn registry() -> (
         url,
         tokio::spawn(
             tonic::transport::Server::builder()
-                .add_service(MountServiceServer::new(Registry))
+                .add_service(MountServiceServer::new(Registry::default()))
                 .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
         ),
     )
@@ -446,12 +459,25 @@ async fn lazy_tree_and_negative_cache() {
 
 #[tokio::test]
 async fn follower_reads_across_leader_crash() {
+    exercise_followers(false).await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn follower_mount_deletion() {
+    exercise_followers(true).await;
+}
+fn local_only<T>(value: T) -> Request<T> {
+    let mut req = Request::new(value);
+    req.metadata_mut()
+        .insert("test-local-only", "1".parse().unwrap());
+    req
+}
+async fn exercise_followers(delete: bool) {
     // Each voter owns its runtime. Dropping it stops gRPC, Raft, and disk tasks
     // together without running the server's graceful shutdown sequence.
     let (master_addr, server) = registry().await;
     let dir = tempfile::tempdir().unwrap();
     let mut cfg = MetaStoreConfig {
-        master_addr,
+        master_addr: master_addr.clone(),
         backend: MetaBackend::Memory,
         ..Default::default()
     };
@@ -512,7 +538,7 @@ async fn follower_reads_across_leader_crash() {
         let leader = tokio::time::timeout(Duration::from_secs(15), async {
             loop {
                 for (i, (client, _, _)) in nodes.iter_mut().enumerate() {
-                    if client.import(write.clone()).await.is_ok() {
+                    if client.get_read_index(GetReadIndexRequest {}).await.is_ok() {
                         return i;
                     }
                 }
@@ -521,20 +547,77 @@ async fn follower_reads_across_leader_crash() {
         })
         .await
         .unwrap();
+        nodes[leader].0.import(write).await.unwrap();
         let follower = (leader + 1) % nodes.len();
+        let stat = || StatPathRequest {
+            path: "/models/f".into(),
+            root_shard_end: 0,
+        };
+        for (client, _, _) in &mut nodes {
+            assert_eq!(
+                client
+                    .stat_path(local_only(stat()))
+                    .await
+                    .unwrap()
+                    .into_inner()
+                    .file_version,
+                round + 1
+            );
+        }
+        if delete {
+            mount_service_client::MountServiceClient::connect(master_addr.clone())
+                .await
+                .unwrap()
+                .delete_mount(DeleteMountRequest { mount_id: 7 })
+                .await
+                .unwrap();
+            for (client, _, _) in &mut nodes {
+                assert_eq!(
+                    client
+                        .stat_path(local_only(stat()))
+                        .await
+                        .unwrap_err()
+                        .code(),
+                    tonic::Code::NotFound
+                );
+            }
+            break;
+        }
         let c = &mut nodes[follower].0;
+        if round == 0 {
+            u.put("zz-cold", b"cold");
+            let req = StatPathRequest {
+                path: "/models/zz-cold".into(),
+                root_shard_end: 0,
+            };
+            assert_eq!(
+                c.stat_path(local_only(req.clone()))
+                    .await
+                    .unwrap_err()
+                    .code(),
+                tonic::Code::Internal
+            );
+            assert_eq!(c.stat_path(req).await.unwrap().into_inner().name, "zz-cold");
+        }
+        c.read_dir(local_only(listing(ROOT_INODE_ID)))
+            .await
+            .unwrap();
         let root = c
             .lookup(lookup(ROOT_INODE_ID, "models"))
             .await
             .unwrap()
             .into_inner()
             .inode_id;
-        let file = c.lookup(lookup(root, "f")).await.unwrap().into_inner();
+        let file = c
+            .lookup(local_only(lookup(root, "f")))
+            .await
+            .unwrap()
+            .into_inner();
         assert_eq!(file.file_version, round + 1);
         assert_eq!(
-            c.get_attr(GetAttrRequest {
+            c.get_attr(local_only(GetAttrRequest {
                 inode_id: file.inode_id
-            })
+            }))
             .await
             .unwrap()
             .into_inner(),

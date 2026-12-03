@@ -216,11 +216,18 @@ impl MockMaster {
         registry.view.meta_routes = routes
             .iter()
             .map(|&(start, end, ref address)| master::MetaRoute {
+                replica_addresses: Vec::new(),
                 inode_id_start: start,
                 inode_id_end: end,
                 address: address.clone(),
             })
             .collect();
+    }
+
+    pub fn add_replica(&self, address: String) {
+        let mut r = self.0.lock();
+        let route = &mut r.view.meta_routes[0];
+        route.replica_addresses = vec![route.address.clone(), address];
     }
 
     /// How often `GetTopology` was called.
@@ -714,6 +721,12 @@ impl ShardServer {
 
 #[async_trait]
 impl MetaService for ShardServer {
+    async fn get_read_index(
+        &self,
+        _: Request<metastore::GetReadIndexRequest>,
+    ) -> std::result::Result<Response<metastore::GetReadIndexResponse>, Status> {
+        Err(Status::unimplemented("test peer"))
+    }
     async fn stat_path(
         &self,
         request: Request<metastore::StatPathRequest>,

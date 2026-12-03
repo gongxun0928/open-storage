@@ -1520,3 +1520,28 @@ async fn import_and_refresh_go_to_the_meta_store_with_the_arguments_given() {
         ]
     );
 }
+
+#[tokio::test]
+async fn shard_reads_rotate_and_recover_while_writes_use_primary() {
+    let cluster = Cluster::start(1, workers(1), 16).await;
+    let primary = &cluster.meta[0];
+    let replica = MockMetaStore::new();
+    for store in [primary, &replica] {
+        store.dir(ROOT_INODE_ID, "ds");
+    }
+    let (address, _task) = replica.serve().await;
+    cluster.master.add_replica(address);
+    let fs = cluster.connect().await;
+    for _ in 0..2 {
+        fs.lookup(ROOT_INODE_ID, "ds").await.unwrap();
+    }
+    assert_eq!(primary.calls(), replica.calls());
+    fs.import(MOUNT, "f", false).await.unwrap();
+    assert_eq!(primary.calls().len(), 2);
+    assert_eq!(replica.calls().len(), 1);
+    replica.set_down();
+    for _ in 0..2 {
+        fs.lookup(ROOT_INODE_ID, "ds").await.unwrap();
+    }
+    assert_eq!(cluster.master.topology_calls(), 2);
+}

@@ -66,6 +66,7 @@ pub struct MetaRoute {
     pub inode_id_end: InodeId,
     /// Address of the shard.
     pub address: String,
+    pub replica_addresses: Vec<String>,
 }
 
 impl MetaRoute {
@@ -118,9 +119,9 @@ impl Topology {
     }
 
     pub(crate) fn names_meta_store(&self, address: &str) -> bool {
-        self.meta_routes
-            .iter()
-            .any(|route| route.address == address)
+        self.meta_routes.iter().any(|route| {
+            route.address == address || route.replica_addresses.iter().any(|a| a == address)
+        })
     }
 }
 
@@ -152,6 +153,7 @@ impl From<master::GetTopologyResponse> for Topology {
                     inode_id_start: route.inode_id_start,
                     inode_id_end: route.inode_id_end,
                     address: route.address,
+                    replica_addresses: route.replica_addresses,
                 })
                 .collect(),
         }
@@ -190,6 +192,7 @@ mod tests {
 
     fn route(inode_id_start: InodeId, inode_id_end: InodeId, address: &str) -> master::MetaRoute {
         master::MetaRoute {
+            replica_addresses: Vec::new(),
             inode_id_start,
             inode_id_end,
             address: address.to_owned(),

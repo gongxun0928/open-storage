@@ -147,6 +147,7 @@ message MetaRoute {
   uint64 inode_id_end = 2;
   // Address of the shard's Raft leader.
   string address = 3;
+  repeated string replica_addresses = 4;
 }
 
 message ClusterView {

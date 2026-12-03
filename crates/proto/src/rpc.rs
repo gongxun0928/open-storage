@@ -121,6 +121,7 @@ mod tests {
                 data_addr: "10.0.0.1:9201".into(),
             }],
             meta_routes: vec![master::MetaRoute {
+                replica_addresses: Vec::new(),
                 inode_id_start: 0,
                 inode_id_end: u64::MAX,
                 address: "10.0.0.1:9100".into(),

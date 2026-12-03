@@ -305,6 +305,12 @@ use tonic::{Request, Response, Status};
 type TestRpc<T> = std::result::Result<Response<T>, Status>;
 #[tonic::async_trait]
 impl meta::meta_service_server::MetaService for JobPeers {
+    async fn get_read_index(
+        &self,
+        _: Request<meta::GetReadIndexRequest>,
+    ) -> std::result::Result<Response<meta::GetReadIndexResponse>, Status> {
+        Err(Status::unimplemented("test peer"))
+    }
     async fn stat_path(
         &self,
         _: Request<meta::StatPathRequest>,
@@ -400,7 +406,7 @@ async fn elected_successor_finishes_checkpointed_job() {
         cfg.worker_timeout_ms = 60_000;
         cfg.metastore_addrs = vec![
             addr.clone(),
-            "meta-2".into(),
+            "meta-2, meta-2b,meta-2c".into(),
             "meta-3".into(),
             "meta-4".into(),
         ];
@@ -457,7 +463,9 @@ async fn elected_successor_finishes_checkpointed_job() {
         assert_eq!(routes.len(), cfg.metastore_addrs.len());
         let mut covered = 0u128;
         for (route, address) in routes.iter().zip(&cfg.metastore_addrs) {
-            assert_eq!(route.address, *address);
+            let replicas: Vec<_> = address.split(',').map(str::trim).collect();
+            assert_eq!(route.address, replicas[0]);
+            assert_eq!(route.replica_addresses, replicas);
             assert_eq!(u128::from(route.inode_id_start), covered + 1);
             let width = u128::from(route.inode_id_end) - covered;
             assert!(width.abs_diff(u128::from(u64::MAX) / routes.len() as u128) <= 1);
