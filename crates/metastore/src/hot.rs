@@ -46,7 +46,7 @@ impl<T: Clone> Shards<T> {
             let mut map = shard.write();
             // Holding the shard lock pairs publication with writer invalidation.
             if gen_id.load(Ordering::Acquire) == generation {
-                if map.len() == 256 {
+                if map.len() == 4096 {
                     map.clear();
                 }
                 map.insert(key.to_vec(), v.clone());
