@@ -84,7 +84,11 @@ message StatPathRequest {
   uint64 root_shard_end = 2;
 }
 
+message GetReadIndexRequest {}
+message GetReadIndexResponse { uint64 read_index = 1; }
+
 service MetaService {
+  rpc GetReadIndex(GetReadIndexRequest) returns (GetReadIndexResponse);
   rpc StatPath(StatPathRequest) returns (InodeAttr);
   // Fails with `NotFound` when `name` does not exist below `parent_id`.
   rpc Lookup(LookupRequest) returns (InodeAttr);

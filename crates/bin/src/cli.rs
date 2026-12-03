@@ -231,7 +231,7 @@ pub struct MasterArgs {
     #[arg(long)]
     pub replication_factor: Option<usize>,
 
-    /// gRPC address of a MetaStore shard, to hand out to clients. Repeat for each.
+    /// Comma-separated gRPC replica URLs for one MetaStore shard, primary first. Repeat for each shard.
     #[arg(long, value_name = "URL")]
     pub metastore_addr: Vec<String>,
 }

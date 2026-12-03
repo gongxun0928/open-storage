@@ -35,6 +35,8 @@ impl Pool {
 pub(crate) struct MetaRouter {
     /// How long one call may take.
     pub limit: Duration,
+    pub rotation: AtomicUsize,
+    pub follower_reads: bool,
     channels: usize,
     clients: Mutex<HashMap<String, Arc<Pool>>>,
 }
@@ -50,6 +52,8 @@ impl MetaRouter {
     fn configured(limit: Duration, channels: Option<&str>) -> Self {
         Self {
             limit,
+            rotation: Default::default(),
+            follower_reads: std::env::var("OPEN_STORE_FOLLOWER_READ").as_deref() != Ok("0"),
             channels: channels
                 .and_then(|v| v.parse().ok())
                 .filter(|n| *n > 0)

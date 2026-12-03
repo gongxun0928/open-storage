@@ -143,11 +143,15 @@ impl Service {
             .ok_or_else(|| Status::internal("missing committed entry"))
     }
 
-    pub(crate) async fn load_directory(&self, dir: &Inode) -> Result<(), Status> {
+    pub(crate) async fn load_directory(
+        &self,
+        dir: &Inode,
+        materialize: bool,
+    ) -> Result<bool, Status> {
         let _guard = self.listings[dir.id as usize % self.listings.len()]
             .lock()
             .await;
-        let (m, u) = self.mount(dir.mount).await?;
+        drop(self.registry(dir.mount).await?);
         if self
             .cache
             .read()
@@ -155,7 +159,7 @@ impl Service {
             .get(&dir.id)
             .is_some_and(|t| t.elapsed() < self.listing_ttl)
         {
-            return Ok(());
+            return Ok(true);
         }
         let prefix = self.child_prefix(dir).map_err(status)?;
         let key = crate::tree::listed_key(dir.mount, prefix.trim_end_matches('/'));
@@ -166,8 +170,12 @@ impl Service {
             .map_err(crate::service::internal)?
             .is_some()
         {
-            return Ok(());
+            return Ok(true);
         }
+        if !materialize {
+            return Ok(false);
+        }
+        let (m, u) = self.mount(dir.mount).await?;
         let mut token = None;
         let mut previous = String::new();
         loop {
@@ -211,6 +219,6 @@ impl Service {
             }
         }
         self.cache.write().listed.insert(dir.id, Instant::now());
-        Ok(())
+        Ok(true)
     }
 }

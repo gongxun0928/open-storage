@@ -96,7 +96,7 @@ pub struct MasterConfig {
     pub replication_factor: usize,
     /// A worker leaves the cluster view after missing heartbeats for this long.
     pub worker_timeout_ms: u64,
-    /// MetaStore gRPC addresses advertised in `MetaRoute` (M1 single-shard uses the first).
+    /// One entry per MetaStore shard. Each entry lists comma-separated gRPC replica URLs, primary first.
     pub metastore_addrs: Vec<String>,
 }
 

@@ -57,7 +57,7 @@ pub struct Cache {
     pub(crate) swept: Option<std::time::Instant>,
     stores: HashMap<u32, Arc<dyn ObjectStore>>,
 }
-type Waiters = Vec<tokio::sync::oneshot::Sender<Result<(), Status>>>;
+type Waiters = Vec<tokio::sync::oneshot::Sender<Result<(u64, u64), Status>>>;
 pub struct ReadBatch {
     running: bool,
     pending: Waiters,
@@ -73,7 +73,10 @@ impl Default for ReadBatch {
     }
 }
 impl ReadBatch {
-    fn enqueue(&mut self, waiter: tokio::sync::oneshot::Sender<Result<(), Status>>) -> bool {
+    fn enqueue(
+        &mut self,
+        waiter: tokio::sync::oneshot::Sender<Result<(u64, u64), Status>>,
+    ) -> bool {
         self.pending.push(waiter);
         !std::mem::replace(&mut self.running, true)
     }
@@ -93,12 +96,40 @@ pub struct Service {
     pub factory: UfsFactory,
     pub cache: parking_lot::RwLock<Cache>,
     pub reads: Arc<parking_lot::Mutex<ReadBatch>>,
+    pub follower_reads: Arc<parking_lot::Mutex<ReadBatch>>,
+    pub allow_follower: bool,
     pub mount_refresh: Mutex<()>,
-    pub peers: std::collections::BTreeMap<u64, Channel>,
+    pub peers: Arc<std::collections::BTreeMap<u64, Channel>>,
     pub negative_ttl: std::time::Duration,
     pub listing_ttl: std::time::Duration,
     pub listings: [Mutex<()>; 128],
     pub locks: [Mutex<()>; 128],
+}
+type Peer = meta_service_client::MetaServiceClient<Channel>;
+enum Target {
+    Leader,
+    Follower(Peer),
+    Forward(Peer),
+}
+const READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+async fn wait_applied(node: &RaftNode, index: u64) -> Result<(), Status> {
+    node.wait(Some(READ_TIMEOUT))
+        .applied_index_at_least(Some(index), "read barrier")
+        .await
+        .map(|_| ())
+        .map_err(|e| Status::unavailable(e.to_string()))
+}
+async fn follower_barrier(node: &RaftNode, channel: Channel) -> Result<(u64, u64), Status> {
+    let mut client = Peer::new(channel);
+    let index = tokio::time::timeout(READ_TIMEOUT, client.get_read_index(GetReadIndexRequest {}))
+        .await
+        .map_err(|_| Status::unavailable("read index timed out"))??
+        .into_inner()
+        .read_index;
+    if index > 0 {
+        wait_applied(node, index).await?;
+    }
+    Ok((index, index))
 }
 impl Service {
     pub(crate) async fn sync_mounts(
@@ -179,7 +210,10 @@ impl Service {
             .cloned()
             .ok_or_else(|| Status::not_found("mount missing"))
     }
-    async fn registry(&self, id: u32) -> Result<parking_lot::RwLockReadGuard<'_, Cache>, Status> {
+    pub(crate) async fn registry(
+        &self,
+        id: u32,
+    ) -> Result<parking_lot::RwLockReadGuard<'_, Cache>, Status> {
         let c = self.sync_mounts().await?;
         if !c.mounts.contains_key(&id) {
             return Err(Status::not_found("mount missing"));
@@ -271,14 +305,20 @@ impl Service {
         }
         Ok(Response::new(parent))
     }
-    async fn read(&self) -> Result<(), Status> {
+    async fn barrier(&self, follower: bool) -> Result<(u64, u64), Status> {
+        let reads = if follower {
+            &self.follower_reads
+        } else {
+            &self.reads
+        };
         let (tx, rx) = tokio::sync::oneshot::channel();
         {
-            let mut state = self.reads.lock();
+            let mut state = reads.lock();
             if state.enqueue(tx) {
                 let mut batch = std::mem::take(&mut state.spare);
-                let reads = self.reads.clone();
+                let reads = reads.clone();
                 let node = self.node.clone();
+                let peers = self.peers.clone();
                 tokio::spawn(async move {
                     loop {
                         // Seal the batch before requesting its quorum confirmation.
@@ -286,11 +326,23 @@ impl Service {
                         if batch.is_empty() {
                             return;
                         }
-                        let result = node
-                            .ensure_linearizable()
-                            .await
-                            .map(|_| ())
-                            .map_err(|e| Status::unavailable(e.to_string()));
+                        let result = if follower {
+                            let leader = node.metrics().borrow().current_leader;
+                            match leader.and_then(|id| peers.get(&id)) {
+                                Some(channel) => follower_barrier(&node, channel.clone()).await,
+                                None => Err(Status::unavailable("leader changed")),
+                            }
+                        } else {
+                            node.get_read_log_id()
+                                .await
+                                .map(|(read, applied)| {
+                                    (
+                                        read.map_or(0, |id| id.index),
+                                        applied.map_or(0, |id| id.index),
+                                    )
+                                })
+                                .map_err(|e| Status::unavailable(e.to_string()))
+                        };
                         for waiter in batch.drain(..) {
                             let _ = waiter.send(result.clone());
                         }
@@ -301,28 +353,45 @@ impl Service {
         rx.await
             .map_err(|_| Status::unavailable("read barrier stopped"))?
     }
-    async fn read_target<T>(
-        &self,
-        r: &mut Request<T>,
-    ) -> Result<Option<meta_service_client::MetaServiceClient<Channel>>, Status> {
-        if let Err(err) = self.read().await {
-            let metrics = self.node.metrics();
-            let leader = metrics.borrow().current_leader;
-            if r.metadata().contains_key("x-meta-forwarded") {
-                return Err(err);
-            }
-            let Some(channel) = leader.and_then(|id| self.peers.get(&id)) else {
-                return Err(err);
-            };
-            r.metadata_mut().insert(
-                "x-meta-forwarded",
-                tonic::metadata::MetadataValue::from_static("1"),
-            );
-            return Ok(Some(meta_service_client::MetaServiceClient::new(
-                channel.clone(),
-            )));
+    async fn read(&self) -> Result<(), Status> {
+        let (index, applied) = self.barrier(false).await?;
+        if applied < index {
+            wait_applied(&self.node, index).await?;
         }
-        Ok(None)
+        Ok(())
+    }
+
+    async fn target<T>(&self, r: &mut Request<T>, read: bool) -> Result<Target, Status> {
+        #[cfg(test)]
+        if r.metadata().contains_key("test-local-only")
+            && r.metadata().contains_key("x-meta-forwarded")
+        {
+            return Err(Status::internal("test request was forwarded"));
+        }
+        let mut leader = self.node.metrics().borrow().current_leader;
+        if leader.is_none() {
+            leader = self
+                .node
+                .wait(Some(READ_TIMEOUT))
+                .metrics(|m| m.current_leader.is_some(), "locate leader")
+                .await
+                .map_err(|e| Status::unavailable(e.to_string()))?
+                .current_leader;
+        }
+        if let Some(channel) = leader.and_then(|id| self.peers.get(&id)) {
+            if r.metadata().contains_key("x-meta-forwarded") {
+                return Err(Status::unavailable("leader changed"));
+            }
+            r.metadata_mut()
+                .insert("x-meta-forwarded", "1".parse().unwrap());
+            let client = meta_service_client::MetaServiceClient::new(channel.clone());
+            if read && self.allow_follower && self.barrier(true).await.is_ok() {
+                return Ok(Target::Follower(client));
+            }
+            return Ok(Target::Forward(client));
+        }
+        self.read().await?;
+        Ok(Target::Leader)
     }
     pub(crate) fn inode(&self, id: u64) -> open_common::Result<Inode> {
         Ok((*self.shared_inode(id)?).clone())
@@ -453,11 +522,17 @@ pub(crate) fn valid(path: &str) -> bool {
 }
 #[tonic::async_trait]
 impl meta_service_server::MetaService for Service {
+    async fn get_read_index(&self, _: Request<GetReadIndexRequest>) -> Rpc<GetReadIndexResponse> {
+        Ok(Response::new(GetReadIndexResponse {
+            read_index: self.barrier(false).await?.0,
+        }))
+    }
     async fn stat_path(&self, mut r: Request<StatPathRequest>) -> Rpc<InodeAttr> {
-        if let Some(mut client) = self.read_target(&mut r).await? {
+        let target = self.target(&mut r, true).await?;
+        if let Target::Forward(mut client) = target {
             return client.stat_path(r).await;
         }
-        let request = r.into_inner();
+        let request = r.get_ref();
         let mut parts = request.path.split('/').filter(|s| !s.is_empty());
         let Some(name) = parts.next() else {
             return Ok(Response::new(
@@ -469,7 +544,18 @@ impl meta_service_server::MetaService for Service {
         }
         let m = self.named_mount(name).await?;
         let mut key = Vec::new();
-        let mut n = self.mount_root_buf(&m, &mut key).await?;
+        let mut n = if let Target::Follower(ref client) = target {
+            let Some(root) = self
+                .child_buf(ROOT_INODE_ID, &m.name, &mut key)
+                .map_err(status)?
+                .filter(|root| root.mount == m.mount_id)
+            else {
+                return client.clone().stat_path(r).await;
+            };
+            root
+        } else {
+            self.mount_root_buf(&m, &mut key).await?
+        };
         while let Some(name) = parts.next() {
             if request.root_shard_end != 0 && n.id > request.root_shard_end {
                 return self
@@ -488,6 +574,9 @@ impl meta_service_server::MetaService for Service {
             n = match self.child_buf(n.id, name, &mut key).map_err(status)? {
                 Some(child) => child,
                 None => {
+                    if let Target::Follower(mut client) = target {
+                        return client.stat_path(r).await;
+                    }
                     let path = self.child_prefix(&n).map_err(status)? + name;
                     let (_, store) = self.mount(m.mount_id).await?;
                     Arc::new(
@@ -502,7 +591,8 @@ impl meta_service_server::MetaService for Service {
         Ok(Response::new(attr))
     }
     async fn get_attr(&self, mut r: Request<GetAttrRequest>) -> Rpc<InodeAttr> {
-        if let Some(mut client) = self.read_target(&mut r).await? {
+        let target = self.target(&mut r, true).await?;
+        if let Target::Forward(mut client) = target {
             return client.get_attr(r).await;
         }
         Ok(Response::new(
@@ -511,43 +601,59 @@ impl meta_service_server::MetaService for Service {
         ))
     }
     async fn lookup(&self, mut r: Request<LookupRequest>) -> Rpc<InodeAttr> {
-        if let Some(mut client) = self.read_target(&mut r).await? {
+        let target = self.target(&mut r, true).await?;
+        if let Target::Forward(mut client) = target {
             return client.lookup(r).await;
         }
-        let r = r.into_inner();
-        if r.name.is_empty() || r.name.contains('/') || !valid(&r.name) {
+        let req = r.get_ref();
+        if req.name.is_empty() || req.name.contains('/') || !valid(&req.name) {
             return Err(Status::invalid_argument("invalid entry name"));
         }
-        let n = if r.parent_id == ROOT_INODE_ID {
-            let m = self.named_mount(&r.name).await?;
-            self.mount_root(&m).await?
-        } else if let Some(n) = self.child(r.parent_id, &r.name).map_err(status)? {
+        let n = if req.parent_id == ROOT_INODE_ID {
+            let m = self.named_mount(&req.name).await?;
+            if let Target::Follower(ref client) = target {
+                let Some(root) = self
+                    .child_buf(ROOT_INODE_ID, &m.name, &mut Vec::new())
+                    .map_err(status)?
+                    .filter(|root| root.mount == m.mount_id)
+                else {
+                    return client.clone().lookup(r).await;
+                };
+                (*root).clone()
+            } else {
+                self.mount_root(&m).await?
+            }
+        } else if let Some(n) = self.child(req.parent_id, &req.name).map_err(status)? {
             n
         } else {
-            let dir = self.inode(r.parent_id).map_err(status)?;
+            if let Target::Follower(mut client) = target {
+                return client.lookup(r).await;
+            }
+            let dir = self.inode(req.parent_id).map_err(status)?;
             if dir.version != 0 {
                 return Err(Status::failed_precondition("not a directory"));
             }
-            let path = self.child_prefix(&dir).map_err(status)? + &r.name;
+            let path = self.child_prefix(&dir).map_err(status)? + &req.name;
             let (m, u) = self.mount(dir.mount).await?;
-            self.discover(&m, u.as_ref(), dir.id, &r.name, &path, None)
+            self.discover(&m, u.as_ref(), dir.id, &req.name, &path, None)
                 .await?
         };
         Ok(Response::new(self.attr(n).await?))
     }
     async fn read_dir(&self, mut r: Request<ReadDirRequest>) -> Rpc<ReadDirResponse> {
-        if let Some(mut client) = self.read_target(&mut r).await? {
+        let target = self.target(&mut r, true).await?;
+        if let Target::Forward(mut client) = target {
             return client.read_dir(r).await;
         }
-        let r = r.into_inner();
-        let dir = self.inode(r.dir_id).map_err(status)?;
+        let req = r.get_ref();
+        let dir = self.inode(req.dir_id).map_err(status)?;
         if dir.version != 0 {
             return Err(Status::failed_precondition("not a directory"));
         }
-        let limit = if r.limit == 0 {
+        let limit = if req.limit == 0 {
             256
         } else {
-            r.limit.min(4096) as usize
+            req.limit.min(4096) as usize
         };
         if dir.id == ROOT_INODE_ID {
             let mut mounts: Vec<_> = self
@@ -555,14 +661,25 @@ impl meta_service_server::MetaService for Service {
                 .await?
                 .mounts
                 .values()
-                .filter(|m| m.name > r.page_token)
+                .filter(|m| m.name > req.page_token)
                 .cloned()
                 .collect();
             mounts.sort_unstable_by(|a, b| a.name.cmp(&b.name));
             let more = mounts.len() > limit;
             let mut entries = Vec::new();
             for m in mounts.iter().take(limit) {
-                let n = self.mount_root(m).await?;
+                let n = if let Target::Follower(ref client) = target {
+                    let Some(root) = self
+                        .child_buf(ROOT_INODE_ID, &m.name, &mut Vec::new())
+                        .map_err(status)?
+                        .filter(|root| root.mount == m.mount_id)
+                    else {
+                        return client.clone().read_dir(r).await;
+                    };
+                    (*root).clone()
+                } else {
+                    self.mount_root(m).await?
+                };
                 entries.push(DirEntry {
                     inode_id: n.id,
                     kind: n.kind() as i32,
@@ -579,14 +696,20 @@ impl meta_service_server::MetaService for Service {
                 next_page_token,
             }));
         }
-        self.load_directory(&dir).await?;
-        let mut start = child_key(r.dir_id, &r.page_token);
-        if !r.page_token.is_empty() {
+        if !self
+            .load_directory(&dir, matches!(target, Target::Leader))
+            .await?
+            && let Target::Follower(mut client) = target
+        {
+            return client.read_dir(r).await;
+        }
+        let mut start = child_key(req.dir_id, &req.page_token);
+        if !req.page_token.is_empty() {
             start.push(0)
         }
         let db = self.db.backend.view();
         let rows = db
-            .scan(&start, &child_key(r.dir_id, ""), limit + 1)
+            .scan(&start, &child_key(req.dir_id, ""), limit + 1)
             .map_err(internal)?;
         let more = rows.len() > limit;
         let mut entries = Vec::new();
@@ -611,13 +734,17 @@ impl meta_service_server::MetaService for Service {
             next_page_token,
         }))
     }
-    async fn import(&self, r: Request<ImportRequest>) -> Rpc<ImportResponse> {
+    async fn import(&self, mut r: Request<ImportRequest>) -> Rpc<ImportResponse> {
+        let target = self.target(&mut r, false).await?;
+        if let Target::Forward(mut client) = target {
+            return client.import(r).await;
+        }
         let r = r.into_inner();
         let path = r.ufs_rel_path.strip_suffix('/').unwrap_or(&r.ufs_rel_path);
         if !valid(path) {
             return Err(Status::invalid_argument("invalid relative path"));
         }
-        self.read().await?;
+
         let (m, u) = self.mount(r.mount_id).await?;
         if !path.is_empty() && !r.ufs_rel_path.ends_with('/') {
             match self.import_path(&m, u.as_ref(), path, true).await {
@@ -735,9 +862,13 @@ impl meta_service_server::MetaService for Service {
             imported_dirs: dirs,
         }))
     }
-    async fn refresh(&self, r: Request<RefreshRequest>) -> Rpc<InodeAttr> {
+    async fn refresh(&self, mut r: Request<RefreshRequest>) -> Rpc<InodeAttr> {
+        let target = self.target(&mut r, false).await?;
+        if let Target::Forward(mut client) = target {
+            return client.refresh(r).await;
+        }
         let r = r.into_inner();
-        self.read().await?;
+
         let n = self.inode(r.inode_id).map_err(status)?;
         if n.version == 0 {
             return Err(Status::failed_precondition("not a file"));
