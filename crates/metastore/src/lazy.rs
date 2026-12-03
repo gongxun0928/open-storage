@@ -1,12 +1,12 @@
 use crate::{
-    backend::{child_key, fetch},
+    backend::fetch,
     service::{Service, status, valid},
     tree::{Inode, Object},
 };
 use open_common::{Error, ROOT_INODE_ID};
 use open_proto::rpc::pb::master::v1::MountInfo;
 use open_ufs::{ListEntry, ObjectStore};
-use std::time::Instant;
+use std::{sync::Arc, time::Instant};
 use tonic::Status;
 
 pub(crate) enum Listed<'a> {
@@ -16,24 +16,53 @@ pub(crate) enum Listed<'a> {
 
 impl Service {
     pub(crate) fn child(&self, parent: u64, name: &str) -> open_common::Result<Option<Inode>> {
-        let id = fetch(self.db.backend.as_ref(), &child_key(parent, name))?;
-        id.map(|id| self.inode(id)).transpose()
+        Ok(self
+            .child_buf(parent, name, &mut Vec::new())?
+            .map(|n| (*n).clone()))
+    }
+    pub(crate) fn child_buf(
+        &self,
+        parent: u64,
+        name: &str,
+        key: &mut Vec<u8>,
+    ) -> open_common::Result<Option<Arc<Inode>>> {
+        key.clear();
+        key.reserve(9 + name.len());
+        key.push(b'd');
+        key.extend_from_slice(&parent.to_be_bytes());
+        key.extend_from_slice(name.as_bytes());
+        let id = self
+            .db
+            .hot
+            .child(key, || fetch(self.db.backend.as_ref(), key))?;
+        id.map(|id| self.shared_inode(id)).transpose()
     }
 
     pub(crate) async fn mount_root(&self, m: &MountInfo) -> Result<Inode, Status> {
-        if let Some(root) = self.child(ROOT_INODE_ID, &m.name).map_err(status)?
+        Ok((*self.mount_root_buf(m, &mut Vec::new()).await?).clone())
+    }
+    pub(crate) async fn mount_root_buf(
+        &self,
+        m: &MountInfo,
+        key: &mut Vec<u8>,
+    ) -> Result<Arc<Inode>, Status> {
+        if let Some(root) = self
+            .child_buf(ROOT_INODE_ID, &m.name, key)
+            .map_err(status)?
             && root.mount == m.mount_id
         {
             return Ok(root);
         }
         let _guard = self.lock(m.mount_id, "").lock().await;
-        if let Some(root) = self.child(ROOT_INODE_ID, &m.name).map_err(status)?
+        if let Some(root) = self
+            .child_buf(ROOT_INODE_ID, &m.name, key)
+            .map_err(status)?
             && root.mount == m.mount_id
         {
             return Ok(root);
         }
         self.persist(m, "", 0, None).await?;
-        self.child(ROOT_INODE_ID, &m.name)
+        self.child_buf(ROOT_INODE_ID, &m.name, key)
             .map_err(status)?
             .ok_or_else(|| Status::internal("missing mount root"))
     }
