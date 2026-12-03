@@ -146,8 +146,10 @@ impl MetaBackendStore for RocksDbMetaStore {
         self.0.write_opt(batch, &opt).map_err(io::Error::other)
     }
 }
-pub fn inode_key(id: u64) -> Vec<u8> {
-    [b"i".as_slice(), &id.to_be_bytes()].concat()
+pub fn inode_key(id: u64) -> [u8; 9] {
+    let mut key = [b'i'; 9];
+    key[1..].copy_from_slice(&id.to_be_bytes());
+    key
 }
 pub fn child_key(id: u64, name: &str) -> Vec<u8> {
     [b"d".as_slice(), &id.to_be_bytes(), name.as_bytes()].concat()
@@ -158,9 +160,16 @@ pub fn fetch<T: DeserializeOwned>(db: &dyn ReadView, key: &[u8]) -> io::Result<O
 #[derive(Clone)]
 pub struct Store {
     pub backend: Arc<dyn MetaBackendStore>,
+    pub(crate) hot: Arc<crate::hot::Hot>,
     pub snapshot: Arc<parking_lot::Mutex<()>>,
 }
 impl Store {
+    pub(crate) fn commit(&self, rows: Records, replace: bool) -> io::Result<()> {
+        self.hot.begin(&rows, replace);
+        let result = self.backend.commit(rows, replace);
+        self.hot.end();
+        result
+    }
     pub fn open(kind: MetaBackend, dir: &Path) -> Result<Self> {
         std::fs::create_dir_all(dir)?;
         let db: Box<dyn MetaBackendStore> = match kind {
@@ -173,7 +182,7 @@ impl Store {
         if db.get(b"next")?.is_none() {
             db.commit(
                 Records::from([
-                    (inode_key(ROOT_INODE_ID), encode(&Inode::root())?),
+                    (inode_key(ROOT_INODE_ID).to_vec(), encode(&Inode::root())?),
                     (b"next".to_vec(), encode(&(ROOT_INODE_ID + 1))?),
                 ]),
                 false,
@@ -181,6 +190,7 @@ impl Store {
         }
         Ok(Self {
             backend: db.into(),
+            hot: Default::default(),
             snapshot: Default::default(),
         })
     }

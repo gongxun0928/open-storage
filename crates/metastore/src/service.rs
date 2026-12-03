@@ -50,26 +50,39 @@ type Rpc<T> = Result<Response<T>, Status>;
 #[derive(Default)]
 pub struct Cache {
     mount_expiry: Option<std::time::Instant>,
-    mounts: HashMap<u32, master::MountInfo>,
+    mounts: HashMap<u32, Arc<master::MountInfo>>,
     mount_names: HashMap<String, u32>,
     pub(crate) missing: HashMap<(u32, String), std::time::Instant>,
     pub(crate) listed: HashMap<u64, std::time::Instant>,
     pub(crate) swept: Option<std::time::Instant>,
     stores: HashMap<u32, Arc<dyn ObjectStore>>,
 }
-#[derive(Default)]
+type Waiters = Vec<tokio::sync::oneshot::Sender<Result<(), Status>>>;
 pub struct ReadBatch {
     running: bool,
-    pending: Vec<tokio::sync::oneshot::Sender<Result<(), Status>>>,
+    pending: Waiters,
+    spare: Waiters,
+}
+impl Default for ReadBatch {
+    fn default() -> Self {
+        Self {
+            running: false,
+            pending: Vec::with_capacity(64),
+            spare: Vec::with_capacity(64),
+        }
+    }
 }
 impl ReadBatch {
     fn enqueue(&mut self, waiter: tokio::sync::oneshot::Sender<Result<(), Status>>) -> bool {
         self.pending.push(waiter);
         !std::mem::replace(&mut self.running, true)
     }
-    fn take(&mut self) -> Vec<tokio::sync::oneshot::Sender<Result<(), Status>>> {
+    fn seal(&mut self, batch: &mut Waiters) {
         self.running = !self.pending.is_empty();
-        std::mem::take(&mut self.pending)
+        std::mem::swap(&mut self.pending, batch);
+        if !self.running {
+            std::mem::swap(&mut self.spare, batch);
+        }
     }
 }
 pub struct Service {
@@ -139,7 +152,7 @@ impl Service {
         let mounts: HashMap<_, _> = fetched
             .ok_or(last_err)?
             .into_iter()
-            .map(|m| (m.mount_id, m))
+            .map(|m| (m.mount_id, Arc::new(m)))
             .collect();
         let mut c = self.cache.write();
         c.mount_expiry = expiry;
@@ -157,7 +170,7 @@ impl Service {
         *old = mounts;
         Ok(parking_lot::RwLockWriteGuard::downgrade(c))
     }
-    async fn named_mount(&self, name: &str) -> Result<master::MountInfo, Status> {
+    async fn named_mount(&self, name: &str) -> Result<Arc<master::MountInfo>, Status> {
         let cache = self.sync_mounts().await?;
         cache
             .mount_names
@@ -176,7 +189,7 @@ impl Service {
     pub(crate) async fn mount(
         &self,
         id: u32,
-    ) -> Result<(master::MountInfo, Arc<dyn ObjectStore>), Status> {
+    ) -> Result<(Arc<master::MountInfo>, Arc<dyn ObjectStore>), Status> {
         {
             let c = self.registry(id).await?;
             if let Some(store) = c.stores.get(&id) {
@@ -261,13 +274,15 @@ impl Service {
     async fn read(&self) -> Result<(), Status> {
         let (tx, rx) = tokio::sync::oneshot::channel();
         {
-            if self.reads.lock().enqueue(tx) {
+            let mut state = self.reads.lock();
+            if state.enqueue(tx) {
+                let mut batch = std::mem::take(&mut state.spare);
                 let reads = self.reads.clone();
                 let node = self.node.clone();
                 tokio::spawn(async move {
                     loop {
                         // Seal the batch before requesting its quorum confirmation.
-                        let batch = reads.lock().take();
+                        reads.lock().seal(&mut batch);
                         if batch.is_empty() {
                             return;
                         }
@@ -276,7 +291,7 @@ impl Service {
                             .await
                             .map(|_| ())
                             .map_err(|e| Status::unavailable(e.to_string()));
-                        for waiter in batch {
+                        for waiter in batch.drain(..) {
                             let _ = waiter.send(result.clone());
                         }
                     }
@@ -310,7 +325,15 @@ impl Service {
         Ok(None)
     }
     pub(crate) fn inode(&self, id: u64) -> open_common::Result<Inode> {
-        fetch(self.db.backend.as_ref(), &inode_key(id))?
+        Ok((*self.shared_inode(id)?).clone())
+    }
+    pub(crate) fn shared_inode(&self, id: u64) -> open_common::Result<Arc<Inode>> {
+        let key = inode_key(id);
+        self.db
+            .hot
+            .inode(&key, || {
+                Ok(fetch::<Inode>(self.db.backend.as_ref(), &key)?.map(Arc::new))
+            })?
             .ok_or_else(|| Error::NotFound("inode missing".into()))
     }
     async fn attr(&self, n: Inode) -> Result<InodeAttr, Status> {
@@ -445,11 +468,12 @@ impl meta_service_server::MetaService for Service {
             return Err(Status::invalid_argument("invalid entry name"));
         }
         let m = self.named_mount(name).await?;
-        let mut n = self.mount_root(&m).await?;
+        let mut key = Vec::new();
+        let mut n = self.mount_root_buf(&m, &mut key).await?;
         while let Some(name) = parts.next() {
             if request.root_shard_end != 0 && n.id > request.root_shard_end {
                 return self
-                    .walk_shards(n.into(), std::iter::once(name).chain(parts))
+                    .walk_shards((*n).clone().into(), std::iter::once(name).chain(parts))
                     .await;
             }
             if n.version != 0 {
@@ -461,17 +485,19 @@ impl meta_service_server::MetaService for Service {
             if !valid(name) {
                 return Err(Status::invalid_argument("invalid entry name"));
             }
-            n = match self.child(n.id, name).map_err(status)? {
+            n = match self.child_buf(n.id, name, &mut key).map_err(status)? {
                 Some(child) => child,
                 None => {
                     let path = self.child_prefix(&n).map_err(status)? + name;
                     let (_, store) = self.mount(m.mount_id).await?;
-                    self.discover(&m, store.as_ref(), n.id, name, &path, None)
-                        .await?
+                    Arc::new(
+                        self.discover(&m, store.as_ref(), n.id, name, &path, None)
+                            .await?,
+                    )
                 }
             };
         }
-        let mut attr: InodeAttr = n.into();
+        let mut attr: InodeAttr = (*n).clone().into();
         attr.mount_rev = m.mount_rev;
         Ok(Response::new(attr))
     }
@@ -748,11 +774,16 @@ mod read_batch_tests {
         let waiter = || tokio::sync::oneshot::channel().0;
         assert!(state.enqueue(waiter()));
         assert!(!state.enqueue(waiter()));
-        let sealed = state.take();
+        let mut sealed = std::mem::take(&mut state.spare);
+        state.seal(&mut sealed);
         assert!(!state.enqueue(waiter()));
         assert_eq!(sealed.len(), 2);
-        assert_eq!(state.take().len(), 1);
-        assert!(state.take().is_empty());
+        sealed.clear();
+        state.seal(&mut sealed);
+        assert_eq!(sealed.len(), 1);
+        sealed.clear();
+        state.seal(&mut sealed);
+        assert!(sealed.is_empty());
         assert!(state.enqueue(waiter()));
     }
 }

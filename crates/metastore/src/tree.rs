@@ -149,7 +149,7 @@ pub fn apply(db: &dyn MetaBackendStore, batch: &mut Records, cmd: Command) -> io
             };
             if n.version == expected && n.version != 0 {
                 update(&mut n, object, rev);
-                batch.insert(inode_key(id), encode(&n)?);
+                batch.insert(inode_key(id).to_vec(), encode(&n)?);
             }
             Ok(Ok(Reply::Attr(n)))
         }
@@ -219,7 +219,7 @@ pub fn apply(db: &dyn MetaBackendStore, batch: &mut Records, cmd: Command) -> io
                     update(&mut inode, object.take().unwrap(), rev);
                 }
                 parent = inode.id;
-                batch.insert(inode_key(parent), encode(&inode)?);
+                batch.insert(inode_key(parent).to_vec(), encode(&inode)?);
             }
             batch.insert(b"next".to_vec(), encode(&next)?);
             Ok(Ok(Reply::Imported(dirs)))

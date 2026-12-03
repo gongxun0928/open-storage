@@ -190,11 +190,11 @@ async fn snapshot_install_replaces_tree_allocator_and_applied_position() {
     for kind in [MetaBackend::Memory, MetaBackend::RocksDb] {
         let source = tempfile::tempdir().unwrap();
         let mut db = backend::Store::open(kind, source.path()).unwrap();
-        let entry = |idx, path: &str| Entry::<Config> {
+        let entry = |idx, mount, path: &str| Entry::<Config> {
             log_id: LogId::new(CommittedLeaderId::new(1, 1), idx),
             payload: EntryPayload::Normal(
                 backend::encode(&tree::Command::Import(tree::ImportEntry {
-                    mount: 1,
+                    mount,
                     rev: 1,
                     name: "ds".into(),
                     block: 65536,
@@ -205,18 +205,49 @@ async fn snapshot_install_replaces_tree_allocator_and_applied_position() {
                 .unwrap(),
             ),
         };
-        db.apply([entry(1, "dir")]).await.unwrap();
+        db.apply([entry(1, 1, "dir")]).await.unwrap();
         let snap = db.build_snapshot().await.unwrap();
         let destination = tempfile::tempdir().unwrap();
         let mut restored = backend::Store::open(kind, destination.path()).unwrap();
         restored
-            .apply([entry(1, "extra"), entry(2, "extra/nested")])
+            .apply([entry(1, 1, "extra"), entry(2, 1, "extra/nested")])
             .await
             .unwrap();
+        let root = backend::child_key(open_common::ROOT_INODE_ID, "ds");
+        let read_root = |store: &backend::Store| {
+            store
+                .hot
+                .child(&root, || backend::fetch(store.backend.as_ref(), &root))
+                .unwrap()
+                .unwrap()
+        };
+        let old = read_root(&restored);
+        let inode = backend::inode_key(old);
+        restored
+            .hot
+            .inode(&inode, || {
+                Ok(backend::fetch::<tree::Inode>(restored.backend.as_ref(), &inode)?.map(Arc::new))
+            })
+            .unwrap()
+            .unwrap();
+        // Reimport overwrites the existing inode, preserving the dentry.
+        restored.apply([entry(3, 1, "extra")]).await.unwrap();
+        assert!(restored.hot.inode(&inode, || Ok(None)).unwrap().is_none());
+        assert_eq!(
+            restored
+                .hot
+                .child(&root, || panic!("lost unaffected dentry"))
+                .unwrap(),
+            Some(old)
+        );
+        restored.apply([entry(4, 2, "new")]).await.unwrap();
+        assert_ne!(read_root(&restored), old);
         restored
             .install_snapshot(&snap.meta, snap.snapshot)
             .await
             .unwrap();
+        assert!(restored.hot.child(&root, || Ok(None)).unwrap().is_none());
+        assert_eq!(read_root(&restored), old);
         drop(restored);
         let mut restored = backend::Store::open(kind, destination.path()).unwrap();
         assert_eq!(

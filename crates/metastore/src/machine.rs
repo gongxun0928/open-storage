@@ -99,7 +99,7 @@ impl RaftStateMachine<Config> for Store {
                 }
             };
             batch.insert(b"last".to_vec(), encode(&e.log_id).map_err(err)?);
-            db.commit(batch, false).map_err(err)?;
+            self.commit(batch, false).map_err(err)?;
             out.push(response);
         }
         Ok(out)
@@ -130,7 +130,7 @@ impl RaftStateMachine<Config> for Store {
         }
         rows.insert(b"@snapshot".to_vec(), encode(&(meta, bytes)).map_err(err)?);
         let _install = self.snapshot.lock();
-        self.backend.commit(rows, true).map_err(err)
+        self.commit(rows, true).map_err(err)
     }
     async fn get_current_snapshot(&mut self) -> Result<Option<Snapshot<Config>>, Err> {
         Ok(fetch(self.backend.as_ref(), b"@snapshot")
