@@ -330,7 +330,7 @@ impl CacheFileSystem {
 
     /// The inode at `path`.
     ///
-    /// `path` is looked up one segment at a time from the root directory.
+    /// Resolution starts at the root directory.
     /// Empty segments are ignored, so `/`, `//` and `///` all name the root,
     /// and `/ds/a` is the same entry as `ds//a/`.
     pub async fn resolve_path(&self, path: &str) -> Result<InodeId> {
@@ -343,9 +343,32 @@ impl CacheFileSystem {
         self.walk(path).await
     }
 
-    /// Walks `path` down from the root. Every entry but the root is one
-    /// `Lookup`, which hands back its attributes.
+    /// Route the whole path to the root shard. Legacy servers only implement Lookup.
     async fn walk(&self, path: &str) -> Result<InodeAttr> {
+        let result = self
+            .inner
+            .inode_attr(ROOT_INODE_ID, |mut client| {
+                let path = path.to_owned();
+                let root_shard_end = self
+                    .inner
+                    .topology()
+                    .meta_routes()
+                    .iter()
+                    .find(|route| route.serves(ROOT_INODE_ID))
+                    .map_or(0, |route| route.inode_id_end);
+                boxed(async move {
+                    client
+                        .stat_path(metastore::StatPathRequest {
+                            path,
+                            root_shard_end,
+                        })
+                        .await
+                })
+            })
+            .await;
+        if !matches!(result, Err(Error::Unsupported(_))) {
+            return result;
+        }
         let mut attr = InodeAttr::root();
         for name in path.split('/').filter(|name| !name.is_empty()) {
             if attr.kind != InodeKind::Directory {

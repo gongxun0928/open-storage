@@ -20,7 +20,6 @@ use std::net::SocketAddr;
 use std::{sync::Arc, time::Duration};
 pub use store::ShardedFoyerStore;
 use tokio::net::TcpListener;
-use tokio_stream::wrappers::TcpListenerStream;
 
 use open_common::{Error, Result, WorkerConfig, metrics::Metrics};
 use tokio::sync::oneshot;
@@ -190,7 +189,8 @@ pub async fn start_with_ufs_factory(
                         if master_addrs.len() > 1 {
                             master_idx = (master_idx + 1) % master_addrs.len();
                             if let Ok(client) =
-                                ClusterServiceClient::connect(master_addrs[master_idx].clone()).await
+                                ClusterServiceClient::connect(master_addrs[master_idx].clone())
+                                    .await
                             {
                                 master = client;
                             }
@@ -202,9 +202,13 @@ pub async fn start_with_ufs_factory(
         let (stop_control, stopped) = oneshot::channel();
         let grpc = tonic::transport::Server::builder()
             .add_service(control_service)
-            .serve_with_incoming_shutdown(TcpListenerStream::new(control), async {
-                let _ = stopped.await;
-            });
+            .serve_with_incoming_shutdown(
+                tonic::transport::server::TcpIncoming::from_listener(control, true, None)
+                    .expect("pre-bound TCP listener"),
+                async {
+                    let _ = stopped.await;
+                },
+            );
         tokio::pin!(grpc);
         let mut connections = tokio::task::JoinSet::new();
         let result = tokio::select! {

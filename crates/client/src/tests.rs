@@ -149,6 +149,20 @@ fn mixed(pieces: &[Bytes], old: &[u8], new: &[u8]) -> usize {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
+async fn single_shard_stat_and_resolve_each_use_one_rpc() {
+    let cluster = Cluster::start(1, workers(1), 16).await;
+    let store = &cluster.meta[0];
+    store.enable_stat_path();
+    let mount = store.dir(ROOT_INODE_ID, "ds");
+    let dir = store.dir(mount, "a");
+    let file = store.file(dir, "f", MOUNT, "a/f", 10, 4);
+    let fs = cluster.connect().await;
+    assert_eq!(fs.stat("/ds/a/f").await.unwrap().inode_id, file);
+    assert_eq!(fs.resolve_path("/ds/a/f").await.unwrap(), file);
+    assert_eq!(store.calls(), ["stat_path /ds/a/f", "stat_path /ds/a/f"]);
+}
+
+#[tokio::test]
 async fn resolves_paths_from_the_root_one_segment_at_a_time() {
     let cluster = Cluster::start(1, workers(1), 16).await;
     let store = &cluster.meta[0];

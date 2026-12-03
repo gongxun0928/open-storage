@@ -138,13 +138,35 @@ async fn exercise(backend: MetaBackend) {
     drop(c);
     drop(other);
     h.shutdown().await.unwrap();
+    let applied = || {
+        let db = backend::Store::open(MetaBackend::RocksDb, dir.path()).unwrap();
+        let id =
+            backend::fetch::<open_consensus::openraft::LogId<u64>>(db.0.lock().as_ref(), b"last")
+                .unwrap()
+                .unwrap();
+        id.index
+    };
+    let before = (backend == MetaBackend::RocksDb).then(applied);
     let h = start_with_ufs_factory(config, factory).await.unwrap();
     let mut c = MetaServiceClient::connect(format!("http://{}", h.addr()))
         .await
         .unwrap();
     let n = c.get_attr(get).await.unwrap().into_inner();
     assert_eq!((n.file_version, n.mount_rev, n.size), (3, 3, 5));
+    if before.is_some() {
+        for i in 0..600 {
+            u.put(&format!("batch/{i}"), b"x");
+        }
+        let result = c.import(import("batch/", true)).await.unwrap().into_inner();
+        assert_eq!((result.imported_dirs, result.imported_files), (1, 600));
+        let result = c.import(import("batch/", true)).await.unwrap().into_inner();
+        assert_eq!((result.imported_dirs, result.imported_files), (0, 600));
+    }
     h.shutdown().await.unwrap();
+    if let Some(before) = before {
+        // Includes leader election, both roots and both listing markers.
+        assert!(applied() - before <= 16);
+    }
     registry.abort();
 }
 #[tokio::test]
@@ -171,7 +193,7 @@ async fn snapshot_install_replaces_tree_allocator_and_applied_position() {
         let entry = |idx, path: &str| Entry::<Config> {
             log_id: LogId::new(CommittedLeaderId::new(1, 1), idx),
             payload: EntryPayload::Normal(
-                backend::encode(&tree::Command::Import {
+                backend::encode(&tree::Command::Import(tree::ImportEntry {
                     mount: 1,
                     rev: 1,
                     name: "ds".into(),
@@ -179,7 +201,7 @@ async fn snapshot_install_replaces_tree_allocator_and_applied_position() {
                     path: path.into(),
                     expected: 0,
                     object: None,
-                })
+                }))
                 .unwrap(),
             ),
         };
@@ -351,6 +373,26 @@ async fn lazy_tree_and_negative_cache() {
     c.lookup(lookup(b, "new")).await.unwrap();
     c.read_dir(listing(a)).await.unwrap();
     assert_eq!(counts(), (4, 6));
+    c.import(ImportRequest {
+        mount_id: 7,
+        ufs_rel_path: "a/".into(),
+        recursive: true,
+    })
+    .await
+    .unwrap();
+    let imported_counts = counts();
+    tokio::time::sleep(ttl).await;
+    c.read_dir(listing(b)).await.unwrap();
+    let resolved = c
+        .stat_path(StatPathRequest {
+            path: "//models/a/b/f/".into(),
+            root_shard_end: 0,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(resolved, f);
+    assert_eq!(counts(), imported_counts);
     h.shutdown().await.unwrap();
     let h = start_with_ufs_factory(cfg, factory).await.unwrap();
     let mut c = MetaServiceClient::connect(format!("http://{}", h.addr()))
@@ -366,7 +408,7 @@ async fn lazy_tree_and_negative_cache() {
         .into_inner(),
         f
     );
-    assert_eq!(counts(), (4, 6));
+    assert_eq!(counts(), imported_counts);
     h.shutdown().await.unwrap();
     server.abort();
 }

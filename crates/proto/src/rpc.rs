@@ -11,6 +11,11 @@
 
 use open_common::SlotEntry;
 
+/// A cooperating Master waits out this interval after committing a mount mutation.
+/// MetaStores count it from before sending ListMounts, including network transit.
+pub const MOUNT_LEASE: std::time::Duration = std::time::Duration::from_millis(100);
+pub const MOUNT_LEASE_HEADER: &str = "x-open-mount-lease-100ms";
+
 /// Generated protobuf and gRPC code. The Rust path mirrors the proto package:
 /// `open.master.v1` becomes `pb::master::v1`.
 pub mod pb {

@@ -220,3 +220,68 @@ impl Running {
         outcome
     }
 }
+
+#[cfg(all(
+    test,
+    feature = "role-master",
+    feature = "role-metastore",
+    feature = "role-client"
+))]
+#[tokio::test]
+async fn mount_deletion_revokes_cached_paths_and_inode_reads() -> anyhow::Result<()> {
+    use open_common::{
+        ClientConfig, DEFAULT_BLOCK_SIZE, Error, MasterConfig, MetaBackend, MetaStoreConfig,
+        MountConfig,
+    };
+    let dir = tempfile::tempdir()?;
+    let ephemeral = "127.0.0.1:0".parse()?;
+    let reserved = std::net::TcpListener::bind(ephemeral)?;
+    let mut master_cfg = MasterConfig {
+        listen_addr: ephemeral,
+        data_dir: dir.path().join("master"),
+        metastore_addrs: vec![format!("http://{}", reserved.local_addr()?)],
+        ..Default::default()
+    };
+    master_cfg.raft.peers.insert(1, ephemeral);
+    let master = open_master::start(master_cfg).await?;
+    let endpoint = format!("http://{}", master.addr());
+    let mut meta_cfg = MetaStoreConfig {
+        listen_addr: reserved.local_addr()?,
+        master_addr: endpoint.clone(),
+        backend: MetaBackend::Memory,
+        data_dir: dir.path().join("meta"),
+        ..Default::default()
+    };
+    drop(reserved);
+    meta_cfg.raft.peers.insert(1, ephemeral);
+    let meta = open_metastore::start(meta_cfg).await?;
+    let fs = open_client::CacheFileSystem::connect(ClientConfig {
+        master_addr: endpoint,
+        ..Default::default()
+    })
+    .await?;
+    let mount = fs
+        .create_mount(
+            "ds",
+            &MountConfig {
+                endpoint: "http://localhost".into(),
+                region: "r".into(),
+                bucket: "bucket".into(),
+                prefix: String::new(),
+                credentials: open_common::UfsCredentials::Reference("test".into()),
+                block_size: DEFAULT_BLOCK_SIZE,
+            },
+        )
+        .await?;
+    let root = fs.stat("/ds").await?;
+    fs.delete_mount(mount.mount_id).await?;
+    assert!(matches!(fs.stat("/ds").await, Err(Error::NotFound(_))));
+    assert!(matches!(
+        fs.read_dir(root.inode_id).await,
+        Err(Error::NotFound(_))
+    ));
+    assert!(matches!(fs.open("/ds/file").await, Err(Error::NotFound(_))));
+    meta.shutdown().await?;
+    master.shutdown().await?;
+    Ok(())
+}

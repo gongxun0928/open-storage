@@ -305,6 +305,13 @@ use tonic::{Request, Response, Status};
 type TestRpc<T> = std::result::Result<Response<T>, Status>;
 #[tonic::async_trait]
 impl meta::meta_service_server::MetaService for JobPeers {
+    async fn stat_path(
+        &self,
+        _: Request<meta::StatPathRequest>,
+    ) -> std::result::Result<Response<meta::InodeAttr>, Status> {
+        Err(Status::unimplemented("legacy peer"))
+    }
+
     async fn lookup(&self, r: Request<meta::LookupRequest>) -> TestRpc<meta::InodeAttr> {
         assert_eq!(r.get_ref().name, "ds");
         Ok(Response::new(meta::InodeAttr {

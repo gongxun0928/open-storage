@@ -70,10 +70,7 @@ pub async fn start_with_options(
     factory: UfsFactory,
     options: ReadOptions,
 ) -> Result<MetaStoreHandle> {
-    use open_proto::rpc::pb::{
-        master::v1::mount_service_client::MountServiceClient,
-        metastore::v1::meta_service_server::MetaServiceServer,
-    };
+    use open_proto::rpc::pb::metastore::v1::meta_service_server::MetaServiceServer;
     let listener = tokio::net::TcpListener::bind(config.listen_addr).await?;
     let addr = listener.local_addr()?;
     let masters: Vec<_> = config
@@ -87,7 +84,7 @@ pub async fn start_with_options(
                 .connect_timeout(std::time::Duration::from_secs(2))
                 .timeout(std::time::Duration::from_secs(5))
                 .connect_lazy();
-            Ok(MountServiceClient::new(ch))
+            Ok(ch)
         })
         .collect::<Result<Vec<_>>>()?;
     if masters.is_empty() {
@@ -131,6 +128,7 @@ pub async fn start_with_options(
         listing_ttl: options.listing_ttl,
         listings: std::array::from_fn(|_| Default::default()),
         cache: Default::default(),
+        mount_refresh: Default::default(),
         locks: std::array::from_fn(|_| Default::default()),
     };
     let (tx, rx) = oneshot::channel();
@@ -138,7 +136,8 @@ pub async fn start_with_options(
         let res = tonic::transport::Server::builder()
             .add_service(MetaServiceServer::new(svc))
             .serve_with_incoming_shutdown(
-                tokio_stream::wrappers::TcpListenerStream::new(listener),
+                tonic::transport::server::TcpIncoming::from_listener(listener, true, None)
+                    .expect("pre-bound TCP listener"),
                 async {
                     let _ = rx.await;
                 },

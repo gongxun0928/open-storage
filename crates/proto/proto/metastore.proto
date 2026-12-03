@@ -78,7 +78,14 @@ message RefreshRequest {
   uint64 expected_version = 2;
 }
 
+message StatPathRequest {
+  string path = 1;
+  // Inclusive end of the root shard from GetTopology. Zero means a single shard.
+  uint64 root_shard_end = 2;
+}
+
 service MetaService {
+  rpc StatPath(StatPathRequest) returns (InodeAttr);
   // Fails with `NotFound` when `name` does not exist below `parent_id`.
   rpc Lookup(LookupRequest) returns (InodeAttr);
   rpc GetAttr(GetAttrRequest) returns (InodeAttr);
