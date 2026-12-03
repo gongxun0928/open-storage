@@ -16,7 +16,7 @@ pub(crate) enum Listed<'a> {
 
 impl Service {
     pub(crate) fn child(&self, parent: u64, name: &str) -> open_common::Result<Option<Inode>> {
-        let id = fetch(self.db.0.lock().as_ref(), &child_key(parent, name))?;
+        let id = fetch(self.db.backend.as_ref(), &child_key(parent, name))?;
         id.map(|id| self.inode(id)).transpose()
     }
 
@@ -78,8 +78,7 @@ impl Service {
             None => {
                 if self
                     .cache
-                    .lock()
-                    .await
+                    .read()
                     .missing
                     .get(&key)
                     .is_some_and(|t| t.elapsed() < self.negative_ttl)
@@ -94,7 +93,7 @@ impl Service {
                             .await
                             .map_err(status)?;
                         if page.entries.is_empty() {
-                            let mut cache = self.cache.lock().await;
+                            let mut cache = self.cache.write();
                             if cache.swept.is_none_or(|t| t.elapsed() >= self.negative_ttl) {
                                 cache.missing.retain(|_, t| t.elapsed() < self.negative_ttl);
                                 cache.swept = Some(Instant::now());
@@ -109,7 +108,7 @@ impl Service {
             }
         };
         self.persist(m, path, 0, object).await?;
-        self.cache.lock().await.missing.remove(&key);
+        self.cache.write().missing.remove(&key);
         self.child(parent, name)
             .map_err(status)?
             .ok_or_else(|| Status::internal("missing committed entry"))
@@ -122,8 +121,7 @@ impl Service {
         let (m, u) = self.mount(dir.mount).await?;
         if self
             .cache
-            .lock()
-            .await
+            .read()
             .listed
             .get(&dir.id)
             .is_some_and(|t| t.elapsed() < self.listing_ttl)
@@ -134,8 +132,7 @@ impl Service {
         let key = crate::tree::listed_key(dir.mount, prefix.trim_end_matches('/'));
         if self
             .db
-            .0
-            .lock()
+            .backend
             .get(&key)
             .map_err(crate::service::internal)?
             .is_some()
@@ -184,11 +181,7 @@ impl Service {
                 break;
             }
         }
-        self.cache
-            .lock()
-            .await
-            .listed
-            .insert(dir.id, Instant::now());
+        self.cache.write().listed.insert(dir.id, Instant::now());
         Ok(())
     }
 }

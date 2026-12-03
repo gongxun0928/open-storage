@@ -141,7 +141,7 @@ async fn exercise(backend: MetaBackend) {
     let applied = || {
         let db = backend::Store::open(MetaBackend::RocksDb, dir.path()).unwrap();
         let id =
-            backend::fetch::<open_consensus::openraft::LogId<u64>>(db.0.lock().as_ref(), b"last")
+            backend::fetch::<open_consensus::openraft::LogId<u64>>(db.backend.as_ref(), b"last")
                 .unwrap()
                 .unwrap();
         id.index
@@ -224,8 +224,8 @@ async fn snapshot_install_replaces_tree_allocator_and_applied_position() {
             restored.applied_state().await.unwrap()
         );
         assert_eq!(
-            db.0.lock().scan(b"d", b"", usize::MAX).unwrap(),
-            restored.0.lock().scan(b"d", b"", usize::MAX).unwrap()
+            db.backend.scan(b"d", b"", usize::MAX).unwrap(),
+            restored.backend.scan(b"d", b"", usize::MAX).unwrap()
         );
     }
 }
@@ -552,4 +552,22 @@ async fn follower_reads_across_leader_crash() {
         thread.join().unwrap();
     }
     server.abort();
+}
+
+#[test]
+fn rocks_read_view_survives_concurrent_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = backend::Store::open(MetaBackend::RocksDb, dir.path()).unwrap();
+    let view = store.backend.view();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            assert!(store.backend.get(b"key").unwrap().is_none());
+            store
+                .backend
+                .commit(backend::Records::from([(b"key".to_vec(), vec![1])]), false)
+                .unwrap();
+        });
+    });
+    assert!(view.get(b"key").unwrap().is_none());
+    assert_eq!(store.backend.get(b"key").unwrap(), Some(vec![1]));
 }

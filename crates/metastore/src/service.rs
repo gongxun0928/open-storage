@@ -57,13 +57,29 @@ pub struct Cache {
     pub(crate) swept: Option<std::time::Instant>,
     stores: HashMap<u32, Arc<dyn ObjectStore>>,
 }
+#[derive(Default)]
+pub struct ReadBatch {
+    running: bool,
+    pending: Vec<tokio::sync::oneshot::Sender<Result<(), Status>>>,
+}
+impl ReadBatch {
+    fn enqueue(&mut self, waiter: tokio::sync::oneshot::Sender<Result<(), Status>>) -> bool {
+        self.pending.push(waiter);
+        !std::mem::replace(&mut self.running, true)
+    }
+    fn take(&mut self) -> Vec<tokio::sync::oneshot::Sender<Result<(), Status>>> {
+        self.running = !self.pending.is_empty();
+        std::mem::take(&mut self.pending)
+    }
+}
 pub struct Service {
     pub db: Store,
     pub node: RaftNode,
     pub masters: Vec<Channel>,
     pub master_idx: std::sync::atomic::AtomicUsize,
     pub factory: UfsFactory,
-    pub cache: Mutex<Cache>,
+    pub cache: parking_lot::RwLock<Cache>,
+    pub reads: Arc<parking_lot::Mutex<ReadBatch>>,
     pub mount_refresh: Mutex<()>,
     pub peers: std::collections::BTreeMap<u64, Channel>,
     pub negative_ttl: std::time::Duration,
@@ -72,24 +88,28 @@ pub struct Service {
     pub locks: [Mutex<()>; 128],
 }
 impl Service {
-    pub(crate) async fn sync_mounts(&self) -> Result<tokio::sync::MutexGuard<'_, Cache>, Status> {
-        let cache = self.cache.lock().await;
-        if cache
-            .mount_expiry
-            .is_some_and(|t| t > std::time::Instant::now())
+    pub(crate) async fn sync_mounts(
+        &self,
+    ) -> Result<parking_lot::RwLockReadGuard<'_, Cache>, Status> {
         {
-            return Ok(cache);
+            let cache = self.cache.read();
+            if cache
+                .mount_expiry
+                .is_some_and(|t| t > std::time::Instant::now())
+            {
+                return Ok(cache);
+            }
         }
-        drop(cache);
         let _refresh = self.mount_refresh.lock().await;
-        let cache = self.cache.lock().await;
-        if cache
-            .mount_expiry
-            .is_some_and(|t| t > std::time::Instant::now())
         {
-            return Ok(cache);
+            let cache = self.cache.read();
+            if cache
+                .mount_expiry
+                .is_some_and(|t| t > std::time::Instant::now())
+            {
+                return Ok(cache);
+            }
         }
-        drop(cache);
         let mut expiry = None;
         let start = self.master_idx.load(std::sync::atomic::Ordering::Relaxed) % self.masters.len();
         let mut last_err = Status::unavailable("no master endpoints");
@@ -121,7 +141,7 @@ impl Service {
             .into_iter()
             .map(|m| (m.mount_id, m))
             .collect();
-        let mut c = self.cache.lock().await;
+        let mut c = self.cache.write();
         c.mount_expiry = expiry;
         let Cache {
             stores,
@@ -135,7 +155,7 @@ impl Service {
             .map(|m| (m.name.clone(), m.mount_id))
             .collect();
         *old = mounts;
-        Ok(c)
+        Ok(parking_lot::RwLockWriteGuard::downgrade(c))
     }
     async fn named_mount(&self, name: &str) -> Result<master::MountInfo, Status> {
         let cache = self.sync_mounts().await?;
@@ -146,7 +166,7 @@ impl Service {
             .cloned()
             .ok_or_else(|| Status::not_found("mount missing"))
     }
-    async fn registry(&self, id: u32) -> Result<tokio::sync::MutexGuard<'_, Cache>, Status> {
+    async fn registry(&self, id: u32) -> Result<parking_lot::RwLockReadGuard<'_, Cache>, Status> {
         let c = self.sync_mounts().await?;
         if !c.mounts.contains_key(&id) {
             return Err(Status::not_found("mount missing"));
@@ -157,8 +177,18 @@ impl Service {
         &self,
         id: u32,
     ) -> Result<(master::MountInfo, Arc<dyn ObjectStore>), Status> {
-        let mut c = self.registry(id).await?;
-        let m = c.mounts[&id].clone();
+        {
+            let c = self.registry(id).await?;
+            if let Some(store) = c.stores.get(&id) {
+                return Ok((c.mounts[&id].clone(), store.clone()));
+            }
+        }
+        let mut c = self.cache.write();
+        let m = c
+            .mounts
+            .get(&id)
+            .ok_or_else(|| Status::not_found("mount missing"))?
+            .clone();
         let u = match c.stores.get(&id) {
             Some(u) => u.clone(),
             None => {
@@ -229,11 +259,32 @@ impl Service {
         Ok(Response::new(parent))
     }
     async fn read(&self) -> Result<(), Status> {
-        self.node
-            .ensure_linearizable()
-            .await
-            .map(|_| ())
-            .map_err(|e| Status::unavailable(e.to_string()))
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        {
+            if self.reads.lock().enqueue(tx) {
+                let reads = self.reads.clone();
+                let node = self.node.clone();
+                tokio::spawn(async move {
+                    loop {
+                        // Seal the batch before requesting its quorum confirmation.
+                        let batch = reads.lock().take();
+                        if batch.is_empty() {
+                            return;
+                        }
+                        let result = node
+                            .ensure_linearizable()
+                            .await
+                            .map(|_| ())
+                            .map_err(|e| Status::unavailable(e.to_string()));
+                        for waiter in batch {
+                            let _ = waiter.send(result.clone());
+                        }
+                    }
+                });
+            }
+        }
+        rx.await
+            .map_err(|_| Status::unavailable("read barrier stopped"))?
     }
     async fn read_target<T>(
         &self,
@@ -259,7 +310,7 @@ impl Service {
         Ok(None)
     }
     pub(crate) fn inode(&self, id: u64) -> open_common::Result<Inode> {
-        fetch(self.db.0.lock().as_ref(), &inode_key(id))?
+        fetch(self.db.backend.as_ref(), &inode_key(id))?
             .ok_or_else(|| Error::NotFound("inode missing".into()))
     }
     async fn attr(&self, n: Inode) -> Result<InodeAttr, Status> {
@@ -331,7 +382,7 @@ impl Service {
     }
     fn expected(&self, m: &master::MountInfo, path: &str) -> std::io::Result<u64> {
         Ok({
-            let db = self.db.0.lock();
+            let db = self.db.backend.view();
             let mut id = Some(ROOT_INODE_ID);
             for name in
                 std::iter::once(m.name.as_str()).chain(path.split('/').filter(|s| !s.is_empty()))
@@ -507,7 +558,7 @@ impl meta_service_server::MetaService for Service {
         if !r.page_token.is_empty() {
             start.push(0)
         }
-        let db = self.db.0.lock();
+        let db = self.db.backend.view();
         let rows = db
             .scan(&start, &child_key(r.dir_id, ""), limit + 1)
             .map_err(internal)?;
@@ -685,5 +736,23 @@ impl meta_service_server::MetaService for Service {
             unreachable!()
         };
         Ok(Response::new(n.into()))
+    }
+}
+
+#[cfg(test)]
+mod read_batch_tests {
+    use super::*;
+    #[test]
+    fn late_reads_require_another_quorum_round() {
+        let mut state = ReadBatch::default();
+        let waiter = || tokio::sync::oneshot::channel().0;
+        assert!(state.enqueue(waiter()));
+        assert!(!state.enqueue(waiter()));
+        let sealed = state.take();
+        assert!(!state.enqueue(waiter()));
+        assert_eq!(sealed.len(), 2);
+        assert_eq!(state.take().len(), 1);
+        assert!(state.take().is_empty());
+        assert!(state.enqueue(waiter()));
     }
 }
