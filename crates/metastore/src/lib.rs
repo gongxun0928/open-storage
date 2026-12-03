@@ -127,6 +127,7 @@ pub async fn start_with_options(
         negative_ttl: options.negative_ttl,
         listing_ttl: options.listing_ttl,
         listings: std::array::from_fn(|_| Default::default()),
+        reads: Default::default(),
         cache: Default::default(),
         mount_refresh: Default::default(),
         locks: std::array::from_fn(|_| Default::default()),

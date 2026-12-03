@@ -22,7 +22,7 @@ fn err(e: io::Error) -> Err {
     )
     .into()
 }
-fn position(db: &dyn MetaBackendStore) -> io::Result<(Option<Id>, Members)> {
+fn position(db: &dyn ReadView) -> io::Result<(Option<Id>, Members)> {
     Ok((
         fetch(db, b"last")?,
         fetch(db, b"members")?.unwrap_or_default(),
@@ -36,15 +36,21 @@ fn snap(meta: Meta, data: Vec<u8>) -> Snapshot<Config> {
 }
 impl RaftSnapshotBuilder<Config> for Store {
     async fn build_snapshot(&mut self) -> Result<Snapshot<Config>, Err> {
-        let mut db = self.0.lock();
-        let (last_log_id, last_membership) = position(db.as_ref()).map_err(err)?;
+        let _snapshot = self.snapshot.lock();
+        let db = &self.backend;
+        let ((last_log_id, last_membership), rows) = {
+            let view = db.view();
+            (
+                position(view.as_ref()).map_err(err)?,
+                view.scan(b"d", b"", usize::MAX).map_err(err)?,
+            )
+        };
         let meta = Meta {
             last_log_id,
             last_membership,
             snapshot_id: format!("{last_log_id:?}"),
         };
-        // Replicated keys all sort after the local snapshot key.
-        let rows = db.scan(b"d", b"", usize::MAX).map_err(err)?;
+
         let bytes = encode(&rows).map_err(err)?;
         db.commit(
             Records::from([(
@@ -63,7 +69,7 @@ impl RaftStateMachine<Config> for Store {
         self.clone()
     }
     async fn applied_state(&mut self) -> Result<(Option<Id>, Members), Err> {
-        position(self.0.lock().as_ref()).map_err(err)
+        position(self.backend.view().as_ref()).map_err(err)
     }
     async fn apply<I>(&mut self, entries: I) -> Result<Vec<Vec<u8>>, Err>
     where
@@ -71,7 +77,7 @@ impl RaftStateMachine<Config> for Store {
         I::IntoIter: Send,
     {
         let mut out = vec![];
-        let mut db = self.0.lock();
+        let db = &self.backend;
         for e in entries {
             let mut batch = Records::new();
             let response = match e.payload {
@@ -123,10 +129,11 @@ impl RaftStateMachine<Config> for Store {
             return Err(err(io::Error::other("snapshot position mismatch")));
         }
         rows.insert(b"@snapshot".to_vec(), encode(&(meta, bytes)).map_err(err)?);
-        self.0.lock().commit(rows, true).map_err(err)
+        let _install = self.snapshot.lock();
+        self.backend.commit(rows, true).map_err(err)
     }
     async fn get_current_snapshot(&mut self) -> Result<Option<Snapshot<Config>>, Err> {
-        Ok(fetch(self.0.lock().as_ref(), b"@snapshot")
+        Ok(fetch(self.backend.as_ref(), b"@snapshot")
             .map_err(err)?
             .map(|(m, b)| snap(m, b)))
     }
