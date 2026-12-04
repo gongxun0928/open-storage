@@ -168,12 +168,27 @@ pub struct DiskConfig {
     pub capacity_bytes: u64,
 }
 
+/// Foyer needs four regions per disk. Each must fit a blob index page,
+/// followed by the page-aligned payload and a page for its key and header.
+pub const CACHE_PAGE: u64 = 4096;
+pub fn max_cache_block_size(capacity: u64) -> u32 {
+    let pages = capacity / CACHE_PAGE;
+    // Foyer 0.22 reserves a 16-byte tombstone for each possible data page.
+    let tombstone_pages = pages.div_ceil(CACHE_PAGE / 16);
+    let region = (pages - tombstone_pages) / 4 * CACHE_PAGE;
+    region
+        .saturating_sub(2 * CACHE_PAGE)
+        .min(u64::from(crate::MAX_BLOCK_SIZE)) as u32
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WorkerConfig {
     pub internal_token: InternalToken,
     /// Foreground read deadline, including time waiting for a slot.
     pub read_timeout_ms: u64,
+    /// Each cache disk must admit at least this logical block size.
+    pub cache_block_size: u32,
     pub worker_key: String,
     /// Data-plane TCP address (`ReadBlock`, PeerSource). Must be routable
     /// from clients and peers, so not `0.0.0.0`.
@@ -192,6 +207,7 @@ impl Default for WorkerConfig {
         Self {
             internal_token: Default::default(),
             read_timeout_ms: 30_000,
+            cache_block_size: crate::DEFAULT_BLOCK_SIZE,
             worker_key: String::new(),
             data_addr: SocketAddr::from(([127, 0, 0, 1], 9201)),
             control_addr: SocketAddr::from(([127, 0, 0, 1], 9200)),

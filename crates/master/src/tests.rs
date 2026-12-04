@@ -117,12 +117,43 @@ async fn mount_revisions_and_cluster_views() {
         data_addr: "data".into(),
         ..Default::default()
     };
+    let too_small = DiskInfo {
+        capacity_bytes: 4 << 20,
+        ..Default::default()
+    };
+    assert_eq!(
+        c.register_worker(RegisterWorkerRequest {
+            disks: vec![too_small],
+            ..worker.clone()
+        })
+        .await
+        .unwrap_err()
+        .code(),
+        tonic::Code::InvalidArgument
+    );
+    let worker = RegisterWorkerRequest {
+        disks: vec![DiskInfo {
+            capacity_bytes: 32 << 20,
+            ..Default::default()
+        }],
+        ..worker
+    };
     let id = c
         .register_worker(worker.clone())
         .await
         .unwrap()
         .into_inner()
         .worker_id;
+    assert_eq!(
+        m.create_mount(CreateMountRequest {
+            block_size: 64 << 20,
+            ..create("too-large")
+        })
+        .await
+        .unwrap_err()
+        .code(),
+        tonic::Code::InvalidArgument
+    );
     let restart = c
         .register_worker(worker.clone())
         .await

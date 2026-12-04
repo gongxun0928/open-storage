@@ -107,17 +107,46 @@ pub struct ShardedFoyerStore {
     unavailable: Vec<DiskStatus>,
 }
 
-impl Disk {
-    async fn open(config: &DiskConfig) -> Result<Self> {
-        let (id, lock) = identity(&config.path)?;
-        let capacity = usize::try_from(config.capacity_bytes)
-            .map_err(|e| Error::InvalidArgument(e.to_string()))?;
-        let block_size = (capacity / 16).clamp(64 << 10, 64 << 20) & !4095;
-        if block_size < 16384 || capacity < block_size * 4 {
-            return Err(Error::InvalidArgument("cache device too small".into()));
+fn region_size(capacity: usize, required: u32) -> Result<usize> {
+    open_common::validate_block_size(required)?;
+    let supported = open_common::config::max_cache_block_size(capacity as u64);
+    if supported < required {
+        return Err(Error::InvalidArgument(format!(
+            "cache capacity {capacity} cannot hold four regions for {required}-byte blocks"
+        )));
+    }
+    Ok(supported as usize + 2 * open_common::config::CACHE_PAGE as usize)
+}
+
+// FsDevice numbers its partition files consecutively. After region growth,
+// files above the new partition count would otherwise keep consuming disk
+// space outside the capacity accounted by Foyer. The caller holds disk.meta's
+// directory lock and has already opened and recovered the active partitions.
+fn remove_unused_partitions(directory: &Path, count: usize) -> std::io::Result<()> {
+    const PREFIX: &str = "foyer-storage-direct-fs-";
+    for entry in fs::read_dir(directory)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(digits) = name.to_str().and_then(|name| name.strip_prefix(PREFIX)) else {
+            continue;
+        };
+        if let Ok(id) = digits.parse::<usize>()
+            && id >= count
+            && digits == format!("{id:08}")
+            && entry.file_type()?.is_file()
+        {
+            fs::remove_file(entry.path())?;
         }
+    }
+    Ok(())
+}
+
+impl Disk {
+    async fn open(config: &DiskConfig, capacity: usize, block_size: usize) -> Result<Self> {
+        let (id, lock) = identity(&config.path)?;
         let buffer_pool_size = (block_size * 2).min(capacity / 4).max(block_size);
-        let device = FsDeviceBuilder::new(config.path.join("cache"))
+        let directory = config.path.join("cache");
+        let device = FsDeviceBuilder::new(&directory)
             .with_capacity(capacity)
             .build()
             .map_err(cache_error)?;
@@ -129,6 +158,7 @@ impl Disk {
             .storage()
             .with_engine_config(
                 BlockEngineConfig::new(device)
+                    .with_blob_index_size(open_common::config::CACHE_PAGE as usize)
                     .with_block_size(block_size)
                     .with_buffer_pool_size(buffer_pool_size)
                     .with_submit_queue_size_threshold(256 << 20)
@@ -137,6 +167,12 @@ impl Disk {
             .build()
             .await
             .map_err(cache_error)?;
+        if let Err(error) =
+            remove_unused_partitions(&directory, cache.storage().device().partitions())
+        {
+            cache.close().await.map_err(cache_error)?;
+            return Err(error.into());
+        }
         Ok(Self {
             id,
             config: config.clone(),
@@ -153,10 +189,17 @@ fn cache_error(e: foyer::Error) -> Error {
 
 impl ShardedFoyerStore {
     pub async fn open(configs: &[DiskConfig]) -> Result<Self> {
+        Self::open_for_blocks(configs, open_common::DEFAULT_BLOCK_SIZE).await
+    }
+
+    pub(crate) async fn open_for_blocks(configs: &[DiskConfig], required: u32) -> Result<Self> {
         let mut disks = Vec::new();
         let mut unavailable = Vec::new();
         for config in configs {
-            match Disk::open(config).await {
+            let capacity = usize::try_from(config.capacity_bytes)
+                .map_err(|e| Error::InvalidArgument(e.to_string()))?;
+            let region = region_size(capacity, required)?;
+            match Disk::open(config, capacity, region).await {
                 Ok(disk) if disks.iter().any(|d: &Disk| d.id == disk.id) => {
                     return Err(Error::InvalidArgument("duplicate disk identity".into()));
                 }
@@ -285,6 +328,68 @@ impl LocalBlockStore for ShardedFoyerStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn complete_block_survives_disk_reopen() {
+        for (capacity_bytes, block_size) in [(32 << 20, 2 << 20), (512 << 20, 64 << 20)] {
+            let root = tempfile::tempdir().unwrap();
+            let configs = [DiskConfig {
+                path: root.path().into(),
+                capacity_bytes,
+            }];
+            let key = BlockKey::new(2, 1, 0);
+            let data = Bytes::from(vec![17; block_size as usize]);
+            let store = ShardedFoyerStore::open_for_blocks(&configs, block_size)
+                .await
+                .unwrap();
+            store.put(key, data.clone()).await.unwrap();
+            store.close().await.unwrap();
+            drop(store);
+            let store = ShardedFoyerStore::open_for_blocks(&configs, block_size)
+                .await
+                .unwrap();
+            assert_eq!(store.get(&key).await.unwrap().unwrap(), data);
+            store.close().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn larger_regions_reclaim_obsolete_cache_partitions() {
+        let root = tempfile::tempdir().unwrap();
+        let config = DiskConfig {
+            path: root.path().into(),
+            capacity_bytes: 32 << 20,
+        };
+        let old = Disk::open(&config, 32 << 20, 2 << 20).await.unwrap();
+        let old_count = old.cache.storage().device().partitions();
+        old.cache.close().await.unwrap();
+        drop(old);
+        let extra = root.path().join("cache/keep");
+        fs::write(&extra, b"keep").unwrap();
+        let store = ShardedFoyerStore::open(&[config]).await.unwrap();
+        let count = store.disks[0].cache.storage().device().partitions();
+        assert!(count < old_count);
+        assert_eq!(
+            fs::read_dir(root.path().join("cache")).unwrap().count(),
+            count + 1
+        );
+        assert_eq!(fs::read(extra).unwrap(), b"keep");
+        store.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn too_small_for_configured_block_fails_before_opening_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = DiskConfig {
+            path: dir.path().join("cache"),
+            capacity_bytes: 32 << 20,
+        };
+        assert!(matches!(
+            ShardedFoyerStore::open_for_blocks(std::slice::from_ref(&config), 64 << 20).await,
+            Err(Error::InvalidArgument(_))
+        ));
+        assert!(!config.path.exists());
+    }
 
     #[tokio::test]
     async fn offline_disk_leaves_routing_set() {

@@ -48,6 +48,9 @@ impl Service {
         match bincode::deserialize(&res.data).map_err(|e| Status::internal(e.to_string()))? {
             Reply::Missing if worker_command => Err(Status::not_found("worker not registered")),
             Reply::Missing => Err(Status::not_found("unknown mount, worker or job")),
+            Reply::DiskTooSmall(capacity, block_size) => Err(Status::invalid_argument(format!(
+                "cache capacity {capacity} cannot accommodate {block_size}-byte mount blocks"
+            ))),
             Reply::Conflict => Err(Status::aborted("job state changed")),
             Reply::Duplicate => Err(Status::already_exists("mount name in use")),
             Reply::Exhausted => Err(Status::resource_exhausted("id space exhausted")),
@@ -139,7 +142,7 @@ impl mount_service_server::MountService for Service {
         };
         c.validate()
             .map_err(|e| Status::invalid_argument(e.to_string()))?;
-        let Reply::Mount(m) = self.write(Command::Create(r.name, c)).await? else {
+        let Reply::Mount(m) = self.write(Command::CreateChecked(r.name, c)).await? else {
             unreachable!()
         };
         tokio::time::sleep(open_proto::rpc::MOUNT_LEASE).await;
@@ -212,7 +215,7 @@ impl cluster_service_server::ClusterService for Service {
             status: vec![],
         };
         let Reply::Id(id) = self
-            .write(Command::RegisterKey(
+            .write(Command::RegisterChecked(
                 key,
                 w,
                 self.cfg.slot_count,

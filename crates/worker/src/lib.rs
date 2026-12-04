@@ -84,7 +84,8 @@ pub async fn start_with_ufs_factory(
     if master_addrs.is_empty() {
         return Err(Error::InvalidArgument("empty master_addr".into()));
     }
-    let store = Arc::new(ShardedFoyerStore::open(&config.disks).await?);
+    let store =
+        Arc::new(ShardedFoyerStore::open_for_blocks(&config.disks, config.cache_block_size).await?);
     let register = RegisterWorkerRequest {
         worker_key: config.worker_key.clone(),
         worker_id: 0,
@@ -110,6 +111,9 @@ pub async fn start_with_ufs_factory(
                     master_opt = Some(client);
                     reg_opt = Some(resp.into_inner());
                     break;
+                }
+                Err(e) if e.code() == tonic::Code::InvalidArgument => {
+                    return Err(Error::InvalidArgument(e.message().into()));
                 }
                 Err(e) => last_err = e.to_string(),
             },
