@@ -48,8 +48,35 @@ async fn mount_revisions_and_cluster_views() {
         .unwrap()
         .into_inner()
         .worker_id;
-    let second = c.register_worker(worker).await.unwrap().into_inner();
-    assert_eq!(second.view.unwrap().mounts.len(), 1);
+    let restart = c
+        .register_worker(worker.clone())
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(restart.worker_id, id);
+    let second = c
+        .register_worker(RegisterWorkerRequest {
+            worker_key: "rack-b".into(),
+            ..worker
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(second.view.as_ref().unwrap().mounts.len(), 1);
+    let moved = c
+        .register_worker(RegisterWorkerRequest {
+            worker_key: "rack-b".into(),
+            data_addr: "moved".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(second.worker_id, moved.worker_id);
+    assert_eq!(
+        moved.view.unwrap().slot_table,
+        second.view.unwrap().slot_table
+    );
     let rotated = m
         .update_mount_credentials(UpdateMountCredentialsRequest {
             mount_id: 1,
@@ -91,19 +118,64 @@ async fn mount_revisions_and_cluster_views() {
             tokio::time::sleep(Duration::from_millis(50)).await;
             let v = c.heartbeat(beat.clone()).await.unwrap().into_inner();
             if v.workers.len() == 1 {
-                assert!(
-                    v.slot_table
-                        .unwrap()
-                        .entries
-                        .iter()
-                        .all(|e| e.primary == id)
-                );
+                assert_eq!(v.slot_table.unwrap(), table);
                 break;
             }
         }
     })
     .await
     .unwrap();
+    let members = c
+        .list_workers(ListWorkersRequest {})
+        .await
+        .unwrap()
+        .into_inner()
+        .workers;
+    assert!(
+        members
+            .iter()
+            .any(|w| w.worker_key == "rack-b" && !w.online)
+    );
+    let recovered = c
+        .heartbeat(HeartbeatRequest {
+            worker_id: second.worker_id,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(recovered.slot_table.unwrap(), table);
+    assert!(
+        recovered
+            .workers
+            .iter()
+            .any(|w| w.worker_id == second.worker_id)
+    );
+    c.remove_worker(RemoveWorkerRequest {
+        worker_id: second.worker_id,
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        c.heartbeat(HeartbeatRequest {
+            worker_id: second.worker_id,
+            ..Default::default()
+        })
+        .await
+        .unwrap_err()
+        .code(),
+        tonic::Code::NotFound
+    );
+    assert_eq!(
+        c.get_topology(GetTopologyRequest {})
+            .await
+            .unwrap()
+            .into_inner()
+            .slot_table
+            .unwrap()
+            .version,
+        table.version + 1
+    );
     m.delete_mount(DeleteMountRequest { mount_id: 1 })
         .await
         .unwrap();

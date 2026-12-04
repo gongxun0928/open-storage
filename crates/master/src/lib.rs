@@ -61,11 +61,13 @@ pub async fn start(config: MasterConfig) -> Result<MasterHandle> {
             tick.tick().await;
             let cutoff = service::now().saturating_sub(monitor.cfg.worker_timeout_ms);
             if monitor.node.metrics().borrow().state.is_leader()
-                && monitor
-                    .store
-                    .inspect(|_, s| s.workers.values().any(|w| w.seen <= cutoff))
+                && monitor.store.inspect(|_, s| {
+                    s.workers
+                        .iter()
+                        .any(|(id, w)| !s.placement.offline.contains(id) && w.seen <= cutoff)
+                })
             {
-                let _ = monitor.write(state::Command::Expire(cutoff)).await;
+                let _ = monitor.write(state::Command::MarkOffline(cutoff)).await;
             }
         }
     });

@@ -32,6 +32,7 @@ pub struct Service {
 }
 impl Service {
     pub async fn write(&self, c: Command) -> Result<Reply, Status> {
+        let worker_command = matches!(c, Command::Heartbeat(..) | Command::RemoveWorker(_));
         let bytes = bincode::serialize(&c).map_err(|e| Status::internal(e.to_string()))?;
         let res = self
             .node
@@ -39,6 +40,7 @@ impl Service {
             .await
             .map_err(|e| Status::unavailable(e.to_string()))?;
         match bincode::deserialize(&res.data).map_err(|e| Status::internal(e.to_string()))? {
+            Reply::Missing if worker_command => Err(Status::not_found("worker not registered")),
             Reply::Missing => Err(Status::not_found("unknown mount, worker or job")),
             Reply::Conflict => Err(Status::aborted("job state changed")),
             Reply::Duplicate => Err(Status::already_exists("mount name in use")),
@@ -99,6 +101,7 @@ impl Service {
             workers: s
                 .workers
                 .iter()
+                .filter(|(id, _)| !s.placement.offline.contains(id))
                 .map(|(&worker_id, w)| WorkerInfo {
                     worker_id,
                     control_addr: w.control.clone(),
@@ -176,6 +179,11 @@ impl cluster_service_server::ClusterService for Service {
         r: Request<RegisterWorkerRequest>,
     ) -> Rpc<RegisterWorkerResponse> {
         let r = r.into_inner();
+        let key = if r.worker_key.trim().is_empty() {
+            crate::state::address_key(&r.data_addr)
+        } else {
+            r.worker_key.trim().to_owned()
+        };
         let w = Worker {
             control: r.control_addr,
             data: r.data_addr,
@@ -188,8 +196,8 @@ impl cluster_service_server::ClusterService for Service {
             status: vec![],
         };
         let Reply::Id(id) = self
-            .write(Command::Register(
-                r.worker_id,
+            .write(Command::RegisterKey(
+                key,
                 w,
                 self.cfg.slot_count,
                 self.cfg.replication_factor,
@@ -218,6 +226,37 @@ impl cluster_service_server::ClusterService for Service {
             Some(r.known_slot_table_version),
             r.known_mount_table_rev,
         )))
+    }
+    async fn remove_worker(&self, r: Request<RemoveWorkerRequest>) -> Rpc<RemoveWorkerResponse> {
+        self.write(Command::RemoveWorker(r.into_inner().worker_id))
+            .await?;
+        Ok(Response::new(RemoveWorkerResponse {}))
+    }
+    async fn list_workers(&self, _: Request<ListWorkersRequest>) -> Rpc<ListWorkersResponse> {
+        self.read().await?;
+        let workers = self.store.inspect(|_, s| {
+            let keys: std::collections::BTreeMap<_, _> = s
+                .placement
+                .keys
+                .iter()
+                .map(|(key, &id)| (id, key))
+                .collect();
+            s.workers
+                .iter()
+                .map(|(&id, w)| WorkerMember {
+                    worker_id: id,
+                    worker_key: keys
+                        .get(&id)
+                        .copied()
+                        .cloned()
+                        .unwrap_or_else(|| crate::state::address_key(&w.data)),
+                    data_addr: w.data.clone(),
+                    online: !s.placement.offline.contains(&id),
+                    disk_count: w.disks.len() as u64,
+                })
+                .collect()
+        });
+        Ok(Response::new(ListWorkersResponse { workers }))
     }
     async fn get_topology(&self, _: Request<GetTopologyRequest>) -> Rpc<GetTopologyResponse> {
         self.read().await?;

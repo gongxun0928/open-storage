@@ -248,18 +248,33 @@ impl JobScheduler {
                 ufs_rel_path: file.ufs_rel_path.clone(),
                 etag: file.etag.clone(),
             };
-            primary.entry(slot.primary).or_default().push(block.clone());
+            let mut live = std::iter::once(&slot.primary)
+                .chain(&slot.replicas)
+                .copied()
+                .filter(|id| view.workers.contains_key(id));
+            let source = live
+                .next()
+                .ok_or_else(|| Status::unavailable("no online slot owner"))?;
+            let required = if job.kind == JobKind::Free {
+                slot.replicas.len() + 1
+            } else {
+                job.replicas as usize
+            };
+            if required > live.clone().count() + 1 {
+                return Err(Status::unavailable("waiting for online replica owners"));
+            }
+            primary.entry(source).or_default().push(block.clone());
             let copies_wanted = if job.kind != JobKind::Free && job.replicas > 0 {
                 job.replicas as usize - 1
             } else {
                 slot.replicas.len()
             };
-            for &owner in slot.replicas.iter().take(copies_wanted) {
+            for owner in live.take(copies_wanted) {
                 if job.kind == JobKind::Free {
                     primary.entry(owner).or_default().push(block.clone());
                 } else {
                     copies
-                        .entry((owner, slot.primary))
+                        .entry((owner, source))
                         .or_default()
                         .push(block.clone());
                 }

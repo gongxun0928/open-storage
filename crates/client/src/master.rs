@@ -104,7 +104,26 @@ impl MasterClient {
         Err(last_err.unwrap_or_else(|| Error::Internal("no master endpoints".into())))
     }
 
-    /// The Master's current cluster view: slot table, live workers, MetaStore routes.
+    pub async fn list_workers(&self) -> Result<Vec<master::WorkerMember>> {
+        Ok(self
+            .call(|ep| {
+                let mut c = ep.cluster.clone();
+                async move { c.list_workers(master::ListWorkersRequest {}).await }
+            })
+            .await?
+            .workers)
+    }
+    pub async fn remove_worker(&self, worker_id: u64) -> Result<()> {
+        self.call(|ep| {
+            let mut c = ep.cluster.clone();
+            async move {
+                c.remove_worker(master::RemoveWorkerRequest { worker_id })
+                    .await
+            }
+        })
+        .await?;
+        Ok(())
+    }
     pub async fn topology(&self) -> Result<Topology> {
         let response = self
             .call(|ep| {

@@ -171,6 +171,7 @@ mod tests {
     fn cluster_messages_roundtrip() {
         roundtrip(cluster_view());
         roundtrip(master::RegisterWorkerRequest {
+            worker_key: String::new(),
             worker_id: 0,
             control_addr: "10.0.0.1:9200".into(),
             data_addr: "10.0.0.1:9201".into(),

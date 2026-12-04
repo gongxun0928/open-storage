@@ -59,6 +59,9 @@ pub enum Command {
     CreateJob(JobRecord),
     CheckpointJob(JobRecord, JobRecord),
     CancelJob(u64),
+    RegisterKey(String, Worker, u32, usize),
+    RemoveWorker(u64),
+    MarkOffline(u64),
 }
 #[derive(Serialize, Deserialize)]
 pub enum Reply {
@@ -85,12 +88,14 @@ pub struct MasterApp {
 // Tag 2 adds the job table without changing the surrounding bincode layout.
 #[derive(Default)]
 pub struct Placement {
+    pub keys: BTreeMap<String, u64>,
+    pub offline: std::collections::BTreeSet<u64>,
     pub slots: Option<SlotTable>,
     pub jobs: BTreeMap<u64, JobRecord>,
 }
 impl Serialize for Placement {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        (2u8, &self.slots, &self.jobs).serialize(s)
+        (3u8, &self.slots, &self.jobs, &self.keys, &self.offline).serialize(s)
     }
 }
 impl<'de> Deserialize<'de> for Placement {
@@ -116,15 +121,37 @@ impl<'de> Deserialize<'de> for Placement {
                     2 => Placement {
                         slots: seq.next_element()?.ok_or_else(missing)?,
                         jobs: seq.next_element()?.ok_or_else(missing)?,
+                        ..Default::default()
+                    },
+                    3 => Placement {
+                        slots: seq.next_element()?.ok_or_else(missing)?,
+                        jobs: seq.next_element()?.ok_or_else(missing)?,
+                        keys: seq.next_element()?.ok_or_else(missing)?,
+                        offline: seq.next_element()?.ok_or_else(missing)?,
                     },
                     _ => return Err(A::Error::custom("unknown placement snapshot version")),
                 })
             }
         }
-        d.deserialize_tuple(3, Visitor)
+        d.deserialize_tuple(5, Visitor)
     }
 }
+pub fn address_key(addr: &str) -> String {
+    let addr = addr.trim();
+    addr.parse::<std::net::SocketAddr>()
+        .map(|a| a.to_string())
+        .unwrap_or_else(|_| addr.to_ascii_lowercase())
+}
 impl MasterApp {
+    fn rebalance_after_removal(&mut self) {
+        if self.workers.is_empty() {
+            self.placement.slots = None
+        } else if let Some(s) = &mut self.placement.slots {
+            s.rebalance(&self.workers.keys().copied().collect::<Vec<_>>())
+                .expect("nonempty membership")
+        }
+        self.slot_version += 1
+    }
     fn apply_command(&mut self, c: Command) -> Reply {
         match c {
             Command::CreateJob(mut job) => {
@@ -200,6 +227,26 @@ impl MasterApp {
                 self.mount_rev += 1;
                 Reply::Mount(m.clone())
             }
+            Command::RegisterKey(key, w, count, rf) => {
+                if self.placement.keys.len() < self.workers.len() {
+                    let indexed: std::collections::BTreeSet<_> =
+                        self.placement.keys.values().copied().collect();
+                    for (&id, old) in &self.workers {
+                        if !indexed.contains(&id) {
+                            self.placement
+                                .keys
+                                .entry(address_key(&old.data))
+                                .or_insert(id);
+                        }
+                    }
+                }
+                let id = self.placement.keys.get(&key).copied().unwrap_or(0);
+                let reply = self.apply_command(Command::Register(id, w, count, rf));
+                if let Reply::Id(id) = reply {
+                    self.placement.keys.insert(key, id);
+                }
+                reply
+            }
             Command::Register(id, w, count, rf) => {
                 let id = if id == 0 {
                     let Some(next) = self.last_worker.checked_add(1) else {
@@ -209,6 +256,7 @@ impl MasterApp {
                 } else {
                     id
                 };
+                self.placement.offline.remove(&id);
                 self.last_worker = self.last_worker.max(id);
                 if self.workers.insert(id, w).is_none() {
                     let ids = self.workers.keys().copied().collect::<Vec<_>>();
@@ -226,22 +274,42 @@ impl MasterApp {
                 let Some(w) = self.workers.get_mut(&id) else {
                     return Reply::Missing;
                 };
+                self.placement.offline.remove(&id);
                 w.seen = w.seen.max(now);
                 w.status = disks;
                 Reply::Ok
             }
+            // Preserve the meaning of expiry entries already committed by older leaders.
             Command::Expire(cutoff) => {
                 let before = self.workers.len();
                 self.workers.retain(|_, w| w.seen > cutoff);
                 if before != self.workers.len() {
-                    if self.workers.is_empty() {
-                        self.placement.slots = None
-                    } else if let Some(s) = &mut self.placement.slots {
-                        s.rebalance(&self.workers.keys().copied().collect::<Vec<_>>())
-                            .expect("nonempty membership")
-                    }
-                    self.slot_version += 1
+                    self.placement
+                        .keys
+                        .retain(|_, id| self.workers.contains_key(id));
+                    self.placement
+                        .offline
+                        .retain(|id| self.workers.contains_key(id));
+                    self.rebalance_after_removal();
                 }
+                Reply::Ok
+            }
+            Command::MarkOffline(cutoff) => {
+                self.placement.offline.extend(
+                    self.workers
+                        .iter()
+                        .filter(|(_, w)| w.seen <= cutoff)
+                        .map(|(&id, _)| id),
+                );
+                Reply::Ok
+            }
+            Command::RemoveWorker(id) => {
+                if self.workers.remove(&id).is_none() {
+                    return Reply::Missing;
+                }
+                self.placement.keys.retain(|_, v| *v != id);
+                self.placement.offline.remove(&id);
+                self.rebalance_after_removal();
                 Reply::Ok
             }
         }

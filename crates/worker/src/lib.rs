@@ -86,6 +86,7 @@ pub async fn start_with_ufs_factory(
     }
     let store = Arc::new(ShardedFoyerStore::open(&config.disks).await?);
     let register = RegisterWorkerRequest {
+        worker_key: config.worker_key.clone(),
         worker_id: 0,
         data_addr: data_addr.to_string(),
         control_addr: control_addr.to_string(),

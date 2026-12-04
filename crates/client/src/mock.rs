@@ -190,6 +190,9 @@ impl MockMaster {
         self.place_replicated(version, slot_count, workers, 1);
     }
 
+    pub fn hide_worker(&self, id: u64) {
+        self.0.lock().view.workers.retain(|w| w.worker_id != id);
+    }
     pub fn place_replicated(
         &self,
         version: u64,
@@ -429,6 +432,18 @@ impl ClusterService for RegistryServer {
         Err(Status::unimplemented("workers heartbeat elsewhere"))
     }
 
+    async fn list_workers(
+        &self,
+        _: Request<master::ListWorkersRequest>,
+    ) -> Result<Response<master::ListWorkersResponse>, Status> {
+        Err(Status::unimplemented("unused"))
+    }
+    async fn remove_worker(
+        &self,
+        _: Request<master::RemoveWorkerRequest>,
+    ) -> Result<Response<master::RemoveWorkerResponse>, Status> {
+        Err(Status::unimplemented("unused"))
+    }
     async fn get_topology(
         &self,
         _: Request<master::GetTopologyRequest>,

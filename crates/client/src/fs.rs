@@ -300,6 +300,12 @@ impl CacheFileSystem {
         self.inner.master.delete_mount(mount_id).await
     }
 
+    pub async fn list_workers(&self) -> Result<Vec<crate::pb::master::v1::WorkerMember>> {
+        self.inner.master.list_workers().await
+    }
+    pub async fn remove_worker(&self, id: u64) -> Result<()> {
+        self.inner.master.remove_worker(id).await
+    }
     pub async fn list_mounts(&self) -> Result<Vec<MountInfo>> {
         self.inner.master.list_mounts().await
     }

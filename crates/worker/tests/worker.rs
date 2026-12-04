@@ -61,6 +61,18 @@ impl ClusterService for Master {
         }
         Ok(Response::new(view))
     }
+    async fn list_workers(
+        &self,
+        _: Request<open_proto::rpc::pb::master::v1::ListWorkersRequest>,
+    ) -> Result<Response<open_proto::rpc::pb::master::v1::ListWorkersResponse>, Status> {
+        Err(Status::unimplemented("unused"))
+    }
+    async fn remove_worker(
+        &self,
+        _: Request<open_proto::rpc::pb::master::v1::RemoveWorkerRequest>,
+    ) -> Result<Response<open_proto::rpc::pb::master::v1::RemoveWorkerResponse>, Status> {
+        Err(Status::unimplemented("unused"))
+    }
     async fn get_topology(
         &self,
         _: Request<GetTopologyRequest>,
@@ -105,6 +117,7 @@ async fn tcp_reads_and_mount_rotation() {
             .serve_with_incoming(TcpListenerStream::new(listener)),
     );
     let config = WorkerConfig {
+        worker_key: String::new(),
         data_addr: "127.0.0.1:0".parse().unwrap(),
         control_addr: "127.0.0.1:0".parse().unwrap(),
         master_addr: format!("http://{addr}"),
@@ -293,6 +306,7 @@ async fn metrics_endpoint_reports_what_the_worker_did() {
     let ufs = Arc::new(MockUfs::new());
     let worker = open_worker::start_with_ufs_factory(
         WorkerConfig {
+            worker_key: String::new(),
             data_addr: "127.0.0.1:0".parse().unwrap(),
             control_addr: "127.0.0.1:0".parse().unwrap(),
             master_addr: format!("http://{addr}"),
@@ -464,6 +478,7 @@ async fn run_tasks() {
         let store = store.clone();
         open_worker::start_with_ufs_factory(
             WorkerConfig {
+                worker_key: String::new(),
                 master_addr: format!("http://{addr}"),
                 data_addr: "127.0.0.1:0".parse().unwrap(),
                 control_addr: "127.0.0.1:0".parse().unwrap(),

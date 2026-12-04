@@ -156,6 +156,7 @@ pub struct DiskConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WorkerConfig {
+    pub worker_key: String,
     /// Data-plane TCP address (`ReadBlock`, PeerSource). Must be routable
     /// from clients and peers, so not `0.0.0.0`.
     pub data_addr: SocketAddr,
@@ -171,6 +172,7 @@ pub struct WorkerConfig {
 impl Default for WorkerConfig {
     fn default() -> Self {
         Self {
+            worker_key: String::new(),
             data_addr: SocketAddr::from(([127, 0, 0, 1], 9201)),
             control_addr: SocketAddr::from(([127, 0, 0, 1], 9200)),
             master_addr: "http://127.0.0.1:9000".into(),

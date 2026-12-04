@@ -95,6 +95,7 @@ impl ClusterSnapshot for Service {
             workers: s
                 .workers
                 .iter()
+                .filter(|(id, _)| !s.placement.offline.contains(id))
                 .map(|(&id, w)| {
                     (
                         id,
