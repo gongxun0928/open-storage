@@ -91,6 +91,7 @@ impl ReadBatch {
 pub struct Service {
     pub db: Store,
     pub node: RaftNode,
+    pub internal_token: open_common::config::InternalToken,
     pub masters: Vec<Channel>,
     pub master_idx: std::sync::atomic::AtomicUsize,
     pub factory: UfsFactory,
@@ -162,7 +163,10 @@ impl Service {
             let idx = (start + step) % self.masters.len();
             let sent = std::time::Instant::now();
             match MountServiceClient::new(self.masters[idx].clone())
-                .list_mounts(master::ListMountsRequest {})
+                .sync_mounts(open_proto::rpc::internal_request(
+                    master::ListMountsRequest {},
+                    &self.internal_token,
+                ))
                 .await
             {
                 Ok(resp) => {

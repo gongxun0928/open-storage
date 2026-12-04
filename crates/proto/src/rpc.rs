@@ -10,11 +10,46 @@
 //! `<service>_client` and `<service>_server` modules.
 
 use open_common::SlotEntry;
+use subtle::ConstantTimeEq;
 
 /// A cooperating Master waits out this interval after committing a mount mutation.
-/// MetaStores count it from before sending ListMounts, including network transit.
+/// MetaStores count it from before sending SyncMounts, including network transit.
 pub const MOUNT_LEASE: std::time::Duration = std::time::Duration::from_millis(100);
 pub const MOUNT_LEASE_HEADER: &str = "x-open-mount-lease-100ms";
+
+const INTERNAL_TOKEN_HEADER: &str = "x-open-internal-token-bin";
+
+pub fn internal_request<T>(
+    body: T,
+    token: &open_common::config::InternalToken,
+) -> tonic::Request<T> {
+    let mut request = tonic::Request::new(body);
+    let mut value = tonic::metadata::MetadataValue::from_bytes(token.0.as_bytes());
+    value.set_sensitive(true);
+    request
+        .metadata_mut()
+        .insert_bin(INTERNAL_TOKEN_HEADER, value);
+    request
+}
+
+pub fn authorize_internal<T>(
+    request: &tonic::Request<T>,
+    token: &open_common::config::InternalToken,
+) -> Result<(), tonic::Status> {
+    let provided = request
+        .metadata()
+        .get_bin(INTERNAL_TOKEN_HEADER)
+        .and_then(|value| value.to_bytes().ok());
+    if !token.0.is_empty()
+        && provided.is_some_and(|value| bool::from(token.0.as_bytes().ct_eq(value.as_ref())))
+    {
+        Ok(())
+    } else {
+        Err(tonic::Status::unauthenticated(
+            "internal service token required",
+        ))
+    }
+}
 
 /// Generated protobuf and gRPC code. The Rust path mirrors the proto package:
 /// `open.master.v1` becomes `pb::master::v1`.

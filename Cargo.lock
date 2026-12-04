@@ -1976,6 +1976,7 @@ dependencies = [
  "crc32fast",
  "open-common",
  "prost",
+ "subtle",
  "tokio",
  "tonic",
  "tonic-build",
@@ -2011,7 +2012,9 @@ dependencies = [
  "open-fuse",
  "open-master",
  "open-metastore",
+ "open-proto",
  "open-s3-gateway",
+ "open-ufs",
  "open-worker",
  "serde",
  "serde_json",
@@ -2020,6 +2023,7 @@ dependencies = [
  "toml",
  "tracing",
  "tracing-subscriber",
+ "uuid",
 ]
 
 [[package]]

@@ -98,7 +98,13 @@ pub async fn start_with_ufs_factory(
     let mut last_err = String::new();
     for (idx, addr) in master_addrs.iter().enumerate() {
         match ClusterServiceClient::connect(addr.clone()).await {
-            Ok(mut client) => match client.register_worker(register.clone()).await {
+            Ok(mut client) => match client
+                .register_worker(open_proto::rpc::internal_request(
+                    register.clone(),
+                    &config.internal_token,
+                ))
+                .await
+            {
                 Ok(resp) => {
                     master_idx = idx;
                     master_opt = Some(client);
@@ -158,7 +164,13 @@ pub async fn start_with_ufs_factory(
                     known_mount_table_rev: revision,
                     known_slot_table_version: routes.read().version,
                 };
-                match master.heartbeat(request).await {
+                match master
+                    .heartbeat(open_proto::rpc::internal_request(
+                        request,
+                        &config.internal_token,
+                    ))
+                    .await
+                {
                     Ok(r) => {
                         let view = r.into_inner();
                         routes.write().update(id, &view);
@@ -171,7 +183,13 @@ pub async fn start_with_ufs_factory(
                     Err(s) if s.code() == tonic::Code::NotFound => {
                         let mut request = register.clone();
                         request.worker_id = id;
-                        match master.register_worker(request).await {
+                        match master
+                            .register_worker(open_proto::rpc::internal_request(
+                                request,
+                                &config.internal_token,
+                            ))
+                            .await
+                        {
                             Ok(r) => {
                                 let r = r.into_inner();
                                 id = r.worker_id;

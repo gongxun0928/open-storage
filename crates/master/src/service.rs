@@ -14,6 +14,12 @@ pub fn now() -> u64 {
         .unwrap_or_default()
         .as_millis() as u64
 }
+fn summary(mount: Mount) -> MountInfo {
+    MountInfo {
+        credentials: None,
+        ..mount.into()
+    }
+}
 fn credentials(c: Option<UfsCredentials>) -> Credentials {
     match c.and_then(|c| c.kind) {
         None => Credentials::Anonymous,
@@ -137,7 +143,7 @@ impl mount_service_server::MountService for Service {
             unreachable!()
         };
         tokio::time::sleep(open_proto::rpc::MOUNT_LEASE).await;
-        Ok(Response::new(m.into()))
+        Ok(Response::new(summary(m)))
     }
     async fn delete_mount(&self, r: Request<DeleteMountRequest>) -> Rpc<DeleteMountResponse> {
         self.write(Command::Remove(r.into_inner().mount_id)).await?;
@@ -145,6 +151,15 @@ impl mount_service_server::MountService for Service {
         Ok(Response::new(DeleteMountResponse {}))
     }
     async fn list_mounts(&self, _: Request<ListMountsRequest>) -> Rpc<ListMountsResponse> {
+        self.read().await?;
+        Ok(Response::new(ListMountsResponse {
+            mounts: self
+                .store
+                .inspect(|_, s| s.mounts.values().cloned().map(summary).collect()),
+        }))
+    }
+    async fn sync_mounts(&self, r: Request<ListMountsRequest>) -> Rpc<ListMountsResponse> {
+        open_proto::rpc::authorize_internal(&r, &self.cfg.internal_token)?;
         self.read().await?;
         let mut response = Response::new(ListMountsResponse {
             mounts: self
@@ -169,7 +184,7 @@ impl mount_service_server::MountService for Service {
             unreachable!()
         };
         tokio::time::sleep(open_proto::rpc::MOUNT_LEASE).await;
-        Ok(Response::new(m.into()))
+        Ok(Response::new(summary(m)))
     }
 }
 #[tonic::async_trait]
@@ -178,6 +193,7 @@ impl cluster_service_server::ClusterService for Service {
         &self,
         r: Request<RegisterWorkerRequest>,
     ) -> Rpc<RegisterWorkerResponse> {
+        open_proto::rpc::authorize_internal(&r, &self.cfg.internal_token)?;
         let r = r.into_inner();
         let key = if r.worker_key.trim().is_empty() {
             crate::state::address_key(&r.data_addr)
@@ -212,6 +228,7 @@ impl cluster_service_server::ClusterService for Service {
         }))
     }
     async fn heartbeat(&self, r: Request<HeartbeatRequest>) -> Rpc<ClusterView> {
+        open_proto::rpc::authorize_internal(&r, &self.cfg.internal_token)?;
         let r = r.into_inner();
         self.write(Command::Heartbeat(
             r.worker_id,

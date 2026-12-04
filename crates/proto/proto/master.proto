@@ -3,7 +3,7 @@ syntax = "proto3";
 // Cluster control plane: mount registry, worker membership and slot routing, jobs.
 package open.master.v1;
 
-// Credentials of a mounted bucket. Only ever sent to workers.
+// Credentials of a mounted bucket. Distributed to authenticated Workers and MetaStores.
 message UfsCredentials {
   message AccessKey {
     string access_key_id = 1;
@@ -41,6 +41,9 @@ service MountService {
   // Fails with `AlreadyExists` when `name` is taken.
   rpc CreateMount(CreateMountRequest) returns (MountInfo);
   rpc DeleteMount(DeleteMountRequest) returns (DeleteMountResponse);
+  // Server-only snapshot including credentials. Requires the internal service token.
+  rpc SyncMounts(ListMountsRequest) returns (ListMountsResponse);
+  // Public mount summaries omit credentials.
   rpc ListMounts(ListMountsRequest) returns (ListMountsResponse);
   // Rotates the credentials of a mount; the result carries an incremented `mount_rev`.
   rpc UpdateMountCredentials(UpdateMountCredentialsRequest) returns (MountInfo);

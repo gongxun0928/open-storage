@@ -62,6 +62,17 @@ impl MountConfig {
     }
 }
 
+/// Shared secret provisioned only to Master, Worker and MetaStore processes.
+#[derive(Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct InternalToken(pub String);
+
+impl fmt::Debug for InternalToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("[redacted]")
+    }
+}
+
 /// Raft group membership of a Master or a MetaStore node.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RaftConfig {
@@ -85,6 +96,7 @@ pub enum MetaBackend {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MasterConfig {
+    pub internal_token: InternalToken,
     /// Control-plane gRPC address to listen on.
     pub listen_addr: SocketAddr,
     pub raft: RaftConfig,
@@ -103,6 +115,7 @@ pub struct MasterConfig {
 impl Default for MasterConfig {
     fn default() -> Self {
         Self {
+            internal_token: Default::default(),
             listen_addr: SocketAddr::from(([0, 0, 0, 0], 9000)),
             raft: RaftConfig {
                 node_id: 1,
@@ -120,6 +133,7 @@ impl Default for MasterConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MetaStoreConfig {
+    pub internal_token: InternalToken,
     /// `MetaService` gRPC address to listen on.
     pub listen_addr: SocketAddr,
     pub raft: RaftConfig,
@@ -133,6 +147,7 @@ pub struct MetaStoreConfig {
 impl Default for MetaStoreConfig {
     fn default() -> Self {
         Self {
+            internal_token: Default::default(),
             listen_addr: SocketAddr::from(([0, 0, 0, 0], 9100)),
             raft: RaftConfig {
                 node_id: 1,
@@ -156,6 +171,7 @@ pub struct DiskConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WorkerConfig {
+    pub internal_token: InternalToken,
     pub worker_key: String,
     /// Data-plane TCP address (`ReadBlock`, PeerSource). Must be routable
     /// from clients and peers, so not `0.0.0.0`.
@@ -172,6 +188,7 @@ pub struct WorkerConfig {
 impl Default for WorkerConfig {
     fn default() -> Self {
         Self {
+            internal_token: Default::default(),
             worker_key: String::new(),
             data_addr: SocketAddr::from(([127, 0, 0, 1], 9201)),
             control_addr: SocketAddr::from(([127, 0, 0, 1], 9200)),

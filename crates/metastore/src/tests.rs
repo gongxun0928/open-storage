@@ -15,6 +15,12 @@ struct Registry {
 }
 #[tonic::async_trait]
 impl MountService for Registry {
+    async fn sync_mounts(
+        &self,
+        r: Request<ListMountsRequest>,
+    ) -> std::result::Result<Response<ListMountsResponse>, Status> {
+        self.list_mounts(r).await
+    }
     async fn list_mounts(
         &self,
         _: Request<ListMountsRequest>,

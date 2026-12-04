@@ -297,6 +297,7 @@ impl Layout {
                 listen_addr: args.metastore_addr,
                 raft: single_voter(args.metastore_addr)?,
                 data_dir: args.data_dir.join("metastore"),
+                internal_token: Default::default(),
                 backend: args.backend.into(),
                 master_addr: master_addr.clone(),
             },
@@ -633,6 +634,7 @@ mod tests {
                     peers: BTreeMap::from([(1, addr("127.0.0.1:19101"))])
                 },
                 data_dir: PathBuf::from("/tmp/aio/metastore"),
+                internal_token: Default::default(),
                 backend: MetaBackend::Memory,
                 master_addr: "http://127.0.0.1:19000".into(),
             }

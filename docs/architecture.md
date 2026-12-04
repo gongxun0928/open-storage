@@ -118,7 +118,7 @@ pub struct BlockKey {
 
 M0 冻结 3 份 `.proto` 文件（package 分别为 `open.master.v1`、`open.metastore.v1`、`open.worker.v1`）：
 1. **`master.proto`**：
-   - `MountService`：`CreateMount` / `DeleteMount` / `ListMounts` / `UpdateMountCredentials`
+   - `MountService`：`CreateMount` / `DeleteMount` / `ListMounts` / `UpdateMountCredentials`。公开返回值省略凭据。MetaStore 通过认证后的 `SyncMounts` 获取完整配置，Worker 通过认证后的注册和心跳同步。
    - `ClusterService`：`RegisterWorker` / `Heartbeat`（返回 `SlotTable` 增量/全量、`Mount` 表修订、`MetaRoute`）/ `GetTopology`
    - `JobService`：`SubmitJob(kind: Load|Free|Replicate, mount_id, target_path, recursive, replicas, bandwidth_limit)` / `GetJobStatus` / `CancelJob`
 2. **`metastore.proto`**：

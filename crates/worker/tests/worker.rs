@@ -117,6 +117,7 @@ async fn tcp_reads_and_mount_rotation() {
             .serve_with_incoming(TcpListenerStream::new(listener)),
     );
     let config = WorkerConfig {
+        internal_token: Default::default(),
         worker_key: String::new(),
         data_addr: "127.0.0.1:0".parse().unwrap(),
         control_addr: "127.0.0.1:0".parse().unwrap(),
@@ -306,6 +307,7 @@ async fn metrics_endpoint_reports_what_the_worker_did() {
     let ufs = Arc::new(MockUfs::new());
     let worker = open_worker::start_with_ufs_factory(
         WorkerConfig {
+            internal_token: Default::default(),
             worker_key: String::new(),
             data_addr: "127.0.0.1:0".parse().unwrap(),
             control_addr: "127.0.0.1:0".parse().unwrap(),
@@ -478,6 +480,7 @@ async fn run_tasks() {
         let store = store.clone();
         open_worker::start_with_ufs_factory(
             WorkerConfig {
+                internal_token: Default::default(),
                 worker_key: String::new(),
                 master_addr: format!("http://{addr}"),
                 data_addr: "127.0.0.1:0".parse().unwrap(),

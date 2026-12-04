@@ -5,6 +5,7 @@ use open_proto::rpc::pb::master::v1::{
 use std::time::Duration;
 fn config(dir: &std::path::Path) -> MasterConfig {
     let mut c = MasterConfig {
+        internal_token: open_common::config::InternalToken("test".into()),
         listen_addr: "127.0.0.1:0".parse().unwrap(),
         data_dir: dir.into(),
         slot_count: 16,
@@ -30,8 +31,82 @@ async fn mount_revisions_and_cluster_views() {
     let h = start(cfg.clone()).await.unwrap();
     let url = format!("http://{}", h.addr());
     let mut m = MountServiceClient::connect(url.clone()).await.unwrap();
-    let mut c = ClusterServiceClient::connect(url).await.unwrap();
-    let first = m.create_mount(create("one")).await.unwrap().into_inner();
+    let channel = tonic::transport::Endpoint::from_shared(url)
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let mut anonymous = ClusterServiceClient::new(channel.clone());
+    assert_eq!(
+        anonymous
+            .register_worker(RegisterWorkerRequest::default())
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::Unauthenticated
+    );
+    let wrong_token = open_common::config::InternalToken("wrong".into());
+    assert_eq!(
+        anonymous
+            .heartbeat(open_proto::rpc::internal_request(
+                HeartbeatRequest::default(),
+                &wrong_token
+            ))
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::Unauthenticated
+    );
+    let token = cfg.internal_token.clone();
+    let mut c = ClusterServiceClient::with_interceptor(channel, move |_: tonic::Request<()>| {
+        Ok(open_proto::rpc::internal_request((), &token))
+    });
+    let credentials = UfsCredentials {
+        kind: Some(ufs_credentials::Kind::AccessKey(
+            ufs_credentials::AccessKey {
+                access_key_id: "test-id".into(),
+                secret_access_key: "test-secret".into(),
+            },
+        )),
+    };
+    let first = m
+        .create_mount(CreateMountRequest {
+            credentials: Some(credentials.clone()),
+            ..create("one")
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(first.credentials.is_none());
+    assert!(
+        m.list_mounts(ListMountsRequest {})
+            .await
+            .unwrap()
+            .into_inner()
+            .mounts[0]
+            .credentials
+            .is_none()
+    );
+    assert_eq!(
+        m.sync_mounts(ListMountsRequest {})
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::Unauthenticated
+    );
+    assert_eq!(
+        m.sync_mounts(open_proto::rpc::internal_request(
+            ListMountsRequest {},
+            &cfg.internal_token
+        ))
+        .await
+        .unwrap()
+        .into_inner()
+        .mounts[0]
+            .credentials
+            .as_ref(),
+        Some(&credentials)
+    );
     assert_eq!((first.mount_id, first.mount_rev), (1, 1));
     assert_eq!(
         m.create_mount(create("one")).await.unwrap_err().code(),
@@ -93,7 +168,8 @@ async fn mount_revisions_and_cluster_views() {
         ..Default::default()
     };
     let v = c.heartbeat(beat.clone()).await.unwrap().into_inner();
-    assert_eq!(v.mounts, [rotated]);
+    assert_eq!(v.mounts[0].mount_rev, rotated.mount_rev);
+    assert!(v.mounts[0].credentials.is_some());
     let table = v.slot_table.unwrap();
     assert!(table.entries.iter().any(|e| e.primary == second.worker_id));
     let v = c
@@ -518,11 +594,14 @@ async fn elected_successor_finishes_checkpointed_job() {
         ClusterServiceClient::connect(url.clone())
             .await
             .unwrap()
-            .register_worker(RegisterWorkerRequest {
-                control_addr: addr,
-                data_addr: "peer".into(),
-                ..Default::default()
-            })
+            .register_worker(open_proto::rpc::internal_request(
+                RegisterWorkerRequest {
+                    control_addr: addr,
+                    data_addr: "peer".into(),
+                    ..Default::default()
+                },
+                &cfg.internal_token,
+            ))
             .await
             .unwrap();
         let mut cluster = ClusterServiceClient::connect(url.clone()).await.unwrap();

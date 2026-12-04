@@ -122,6 +122,7 @@ pub async fn start_with_options(
         node: node.clone(),
         db,
         masters,
+        internal_token: config.internal_token,
         master_idx: std::sync::atomic::AtomicUsize::new(0),
         factory,
         peers: peers.into(),
