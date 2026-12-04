@@ -187,14 +187,25 @@ impl MockMaster {
     /// Spreads every slot over `workers` (`worker_id`, data plane address),
     /// one copy each: the slot's primary is one of them.
     pub fn place(&self, version: u64, slot_count: u32, workers: &[(WorkerId, &str)]) {
+        self.place_replicated(version, slot_count, workers, 1);
+    }
+
+    pub fn place_replicated(
+        &self,
+        version: u64,
+        slot_count: u32,
+        workers: &[(WorkerId, &str)],
+        factor: usize,
+    ) {
         let ids: Vec<WorkerId> = workers.iter().map(|&(id, _)| id).collect();
-        let entries: Vec<master::SlotEntry> = open_common::SlotTable::build(slot_count, &ids, 1)
-            .unwrap()
-            .entries()
-            .iter()
-            .cloned()
-            .map(master::SlotEntry::from)
-            .collect();
+        let entries: Vec<master::SlotEntry> =
+            open_common::SlotTable::build(slot_count, &ids, factor)
+                .unwrap()
+                .entries()
+                .iter()
+                .cloned()
+                .map(master::SlotEntry::from)
+                .collect();
         let mut registry = self.0.lock();
         registry.view.version = version;
         registry.view.slot_count = slot_count;

@@ -1545,3 +1545,68 @@ async fn shard_reads_rotate_and_recover_while_writes_use_primary() {
     }
     assert_eq!(cluster.master.topology_calls(), 2);
 }
+
+fn place_replica_pair(cluster: &Cluster) {
+    cluster.master.place_replicated(
+        1,
+        1,
+        &[(1, &cluster.addresses[0]), (2, &cluster.addresses[1])],
+        2,
+    );
+}
+
+#[tokio::test]
+async fn stopped_primary_falls_back_without_reloading_topology() {
+    let cluster = Cluster::start(1, workers(2), 1).await;
+    place_replica_pair(&cluster);
+    let f = cluster.meta[0].file(ROOT_INODE_ID, "f", MOUNT, "f", 4, 4);
+    let data = pattern(1, 4);
+    let fs = cluster.connect().await;
+    let primary = (fs.topology().slot_table().entries()[0].primary - 1) as usize;
+    cluster.workers[1 - primary].hold(f, 1, &data);
+    cluster.workers[primary].stop();
+    let result = tokio::time::timeout(Duration::from_secs(1), fs.read_all("/f"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(result[..], data[..]);
+    assert_eq!(cluster.master.topology_calls(), 1);
+}
+
+#[tokio::test]
+async fn failed_replica_pair_shares_one_topology_reload() {
+    let cluster = Cluster::start(1, workers(3), 1).await;
+    place_replica_pair(&cluster);
+    let f = cluster.meta[0].file(ROOT_INODE_ID, "f", MOUNT, "f", 4, 4);
+    let data = pattern(1, 4);
+    cluster.workers[2].hold(f, 1, &data);
+    let fs = cluster.connect().await;
+    cluster.workers[0].stop();
+    cluster.workers[1].stop();
+    cluster.master.place(2, 1, &[(3, &cluster.addresses[2])]);
+    let (a, b) = tokio::join!(fs.read_all("/f"), fs.read_all("/f"));
+    assert_eq!(a.unwrap()[..], data[..]);
+    assert_eq!(b.unwrap()[..], data[..]);
+    assert_eq!(cluster.master.topology_calls(), 2);
+}
+
+#[tokio::test]
+async fn stale_primary_refreshes_version_without_trying_replica() {
+    let cluster = Cluster::start(1, workers(2), 1).await;
+    place_replica_pair(&cluster);
+    let fs = cluster.connect().await;
+    let primary = (fs.topology().slot_table().entries()[0].primary - 1) as usize;
+    let f = overwrite(
+        &cluster.meta[0],
+        &cluster.workers[primary],
+        ROOT_INODE_ID,
+        "f",
+        4,
+        4,
+        0,
+    );
+    cluster.workers[1 - primary].hold(f.inode, 1, &f.old);
+    assert_eq!(fs.read_all("/f").await.unwrap()[..], f.new[..]);
+    assert!(cluster.workers[1 - primary].requests().is_empty());
+    assert_eq!(cluster.master.topology_calls(), 1);
+}

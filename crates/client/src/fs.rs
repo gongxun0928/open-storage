@@ -2,9 +2,10 @@
 //! pinned to one version of their object.
 
 use std::{
+    collections::HashMap,
     fmt,
     sync::{Arc, OnceLock},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use bytes::Bytes;
@@ -38,6 +39,7 @@ struct Inner {
     master: MasterClient,
     meta: MetaRouter,
     data: DataPlane,
+    failed_workers: parking_lot::Mutex<HashMap<String, Instant>>,
     /// The cluster view reads are routed by.
     topology: RwLock<Arc<Topology>>,
     /// One topology load at a time.
@@ -171,7 +173,7 @@ impl Inner {
         .await
     }
 
-    /// Reads one block span from the primary worker the topology routes it to.
+    /// Reads one block span from the workers assigned to its slot.
     ///
     /// Like the MetaStore calls above, a worker that does not deliver the
     /// block (it was killed, the cluster was rescaled, the connection dropped)
@@ -193,14 +195,12 @@ impl Inner {
         file: &InodeAttr,
         span: BlockSpan,
     ) -> Result<Bytes> {
-        let data_addr = topology
-            .block_location(file.inode_id, span.block_idx)
-            .ok_or_else(|| {
-                rpc::unreachable(format!(
-                    "no worker is online for block {} of inode {}",
-                    span.block_idx, file.inode_id
-                ))
-            })?;
+        let mut addresses = topology.block_locations(file.inode_id, span.block_idx);
+        if addresses.len() > 1 {
+            let failed = self.failed_workers.lock();
+            let now = Instant::now();
+            addresses.sort_by_key(|addr| failed.get(*addr).is_some_and(|until| *until > now));
+        }
         let request = ReadBlockReq {
             mount_id: file.mount_id,
             mount_rev: file.mount_rev,
@@ -213,7 +213,25 @@ impl Inner {
             ufs_rel_path: file.ufs_rel_path.clone(),
             etag: file.etag.clone(),
         };
-        self.data.read_block(data_addr, &request).await
+        let mut last_error = None;
+        for address in addresses {
+            match self.data.read_block(address, &request).await {
+                Err(error @ Error::Io(_)) => {
+                    let now = Instant::now();
+                    let mut failed = self.failed_workers.lock();
+                    failed.retain(|_, until| *until > now);
+                    failed.insert(address.to_owned(), now + Duration::from_secs(3));
+                    last_error = Some(error);
+                }
+                outcome => return outcome,
+            }
+        }
+        Err(last_error.unwrap_or_else(|| {
+            rpc::unreachable(format!(
+                "no worker is online for block {} of inode {}",
+                span.block_idx, file.inode_id
+            ))
+        }))
     }
 }
 
@@ -243,6 +261,7 @@ impl CacheFileSystem {
         let inner = Inner {
             master,
             meta: MetaRouter::new(Duration::from_millis(config.rpc_timeout_ms)),
+            failed_workers: Default::default(),
             data: DataPlane::new(
                 Duration::from_millis(config.rpc_timeout_ms),
                 Duration::from_millis(config.read_timeout_ms),
