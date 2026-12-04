@@ -97,7 +97,7 @@ pub(crate) fn block_refused(status: FrameStatus, worker: &str) -> Error {
         FrameStatus::InvalidMount => Error::InvalidMount(detail),
         FrameStatus::OutOfRange => Error::OutOfRange(detail),
         FrameStatus::Cancelled => Error::Cancelled(detail),
-        // `Miss` and `IoError`: the worker failed to come up with the block.
+        FrameStatus::IoError => Error::Io(io::Error::other(detail)),
         _ => Error::Internal(detail),
     }
 }
