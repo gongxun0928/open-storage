@@ -119,6 +119,7 @@ async fn tcp_reads_and_mount_rotation() {
     let config = WorkerConfig {
         internal_token: Default::default(),
         read_timeout_ms: 30_000,
+        cache_block_size: open_common::DEFAULT_BLOCK_SIZE,
         worker_key: String::new(),
         data_addr: "127.0.0.1:0".parse().unwrap(),
         control_addr: "127.0.0.1:0".parse().unwrap(),
@@ -311,6 +312,7 @@ async fn metrics_endpoint_reports_what_the_worker_did() {
         WorkerConfig {
             internal_token: Default::default(),
             read_timeout_ms: 30_000,
+            cache_block_size: open_common::DEFAULT_BLOCK_SIZE,
             worker_key: String::new(),
             data_addr: "127.0.0.1:0".parse().unwrap(),
             control_addr: "127.0.0.1:0".parse().unwrap(),
@@ -498,6 +500,7 @@ async fn run_tasks() {
             WorkerConfig {
                 internal_token: Default::default(),
                 read_timeout_ms: 30_000,
+                cache_block_size: open_common::DEFAULT_BLOCK_SIZE,
                 worker_key: String::new(),
                 master_addr: format!("http://{addr}"),
                 data_addr: "127.0.0.1:0".parse().unwrap(),
@@ -515,14 +518,16 @@ async fn run_tasks() {
     let mut a = WorkerControlServiceClient::connect(format!("http://{}", old.control_addr()))
         .await
         .unwrap();
+    let mut object = vec![0u8; 2 << 20];
+    object[..4].copy_from_slice(b"test");
     let mut req = ReadBlockReq {
         inode_id: 33,
         file_version: 1,
         mount_id: 1,
         mount_rev: 1,
-        block_size: 65536,
+        block_size: 2 << 20,
         length: 4,
-        etag: store.ufs.put("p", b"test".to_vec()),
+        etag: store.ufs.put("p", object),
         ufs_rel_path: "p".into(),
         ..Default::default()
     };
@@ -531,7 +536,7 @@ async fn run_tasks() {
         mount_rev: 1,
         inode_id: 33,
         file_version: 1,
-        block_size: 65536,
+        block_size: 2 << 20,
         etag: req.etag.clone(),
         ufs_rel_path: "p".into(),
         ..Default::default()
@@ -580,10 +585,10 @@ async fn run_tasks() {
     assert_eq!(read(&mut tcp, &req, 0).await.unwrap(), "test");
     assert_eq!(store.gets.load(Ordering::SeqCst), 1);
     // Both blocks this worker holds came from the previous primary over the
-    // data plane, the one of the replicate task and this one: 4 bytes each,
+    // data plane, the one of the replicate task and this one: 2 MiB each,
     // and nothing from UFS.
     let stats = new.metrics().snapshot();
-    assert_eq!(stats.peer_fetch_bytes.load(Ordering::SeqCst), 8);
+    assert_eq!(stats.peer_fetch_bytes.load(Ordering::SeqCst), 4 << 20);
     assert_eq!(stats.ufs_fetch_bytes.load(Ordering::SeqCst), 0);
     assert_eq!(stats.cache_misses.load(Ordering::SeqCst), 2);
     old.shutdown().await.unwrap();

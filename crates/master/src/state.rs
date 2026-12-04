@@ -48,6 +48,14 @@ pub struct Worker {
     pub status: Vec<(Vec<u8>, u64, String)>,
     pub seen: u64,
 }
+impl Worker {
+    fn insufficient_disk(&self, block_size: u32) -> Option<u64> {
+        self.disks
+            .iter()
+            .map(|(_, _, capacity)| *capacity)
+            .find(|&capacity| open_common::config::max_cache_block_size(capacity) < block_size)
+    }
+}
 #[derive(Serialize, Deserialize)]
 pub enum Command {
     Create(String, MountConfig),
@@ -62,6 +70,9 @@ pub enum Command {
     RegisterKey(String, Worker, u32, usize),
     RemoveWorker(u64),
     MarkOffline(u64),
+    // Keep legacy commands replayable with their original admission rules.
+    CreateChecked(String, MountConfig),
+    RegisterChecked(String, Worker, u32, usize),
 }
 #[derive(Serialize, Deserialize)]
 pub enum Reply {
@@ -73,6 +84,7 @@ pub enum Reply {
     Exhausted,
     Job(JobRecord),
     Conflict,
+    DiskTooSmall(u64, u32),
 }
 #[derive(Default, Serialize, Deserialize)]
 pub struct MasterApp {
@@ -192,6 +204,24 @@ impl MasterApp {
                 } else {
                     Reply::Conflict
                 }
+            }
+            Command::CreateChecked(name, config) => {
+                if let Some(capacity) = self
+                    .workers
+                    .values()
+                    .find_map(|w| w.insufficient_disk(config.block_size))
+                {
+                    return Reply::DiskTooSmall(capacity, config.block_size);
+                }
+                self.apply_command(Command::Create(name, config))
+            }
+            Command::RegisterChecked(key, worker, slots, replicas) => {
+                if let Some(block_size) = self.mounts.values().map(|m| m.config.block_size).max()
+                    && let Some(capacity) = worker.insufficient_disk(block_size)
+                {
+                    return Reply::DiskTooSmall(capacity, block_size);
+                }
+                self.apply_command(Command::RegisterKey(key, worker, slots, replicas))
             }
             Command::Create(name, config) => {
                 if self.mounts.values().any(|m| m.name == name) {
