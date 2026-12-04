@@ -105,7 +105,7 @@ pub struct BlockKey {
   - `FLAG_LOCAL_ONLY = 0x01`：Peer 跨节点回源强制携带；服务端**仅查本地已提交块**，若未命中或同 key 有在途回源 flight，必须立即返回 `Status::Miss`（彻底杜绝 A↔B 互等死锁）。
   - `FLAG_CRC32 = 0x02`：帧尾附带 4 字节 IEEE CRC32（覆盖帧头 + Payload）。
 - **FrameType**：
-  - `1 = ReadBlockReq`：请求体（使用 `prost` 或紧凑二进制编码）包含 `mount_id, mount_rev, inode_id, file_version, block_idx, block_size, offset_in_block, length, ufs_rel_path, etag`。
+  - `1 = ReadBlockReq`：请求体（使用 `prost` 或紧凑二进制编码）包含 `mount_id, mount_rev, inode_id, file_version, block_idx, block_size, offset_in_block, length, ufs_rel_path, etag, timeout_ms`。超时由请求时限与 Worker 上限共同决定。SDK 和 Peer 的串行读设置 `FLAG_CANCEL_ON_EOF`，写端关闭即取消当前请求。允许流水线或半关闭写端后等待响应的客户端须清除此标志，Worker 按请求顺序响应。
   - `2 = ReadBlockRespHeader`：包含 `status: FrameStatus`、`expected_len: u32`。
   - `3 = DataChunk`：原始字节块（零拷贝 `Bytes`，单帧 Payload 上限 `4 MiB`）。
   - `4 = ReadBlockEnd`：明确终止帧，包含 `final_status: FrameStatus` 与 `total_bytes_sent: u32`。**接收方只有收到 `ReadBlockEnd(Ok)` 且字节数等于 `expected_len` 才视为成功完成**，防止 TCP 连接提前断开被误判为成功 EOF。

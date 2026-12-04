@@ -212,6 +212,7 @@ impl Inner {
             length: span.length,
             ufs_rel_path: file.ufs_rel_path.clone(),
             etag: file.etag.clone(),
+            timeout_ms: self.data.read_timeout_ms(),
         };
         let mut last_error = None;
         for address in addresses {

@@ -172,6 +172,8 @@ pub struct DiskConfig {
 #[serde(default)]
 pub struct WorkerConfig {
     pub internal_token: InternalToken,
+    /// Foreground read deadline, including time waiting for a slot.
+    pub read_timeout_ms: u64,
     pub worker_key: String,
     /// Data-plane TCP address (`ReadBlock`, PeerSource). Must be routable
     /// from clients and peers, so not `0.0.0.0`.
@@ -189,6 +191,7 @@ impl Default for WorkerConfig {
     fn default() -> Self {
         Self {
             internal_token: Default::default(),
+            read_timeout_ms: 30_000,
             worker_key: String::new(),
             data_addr: SocketAddr::from(([127, 0, 0, 1], 9201)),
             control_addr: SocketAddr::from(([127, 0, 0, 1], 9200)),

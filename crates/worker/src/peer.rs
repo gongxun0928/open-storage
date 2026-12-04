@@ -38,7 +38,7 @@ impl PeerBlockReader for PeerClient {
             let mut stream = TcpStream::connect(addr).await?;
             let _ = stream.set_nodelay(true);
             Frame {
-                flags: FLAG_LOCAL_ONLY | FLAG_CRC32,
+                flags: FLAG_LOCAL_ONLY | FLAG_CRC32 | FLAG_CANCEL_ON_EOF,
                 request_id: 1,
                 payload: Payload::ReadBlockReq(ReadBlockReq {
                     inode_id: meta.key.inode_id,
@@ -50,6 +50,7 @@ impl PeerBlockReader for PeerClient {
                     offset_in_block: 0,
                     length,
                     etag: meta.etag.clone(),
+                    timeout_ms: self.timeout.as_millis().try_into().unwrap_or(u64::MAX),
                     ufs_rel_path: meta.ufs_rel_path.clone(),
                 }),
             }
