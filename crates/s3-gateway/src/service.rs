@@ -11,7 +11,7 @@ use std::{
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use futures::{Stream, future::join_all};
+use futures::{Stream, StreamExt, future::join_all};
 use http::{HeaderMap, HeaderValue, header};
 use open_client::{BlockStream, CacheFileSystem, InodeAttr, InodeKind, OpenFile};
 use open_common::{Error, ROOT_INODE_ID};
@@ -272,24 +272,31 @@ impl S3 for Gateway {
             range,
             ..
         } = req.input;
-        let file = self.object(&bucket, &key).await?;
-        let pinned = file.attr();
-        check_conditions(if_match.clone(), if_none_match.clone(), &pinned.etag)?;
-        // What the range asks for. How much of it there is, is the version's
-        // to say: the object may have moved on by the first byte.
-        let (offset, len) = match &range {
-            None => (0, u64::MAX),
-            Some(range) => byte_range(range, pinned.size)?,
+        let mut file = self.object(&bucket, &key).await?;
+        let mut refreshed = false;
+        let (offset, len, first, rest) = loop {
+            let attr = file.attr();
+            check_conditions(if_match.clone(), if_none_match.clone(), &attr.etag)?;
+            let (offset, len) = match &range {
+                None => (0, attr.size),
+                Some(range) => byte_range(range, attr.size)?,
+            };
+            let len = len.min(attr.size - offset);
+            let mut rest = file.settled_stream(offset, len);
+            match rest.next().await.transpose() {
+                Err(Error::StaleVersion(_)) if !refreshed => {
+                    let version = self
+                        .fs
+                        .refresh(attr.inode_id, attr.file_version)
+                        .await
+                        .map_err(internal)?;
+                    file = self.fs.open_attr(version).map_err(internal)?;
+                    refreshed = true;
+                }
+                result => break (offset, len, result.map_err(internal)?, rest),
+            }
         };
-        let (version, first, rest) = file.stream(offset, len).await.map_err(internal)?;
-        if version.file_version != pinned.file_version {
-            check_conditions(if_match, if_none_match, &version.etag)?;
-        }
-        // Nothing is left of the range on the version the bytes belong to.
-        if range.is_some() && offset >= version.size {
-            return Err(invalid_range(version.size));
-        }
-        let len = len.min(version.size - offset);
+        let version = file.attr();
         let body = BodyStream {
             object: format!("s3://{bucket}/{key}"),
             first,
@@ -422,7 +429,7 @@ fn byte_range(range: &Range, size: u64) -> S3Result<(u64, u64)> {
         Range::Int {
             first,
             last: Some(last),
-        } if first < size => Ok((first, last - first + 1)),
+        } if first < size && first <= last => Ok((first, last.min(size - 1) - first + 1)),
         Range::Suffix { length } if length > 0 && size > 0 => {
             let len = length.min(size);
             Ok((size - len, len))
