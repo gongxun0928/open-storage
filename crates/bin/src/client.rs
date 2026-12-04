@@ -21,6 +21,27 @@ async fn connect(addr: &str) -> anyhow::Result<CacheFileSystem> {
     Ok(CacheFileSystem::connect(config).await?)
 }
 
+pub async fn worker(action: crate::cli::WorkerAction) -> anyhow::Result<()> {
+    use crate::cli::WorkerAction;
+    match action {
+        WorkerAction::List(cluster) => {
+            let mut out = String::from("worker_id\tworker_key\tdata_addr\tonline\tdisks\n");
+            for w in connect(&cluster.master).await?.list_workers().await? {
+                use std::fmt::Write;
+                writeln!(
+                    out,
+                    "{}\t{}\t{}\t{}\t{}",
+                    w.worker_id, w.worker_key, w.data_addr, w.online, w.disk_count
+                )?;
+            }
+            print(&out)
+        }
+        WorkerAction::Remove { cluster, id } => {
+            Ok(connect(&cluster.master).await?.remove_worker(id).await?)
+        }
+    }
+}
+
 /// Writes `text` to stdout. A reader that closed the pipe is not a failure.
 fn print(text: &str) -> anyhow::Result<()> {
     use std::io::Write;

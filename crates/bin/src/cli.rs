@@ -79,6 +79,10 @@ pub enum Command {
     #[cfg(feature = "role-worker")]
     Worker(WorkerArgs),
 
+    #[cfg(all(feature = "role-client", not(feature = "role-worker")))]
+    #[command(subcommand)]
+    Worker(WorkerAction),
+
     /// Run a whole cluster in this process: a Master, a MetaStore and workers.
     #[cfg(all(
         feature = "role-master",
@@ -167,6 +171,18 @@ pub struct S3GatewayArgs {
     /// `http://host:port/<bucket>/<key>`.
     #[arg(long, value_name = "ADDR", default_value_t = local(9300))]
     pub listen: SocketAddr,
+}
+
+#[cfg(feature = "role-client")]
+#[derive(Debug, Subcommand)]
+pub enum WorkerAction {
+    List(client_args::MasterAddress),
+    Remove {
+        #[command(flatten)]
+        cluster: client_args::MasterAddress,
+        #[arg(long)]
+        id: u64,
+    },
 }
 
 /// Where the MetaStore keeps the directory tree.
@@ -282,6 +298,11 @@ pub struct MetastoreArgs {
 #[cfg(feature = "role-worker")]
 #[derive(Debug, Args)]
 pub struct WorkerArgs {
+    #[arg(long)]
+    pub worker_key: Option<String>,
+    #[cfg(feature = "role-client")]
+    #[command(subcommand)]
+    pub action: Option<WorkerAction>,
     #[command(flatten)]
     pub config: ConfigArg,
 
@@ -1505,5 +1526,16 @@ mod tests {
             "the level names an `EnvFilter` directive"
         );
         assert!(level(&["--log-level", "loud", "ls"]).is_err());
+    }
+}
+
+#[cfg(all(test, feature = "role-client"))]
+#[test]
+fn worker_admin_commands_parse() {
+    for args in [
+        vec!["worker", "list", "--master", "http://master"],
+        vec!["worker", "remove", "--master", "http://master", "--id", "3"],
+    ] {
+        Cli::try_parse_from(std::iter::once("open-store").chain(args)).unwrap();
     }
 }

@@ -43,7 +43,15 @@ async fn run(command: cli::Command) -> anyhow::Result<()> {
         #[cfg(feature = "role-metastore")]
         cli::Command::Metastore(args) => server::metastore(args).await,
         #[cfg(feature = "role-worker")]
-        cli::Command::Worker(args) => server::worker(args).await,
+        cli::Command::Worker(mut args) => {
+            #[cfg(feature = "role-client")]
+            if let Some(action) = args.action.take() {
+                return client::worker(action).await;
+            }
+            server::worker(args).await
+        }
+        #[cfg(all(feature = "role-client", not(feature = "role-worker")))]
+        cli::Command::Worker(action) => client::worker(action).await,
         #[cfg(all(
             feature = "role-master",
             feature = "role-metastore",

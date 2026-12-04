@@ -1610,3 +1610,22 @@ async fn stale_primary_refreshes_version_without_trying_replica() {
     assert!(cluster.workers[1 - primary].requests().is_empty());
     assert_eq!(cluster.master.topology_calls(), 1);
 }
+#[tokio::test]
+async fn offline_primary_falls_back_without_reloading_topology() {
+    let cluster = Cluster::start(1, workers(2), 1).await;
+    place_replica_pair(&cluster);
+    let f = cluster.meta[0].file(ROOT_INODE_ID, "f", MOUNT, "f", 4, 4);
+    let data = pattern(1, 4);
+    let fs = cluster.connect().await;
+    let primary = (fs.topology().slot_table().entries()[0].primary - 1) as usize;
+    cluster.workers[1 - primary].hold(f, 1, &data);
+    cluster.master.hide_worker(primary as u64 + 1);
+    let fs = cluster.connect().await;
+    assert_eq!(fs.topology().block_locations(f, 0).len(), 1);
+    let result = tokio::time::timeout(Duration::from_secs(1), fs.read_all("/f"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(result[..], data[..]);
+    assert_eq!(cluster.master.topology_calls(), 2);
+}

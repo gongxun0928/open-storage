@@ -243,6 +243,9 @@ pub fn worker_config(args: WorkerArgs) -> anyhow::Result<WorkerConfig> {
 
 #[cfg(feature = "role-worker")]
 fn with_worker_args(mut config: WorkerConfig, args: WorkerArgs) -> WorkerConfig {
+    if let Some(key) = args.worker_key {
+        config.worker_key = key;
+    }
     if let Some(data_addr) = args.data_addr {
         config.data_addr = data_addr;
     }

@@ -99,11 +99,12 @@ message DiskStatus {
 }
 
 message RegisterWorkerRequest {
-  // 0 asks for a new id; otherwise the id assigned before a restart, to reclaim it.
+  // Legacy registration hint. Current masters identify workers by key.
   uint64 worker_id = 1;
   string control_addr = 2;
   string data_addr = 3;
   repeated DiskInfo disks = 4;
+  string worker_key = 5;
 }
 
 message RegisterWorkerResponse {
@@ -161,12 +162,26 @@ message ClusterView {
 }
 
 service ClusterService {
+  rpc ListWorkers(ListWorkersRequest) returns (ListWorkersResponse);
+  rpc RemoveWorker(RemoveWorkerRequest) returns (RemoveWorkerResponse);
   rpc RegisterWorker(RegisterWorkerRequest) returns (RegisterWorkerResponse);
   // Carries the slot table (full or delta), the mount table revision and `MetaRoute`s.
   rpc Heartbeat(HeartbeatRequest) returns (ClusterView);
   // Cluster snapshot for clients; never carries credentials.
   rpc GetTopology(GetTopologyRequest) returns (GetTopologyResponse);
 }
+
+message ListWorkersRequest {}
+message WorkerMember {
+  uint64 worker_id = 1;
+  string worker_key = 2;
+  string data_addr = 3;
+  bool online = 4;
+  uint64 disk_count = 5;
+}
+message ListWorkersResponse { repeated WorkerMember workers = 1; }
+message RemoveWorkerRequest { uint64 worker_id = 1; }
+message RemoveWorkerResponse {}
 
 message GetTopologyRequest {}
 
