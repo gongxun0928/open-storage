@@ -1249,3 +1249,22 @@ async fn a_port_is_picked_when_none_is_given() {
     assert_eq!(answer.status, 200);
     gateway.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn short_lived_connections_are_reaped_and_do_not_accumulate() {
+    let fronted = Fronted::start().await;
+    let addr = fronted.addr();
+
+    for _ in 0..64 {
+        let answer = request(addr, "HEAD", "/ds", &[("connection", "close")]).await;
+        assert_eq!(answer.status, 200);
+    }
+
+    // Give the accept loop a brief moment to reap the final closed connection.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    while fronted.gateway.tracked_tasks() > 0 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(fronted.gateway.tracked_tasks(), 0);
+    fronted.gateway.shutdown().await.unwrap();
+}

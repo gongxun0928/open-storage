@@ -363,16 +363,15 @@ sum(rate(open_store_cache_misses_total[5m]))
 - **MetaStore 不可用期间，已打开的文件继续读**，新开文件失败。
 - Raft 切主在亚秒级完成（openraft 默认选举超时 150–300 ms），实际不可用时长取决于 Leader 地址切换的速度。
 
-### 5.2 Leader 地址：VIP 或 LB
+### 5.2 多地址故障转移与 Leader 探测
 
-**当前实现里只有 Leader 应答 RPC**：Master 与 MetaStore 的读写都要过 Leader（读走 `read_index`），非 Leader 节点一律返回 `Unavailable`。而 Worker、MetaStore、客户端各自只认**一个**地址（`master_addr`、`metastore_addrs[0]`）。
+当前实现已支持**多地址配置与线性一致 Follower Read**，无需强依赖 VIP/LB：
 
-所以 3 节点高可用必须配一个始终指向 Leader 的稳定地址：
+- **Master**：Worker、MetaStore 与客户端的 `--master` / `master_addr` 均支持逗号分隔的多节点列表（如 `http://10.0.0.1:9000,http://10.0.0.2:9000,http://10.0.0.3:9000`），遇到连接断开或非 Leader 自动切换。如需接入四层 LB，健康检查仍可用 `open-store mount list --master http://127.0.0.1:9000`（仅在 Master Leader 上成功）。
+- **MetaStore**：Master 的 `metastore_addrs` 在单个数组元素内支持逗号分隔副本地址（如 `["http://10.0.0.11:9100,http://10.0.0.12:9100,http://10.0.0.13:9100"]`），客户端对读请求默认在健康副本间轮询（`OPEN_STORE_FOLLOWER_READ=1`，Follower 经合并 `GetReadIndex` 本地完成线性一致读；写请求发往首地址或转发至 Leader）。
+  - **注意**：开启 Follower Read 后，`GetAttr` / `StatPath` 在 Follower 上也会正常返回成功，**不能再用 `GetAttr` 判断 MetaStore Leader**；如需定位 Leader，应检查 `GetReadIndex` RPC（仅 Leader 成功）、节点日志，或在排查节点上设置 `OPEN_STORE_FOLLOWER_READ=0`。
 
-- Master：keepalived VIP 或四层 LB，健康检查用一个只会在 Leader 上成功的调用，例如 `open-store mount list --master http://127.0.0.1:9000` 的退出码。
-- MetaStore：同理，任意一个读 RPC（如 `GetAttr(inode_id=1)`）只会在 Leader 上成功。
-
-调用方对 `Unavailable` 会重试（Worker 心跳每轮重试，tonic 通道自动重连），所以地址切回去后无需重启任何进程。
+调用方对 `Unavailable` 会自动重试与切换，切主后无需重启任何进程。
 
 ### 5.3 Worker
 
@@ -556,18 +555,12 @@ scripts/bench_m3.py --no-launch --s3-endpoint http://10.0.0.61:9500 \
 
 ---
 
-## 8. 已知限制（当前实现）
+## 8. 已知限制与灰度边界（当前实现）
 
-1. **只有 Leader 应答 RPC**，且各组件只认一个 Master / MetaStore 地址：3 节点高可用依赖指向 Leader 的 VIP 或 LB（见 5.2）。
+1. **安全与鉴权边界**：`open-s3-gateway` 当前仅校验桶名和只读方法（`GET`/`HEAD`），尚未内置 SigV4 身份认证；控制面 gRPC 为明文传输，Mount 静态 AK/SK 随 Master Raft 状态持久化。内网单租户灰度请配合独立网段、端口白名单与仅限目标前缀的只读账号；多租户或共享网络上线前需先补齐认证与 TLS。
 2. **Worker 重启会换 `worker_id`**，全集群槽位重排，重启那台机器上约 1/N 的缓存块还能被路由到。`RegisterWorkerRequest` 协议已支持带旧 id 重新注册，Worker 尚未持久化并在重启时复用它。
-3. **`import` 是单个 RPC、客户端等 3 秒**，大目录一次导不完，重试又从头开始，只能按子目录分批。
-4. **文件大小恰为块大小整数倍时，读到文件末尾会多一次 S3 `HEAD`**：预读会去拉「下一块」，回源引擎先解析对象大小才发现越界。热读因此不是零 S3 请求，但 `GET` 仍为 0。
-5. **指标缺口**：`singleflight_dedup_total` 恒为 0；`fetch_bytes` 没有优先级维度；Master / MetaStore / Job 与 `foyer` 淘汰的指标尚未导出。
-6. **并发回源会丢缓存写**。Worker 打开 `foyer` 块引擎时没有设置 `submit_queue_size_threshold`，它默认 16 MiB、按排队条目的字节数计；一个 Worker 同时排队的回源块超过它，多出来的块**静默不落盘**（读仍然成功），表现为 `cache_write_failed_total` 增长、下一轮热读又回源。默认 4 MiB 块下，单个 Worker 约 6 个以上的并发冷读就会触发：
+3. **`import` 单 RPC 客户端默认超时较短**（CLI 默认 3 秒），大目录建议通过长超时客户端调用或按子目录分批；服务端 `Import` 已改为批量 Raft 提交（实测约 4,000–5,400 文件/秒）。
+4. **指标与探针缺口**：当前仅 Worker 暴露 `/metrics` 与 `/healthz`；`singleflight_dedup_total` 恒为 0，`fetch_bytes` 没有优先级维度；Master / MetaStore / Gateway / FUSE 的独立指标、Raft lag 观测与 Worker 摘流命令尚未补齐。
+5. **FUSE 边界**：只读挂载，`statfs` 当前返回 0 容量/inode，大目录 `readdir` 会先组装完整列表；使用空间预检或超大目录的作业应先做针对性验收。
 
-   ```text
-   块 4 MiB： 4 个并发读者 → 32 块写失败 0；  8 个 → 15；16 个 → 22
-   块 1 MiB：16 个并发读者 → 128 块写失败 0；32 个 → 43
-   ```
-
-   修复在 `crates/worker/src/store.rs` 的 `BlockEngineConfig`：把阈值提到不低于回源引擎的在途字节预算（256 MiB），并确认 flusher 单批缓冲（`block_size`）容得下同时排队的块。修好之前，压测默认参数（8 并发）的热读检查会因此失败。
+> **已修复的历史限制**：多 Master 故障转移、线性一致 Follower Read、文件末尾越界预读 `HEAD`、`foyer` 写队列阈值（已由默认 16 MiB 提升至 **256 MiB**）以及 S3 Gateway 连接任务回收与并发上限（4096）均已在主分支解决。

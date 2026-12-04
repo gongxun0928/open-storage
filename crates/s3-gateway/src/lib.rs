@@ -16,7 +16,14 @@
 //! `Content-Length`. A client can tell that from the length; it never gets
 //! bytes of two versions as one object.
 
-use std::{future::Future, net::SocketAddr};
+use std::{
+    future::Future,
+    net::SocketAddr,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
 
 use futures::future::BoxFuture;
 use hyper::service::Service;
@@ -30,9 +37,12 @@ use s3s::{
 };
 use tokio::{
     net::TcpListener,
-    sync::oneshot,
+    sync::{Semaphore, oneshot},
     task::{JoinHandle, JoinSet},
 };
+
+/// Upper bound on concurrent client TCP connections accepted by one gateway.
+const MAX_CONNECTIONS: usize = 4096;
 
 mod listing;
 mod service;
@@ -56,12 +66,19 @@ pub struct S3GatewayHandle {
     addr: SocketAddr,
     shutdown_tx: Option<oneshot::Sender<()>>,
     task: JoinHandle<Result<()>>,
+    #[cfg(test)]
+    tracked_tasks: Arc<AtomicUsize>,
 }
 
 impl S3GatewayHandle {
     /// The address the gateway listens on.
     pub fn addr(&self) -> SocketAddr {
         self.addr
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tracked_tasks(&self) -> usize {
+        self.tracked_tasks.load(Ordering::Acquire)
     }
 
     /// Stops the gateway. Connections open now are dropped, answers in them
@@ -86,20 +103,43 @@ pub async fn start(config: S3GatewayConfig) -> Result<S3GatewayHandle> {
     builder.set_validation(MountNames);
     let s3 = ReadOnly(builder.build());
     let (shutdown_tx, mut shutdown) = oneshot::channel();
+    let tracked = Arc::new(AtomicUsize::new(0));
+    let tracked_task = tracked.clone();
     let task = tokio::spawn(async move {
         let mut connections = JoinSet::new();
+        let permits = Arc::new(Semaphore::new(MAX_CONNECTIONS));
         let serving = async {
             loop {
-                let (stream, _) = listener.accept().await?;
+                while connections.try_join_next().is_some() {}
+                tracked_task.store(connections.len(), Ordering::Release);
+                let permit = tokio::select! {
+                    permit = permits.clone().acquire_owned() => {
+                        permit.expect("connection semaphore closed")
+                    }
+                    Some(_) = connections.join_next(), if !connections.is_empty() => {
+                        tracked_task.store(connections.len(), Ordering::Release);
+                        continue;
+                    }
+                };
+                let (stream, _) = tokio::select! {
+                    accepted = listener.accept() => accepted?,
+                    Some(_) = connections.join_next(), if !connections.is_empty() => {
+                        drop(permit);
+                        tracked_task.store(connections.len(), Ordering::Release);
+                        continue;
+                    }
+                };
                 let _ = stream.set_nodelay(true);
                 let s3 = s3.clone();
                 connections.spawn(async move {
+                    let _permit = permit;
                     // How a connection ends is its client's business, or the
                     // network's: nothing to act on.
                     let _ = hyper_util::server::conn::auto::Builder::new(TokioExecutor::default())
                         .serve_connection(TokioIo::new(stream), s3)
                         .await;
                 });
+                tracked_task.store(connections.len(), Ordering::Release);
             }
         };
         let result = tokio::select! {
@@ -107,12 +147,15 @@ pub async fn start(config: S3GatewayConfig) -> Result<S3GatewayHandle> {
             _ = &mut shutdown => Ok(()),
         };
         connections.shutdown().await;
+        tracked_task.store(0, Ordering::Release);
         result
     });
     Ok(S3GatewayHandle {
         addr,
         shutdown_tx: Some(shutdown_tx),
         task,
+        #[cfg(test)]
+        tracked_tasks: tracked,
     })
 }
 
