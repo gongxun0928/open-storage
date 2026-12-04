@@ -104,6 +104,21 @@ impl Topology {
             .map(|worker| worker.data_addr.as_str())
     }
 
+    /// Live data addresses in placement order, starting with the primary when online.
+    pub fn block_locations(&self, inode_id: InodeId, block_idx: BlockIdx) -> Vec<&str> {
+        let mut addresses = Vec::new();
+        if let Some(entry) = self.slot_table.route(inode_id, block_idx) {
+            for id in std::iter::once(&entry.primary).chain(&entry.replicas) {
+                if let Some(worker) = self.workers.get(id)
+                    && !addresses.contains(&worker.data_addr.as_str())
+                {
+                    addresses.push(worker.data_addr.as_str());
+                }
+            }
+        }
+        addresses
+    }
+
     /// Address of the MetaStore shard serving `inode_id`.
     pub fn meta_store(&self, inode_id: InodeId) -> Option<&str> {
         self.meta_routes
