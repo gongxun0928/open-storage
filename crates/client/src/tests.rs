@@ -1629,3 +1629,25 @@ async fn offline_primary_falls_back_without_reloading_topology() {
     assert_eq!(result[..], data[..]);
     assert_eq!(cluster.master.topology_calls(), 2);
 }
+
+#[tokio::test]
+async fn node_io_error_tries_replica_and_bounds_topology_reload() {
+    let cluster = Cluster::start(1, workers(2), 1).await;
+    place_replica_pair(&cluster);
+    let f = cluster.meta[0].file(ROOT_INODE_ID, "f", MOUNT, "f", 4, 4);
+    let fs = cluster.connect().await;
+    let primary = (fs.topology().slot_table().entries()[0].primary - 1) as usize;
+    let replica = &cluster.workers[1 - primary];
+    cluster.workers[primary].fail(f, 1, 0, FrameStatus::IoError);
+    replica.hold(f, 1, b"data");
+    assert_eq!(&fs.read_all("/f").await.unwrap()[..], b"data");
+    assert_eq!(replica.requests().len(), 1);
+    replica.fail(f, 1, 0, FrameStatus::IoError);
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(2), fs.read_all("/f"))
+            .await
+            .unwrap(),
+        Err(Error::Io(_))
+    ));
+    assert_eq!(cluster.master.topology_calls(), 2);
+}
