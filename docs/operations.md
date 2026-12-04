@@ -105,6 +105,8 @@ disks = [
 ]
 ```
 
+多进程部署时，在 `[master]`、`[metastore]`、`[worker]` 三节分别设置相同的 `internal_token`。例如用 `openssl rand -hex 32` 生成一次，仅向这三类服务分发。Worker 注册、心跳和 MetaStore 挂载同步需要此令牌；缺失或不匹配会收到 `Unauthenticated`。控制面使用 HTTP，需通过受保护的网络传输令牌和回源凭据。`all-in-one` 在启动时自动生成并分发进程内令牌。
+
 实际部署里更省事的做法是每台机器只放自己那一节，免去一堆覆盖参数。FUSE 与 S3 Gateway 没有配置节，只有命令行参数（见 2.3）。
 
 ### 2.3 启动命令

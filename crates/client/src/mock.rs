@@ -387,6 +387,12 @@ impl MountService for RegistryServer {
             .ok_or_else(|| Status::not_found(format!("no mount {}", request.mount_id)))
     }
 
+    async fn sync_mounts(
+        &self,
+        r: Request<master::ListMountsRequest>,
+    ) -> std::result::Result<Response<master::ListMountsResponse>, Status> {
+        self.list_mounts(r).await
+    }
     async fn list_mounts(
         &self,
         _: Request<master::ListMountsRequest>,

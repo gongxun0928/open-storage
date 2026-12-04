@@ -151,7 +151,13 @@ fn client_config(master: &str) -> open_common::ClientConfig {
 ))]
 pub async fn all_in_one(args: AllInOneArgs) -> anyhow::Result<()> {
     let metrics_addr = args.metrics_addr;
-    let layout = config::Layout::new(&args)?;
+    let mut layout = config::Layout::new(&args)?;
+    let token = open_common::config::InternalToken(uuid::Uuid::new_v4().to_string());
+    layout.master.internal_token = token.clone();
+    layout.metastore.internal_token = token.clone();
+    for worker in &mut layout.workers {
+        worker.internal_token = token.clone();
+    }
     // The Master goes first: the MetaStore syncs the mount table from it, and
     // the workers register with it.
     let master = open_master::start(layout.master).await?;
@@ -237,6 +243,7 @@ async fn mount_deletion_revokes_cached_paths_and_inode_reads() -> anyhow::Result
     let ephemeral = "127.0.0.1:0".parse()?;
     let reserved = std::net::TcpListener::bind(ephemeral)?;
     let mut master_cfg = MasterConfig {
+        internal_token: open_common::config::InternalToken("test".into()),
         listen_addr: ephemeral,
         data_dir: dir.path().join("master"),
         metastore_addrs: vec![format!("http://{}", reserved.local_addr()?)],
@@ -246,6 +253,7 @@ async fn mount_deletion_revokes_cached_paths_and_inode_reads() -> anyhow::Result
     let master = open_master::start(master_cfg).await?;
     let endpoint = format!("http://{}", master.addr());
     let mut meta_cfg = MetaStoreConfig {
+        internal_token: open_common::config::InternalToken("test".into()),
         listen_addr: reserved.local_addr()?,
         master_addr: endpoint.clone(),
         backend: MetaBackend::Memory,
@@ -281,6 +289,118 @@ async fn mount_deletion_revokes_cached_paths_and_inode_reads() -> anyhow::Result
         Err(Error::NotFound(_))
     ));
     assert!(matches!(fs.open("/ds/file").await, Err(Error::NotFound(_))));
+    meta.shutdown().await?;
+    master.shutdown().await?;
+    Ok(())
+}
+
+#[cfg(all(
+    test,
+    feature = "role-master",
+    feature = "role-metastore",
+    feature = "role-worker",
+    feature = "role-client"
+))]
+#[tokio::test]
+async fn authenticated_roles_read_with_rotated_mount_credentials() -> anyhow::Result<()> {
+    use open_common::{
+        ClientConfig, DiskConfig, MasterConfig, MetaBackend, MetaStoreConfig, MountConfig,
+        UfsCredentials, WorkerConfig, config::InternalToken,
+    };
+    use open_proto::rpc::pb::master::v1::ufs_credentials::Kind;
+    use std::sync::Arc;
+    let dir = tempfile::tempdir()?;
+    let ephemeral = "127.0.0.1:0".parse()?;
+    let reserved = std::net::TcpListener::bind(ephemeral)?;
+    let token = InternalToken("cluster-test".into());
+    let mut master_cfg = MasterConfig {
+        listen_addr: ephemeral,
+        data_dir: dir.path().join("master"),
+        internal_token: token.clone(),
+        metastore_addrs: vec![format!("http://{}", reserved.local_addr()?)],
+        ..Default::default()
+    };
+    master_cfg.raft.peers.insert(1, ephemeral);
+    let master = open_master::start(master_cfg).await?;
+    let endpoint = format!("http://{}", master.addr());
+    let mut meta_cfg = MetaStoreConfig {
+        listen_addr: reserved.local_addr()?,
+        internal_token: token.clone(),
+        data_dir: dir.path().join("meta"),
+        backend: MetaBackend::Memory,
+        master_addr: endpoint.clone(),
+        ..Default::default()
+    };
+    meta_cfg.raft.peers.insert(1, ephemeral);
+    drop(reserved);
+    let old = Arc::new(open_ufs::MockUfs::new());
+    old.put("before", b"first");
+    let new = Arc::new(open_ufs::MockUfs::new());
+    new.put("after", b"second");
+    let factory: open_worker::UfsFactory =
+        Arc::new(
+            move |mount| match mount.credentials.as_ref().and_then(|c| c.kind.as_ref()) {
+                Some(Kind::AccessKey(key))
+                    if key.access_key_id == "one" && key.secret_access_key == "first-key" =>
+                {
+                    Ok(old.clone())
+                }
+                Some(Kind::AccessKey(key))
+                    if key.access_key_id == "two" && key.secret_access_key == "second-key" =>
+                {
+                    Ok(new.clone())
+                }
+                _ => Err(open_common::Error::InvalidMount(
+                    "unexpected credentials".into(),
+                )),
+            },
+        );
+    let meta = open_metastore::start_with_ufs_factory(meta_cfg, factory.clone()).await?;
+    let worker = open_worker::start_with_ufs_factory(
+        WorkerConfig {
+            internal_token: token,
+            data_addr: ephemeral,
+            control_addr: ephemeral,
+            heartbeat_interval_ms: 20,
+            master_addr: endpoint.clone(),
+            disks: vec![DiskConfig {
+                path: dir.path().join("worker"),
+                capacity_bytes: 32 << 20,
+            }],
+            ..Default::default()
+        },
+        factory,
+    )
+    .await?;
+    let fs = open_client::CacheFileSystem::connect(ClientConfig {
+        master_addr: endpoint,
+        ..Default::default()
+    })
+    .await?;
+    let keys = |id: &str, secret: &str| UfsCredentials::AccessKey {
+        access_key_id: id.into(),
+        secret_access_key: secret.into(),
+    };
+    let mount = fs
+        .create_mount(
+            "ds",
+            &MountConfig {
+                endpoint: "http://test".into(),
+                bucket: "bucket".into(),
+                region: "r".into(),
+                prefix: String::new(),
+                credentials: keys("one", "first-key"),
+                block_size: open_common::DEFAULT_BLOCK_SIZE,
+            },
+        )
+        .await?;
+    fs.import(mount.mount_id, "before", false).await?;
+    assert_eq!(fs.read_all("/ds/before").await?, "first");
+    fs.update_mount_credentials(mount.mount_id, &keys("two", "second-key"))
+        .await?;
+    fs.import(mount.mount_id, "after", false).await?;
+    assert_eq!(fs.read_all("/ds/after").await?, "second");
+    worker.shutdown().await?;
     meta.shutdown().await?;
     master.shutdown().await?;
     Ok(())

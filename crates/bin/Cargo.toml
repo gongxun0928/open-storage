@@ -22,6 +22,7 @@ all-in-one = [
 ]
 
 [dependencies]
+uuid.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 open-common.workspace = true
@@ -40,4 +41,6 @@ open-fuse = { workspace = true, optional = true }
 open-s3-gateway = { workspace = true, optional = true }
 
 [dev-dependencies]
+open-ufs.workspace = true
+open-proto.workspace = true
 tempfile.workspace = true
