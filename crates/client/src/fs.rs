@@ -682,7 +682,7 @@ impl OpenFile {
     /// A stream of a read whose version is settled already, on a later range
     /// of it: a stale answer fails it, as the stream of the first range would
     /// fail once a piece is out.
-    pub(crate) fn settled_stream(&self, offset: u64, len: u64) -> BlockStream {
+    pub fn settled_stream(&self, offset: u64, len: u64) -> BlockStream {
         let mut cursor = Cursor::new(self, offset, len);
         cursor.refreshed = true;
         self.shared(cursor).1

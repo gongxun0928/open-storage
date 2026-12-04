@@ -1085,6 +1085,32 @@ async fn an_object_overwritten_before_the_first_byte_is_answered_as_its_new_vers
     assert_eq!(answer.status, 416);
     assert_eq!(answer.header("content-range"), Some("bytes */5"));
 
+    for (name, size, header, expected, start) in [
+        ("grow", 24, "bytes=-4", "bytes 20-23/24", 20),
+        ("shrink", 5, "bytes=-8", "bytes 0-4/5", 0),
+        ("explicit", 5, "bytes=3-12", "bytes 3-4/5", 3),
+    ] {
+        let id = store.file(fronted.ds, name, MOUNT, name, 16, 8);
+        let data = pattern(3, size);
+        worker.hold(id, 2, &data);
+        for block in 0..2 {
+            worker.fail(id, 1, block, FrameStatus::StaleVersion);
+        }
+        store.overwrite(id, size as u64);
+        let answer = get(addr, &format!("/ds/{name}"), &[("range", header)]).await;
+        assert_eq!(answer.status, 206);
+        assert_eq!(answer.header("content-range"), Some(expected));
+        assert_eq!(
+            answer.header("content-length"),
+            Some((size - start).to_string().as_str())
+        );
+        assert_eq!(
+            answer.header("etag"),
+            Some(quoted(&format!("etag-{id}-2")).as_str())
+        );
+        assert_eq!(answer.body, data[start..]);
+    }
+
     // Overwritten twice before a byte is out: the read fails rather than go
     // for a third version. Asking again is the client's to do.
     let k = store.file(fronted.ds, "k.bin", MOUNT, "k.bin", 16, 8);
