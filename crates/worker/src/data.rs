@@ -75,6 +75,7 @@ fn status(error: &Error) -> FrameStatus {
         _ => FrameStatus::IoError,
     }
 }
+#[allow(clippy::too_many_arguments)]
 async fn connection(
     mut stream: TcpStream,
     mounts: Arc<Mounts>,
@@ -83,6 +84,7 @@ async fn connection(
     counted: Arc<Metrics>,
     sync_now: Arc<Notify>,
     mut rev_rx: watch::Receiver<u64>,
+    read_timeout: Duration,
 ) -> Result<()> {
     let mut last_end = None;
     loop {
@@ -95,7 +97,7 @@ async fn connection(
         match frame.payload {
             Payload::Ping => response(Payload::Pong).write_to(&mut stream).await?,
             Payload::ReadBlockReq(req) => {
-                let data = match read(
+                let fetch = read(
                     &req,
                     frame.flags,
                     &mounts,
@@ -103,9 +105,22 @@ async fn connection(
                     &engine,
                     &sync_now,
                     &mut rev_rx,
-                )
-                .await
-                {
+                );
+                let timeout = if req.timeout_ms == 0 {
+                    read_timeout
+                } else {
+                    read_timeout.min(Duration::from_millis(req.timeout_ms))
+                };
+                let mut probe = [0u8; 1];
+                let result = tokio::select! {
+                    result = fetch => result,
+                    _ = tokio::time::sleep(timeout) => Err(Error::Cancelled("read deadline exceeded".into())),
+                    ready = stream.peek(&mut probe), if frame.flags & FLAG_CANCEL_ON_EOF != 0 => {
+                        if ready? == 0 { return Ok(()); }
+                        return Err(Error::Protocol("overlapping requests on a sequential connection".into()));
+                    }
+                };
+                let data = match result {
                     Ok(data) => data,
                     Err(e) => {
                         if matches!(e, Error::StaleVersion(_)) {
@@ -183,6 +198,7 @@ pub(crate) async fn serve(
     counted: Arc<Metrics>,
     sync_now: Arc<Notify>,
     rev_rx: watch::Receiver<u64>,
+    read_timeout: Duration,
     connections: &mut JoinSet<Result<()>>,
 ) -> Result<()> {
     loop {
@@ -198,6 +214,7 @@ pub(crate) async fn serve(
                     counted.clone(),
                     sync_now.clone(),
                     rev_rx.clone(),
+                    read_timeout,
                 ));
             }
             Some(_)=connections.join_next()=>{}

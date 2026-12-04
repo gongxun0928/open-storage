@@ -85,7 +85,7 @@ async fn exchange(
 ) -> io::Result<std::result::Result<Bytes, FrameStatus>> {
     Frame {
         request_id,
-        flags: 0,
+        flags: frame::FLAG_CANCEL_ON_EOF,
         payload: Payload::ReadBlockReq(request.clone()),
     }
     .write_to(stream)
@@ -110,6 +110,10 @@ impl DataPlane {
             pools: Mutex::new(HashMap::new()),
             request_ids: AtomicU64::new(0),
         }
+    }
+
+    pub(crate) fn read_timeout_ms(&self) -> u64 {
+        self.read_limit.as_millis() as u64
     }
 
     /// Reads the range `request` names from the worker at `data_addr`.

@@ -240,6 +240,7 @@ pub async fn start_with_ufs_factory(
                 counted.clone(),
                 sync_now.clone(),
                 rev_rx,
+                Duration::from_millis(config.read_timeout_ms),
                 &mut connections,
             ) => r,
             r = &mut grpc => {

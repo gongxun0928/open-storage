@@ -118,6 +118,7 @@ async fn tcp_reads_and_mount_rotation() {
     );
     let config = WorkerConfig {
         internal_token: Default::default(),
+        read_timeout_ms: 30_000,
         worker_key: String::new(),
         data_addr: "127.0.0.1:0".parse().unwrap(),
         control_addr: "127.0.0.1:0".parse().unwrap(),
@@ -155,6 +156,7 @@ async fn tcp_reads_and_mount_rotation() {
         Payload::Pong
     );
     let mut req = ReadBlockReq {
+        timeout_ms: 0,
         mount_id: 3,
         mount_rev: 1,
         inode_id: 42,
@@ -308,6 +310,7 @@ async fn metrics_endpoint_reports_what_the_worker_did() {
     let worker = open_worker::start_with_ufs_factory(
         WorkerConfig {
             internal_token: Default::default(),
+            read_timeout_ms: 30_000,
             worker_key: String::new(),
             data_addr: "127.0.0.1:0".parse().unwrap(),
             control_addr: "127.0.0.1:0".parse().unwrap(),
@@ -342,6 +345,7 @@ async fn metrics_endpoint_reports_what_the_worker_did() {
 
     let mut tcp = TcpStream::connect(worker.data_addr()).await.unwrap();
     let mut req = ReadBlockReq {
+        timeout_ms: 0,
         mount_id: 3,
         mount_rev: 1,
         inode_id: 42,
@@ -415,6 +419,7 @@ struct CountStore {
     ufs: MockUfs,
     gets: AtomicUsize,
     gate: tokio::sync::Semaphore,
+    active: AtomicUsize,
 }
 #[async_trait::async_trait]
 impl open_ufs::ObjectStore for CountStore {
@@ -439,7 +444,17 @@ impl open_ufs::ObjectStore for CountStore {
         tag: &str,
     ) -> open_common::Result<bytes::Bytes> {
         self.gets.fetch_add(1, Ordering::SeqCst);
-        self.gate.acquire().await.unwrap().forget();
+        if p != "healthy" {
+            struct Active<'a>(&'a AtomicUsize);
+            impl Drop for Active<'_> {
+                fn drop(&mut self) {
+                    self.0.fetch_sub(1, Ordering::SeqCst);
+                }
+            }
+            self.active.fetch_add(1, Ordering::SeqCst);
+            let _active = Active(&self.active);
+            self.gate.acquire().await.unwrap().forget();
+        }
         self.ufs.range_read(p, off, len, tag).await
     }
 }
@@ -473,6 +488,7 @@ async fn run_tasks() {
     let disk = tempfile::tempdir().unwrap();
     let store = Arc::new(CountStore {
         ufs: MockUfs::new(),
+        active: 0.into(),
         gets: 0.into(),
         gate: tokio::sync::Semaphore::new(3),
     });
@@ -481,6 +497,7 @@ async fn run_tasks() {
         open_worker::start_with_ufs_factory(
             WorkerConfig {
                 internal_token: Default::default(),
+                read_timeout_ms: 30_000,
                 worker_key: String::new(),
                 master_addr: format!("http://{addr}"),
                 data_addr: "127.0.0.1:0".parse().unwrap(),
@@ -612,5 +629,172 @@ async fn run_tasks() {
         0
     );
     new.shutdown().await.unwrap();
+    server.abort();
+}
+
+#[tokio::test]
+async fn closed_connections_release_foreground_slots_and_half_close_preserves_response() {
+    use tokio::io::AsyncWriteExt;
+    let master = Master::default();
+    *master.0.lock() = ClusterView {
+        mount_table_rev: 1,
+        mounts: vec![MountInfo {
+            mount_id: 1,
+            mount_rev: 1,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let master_addr = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(
+        tonic::transport::Server::builder()
+            .add_service(ClusterServiceServer::new(master))
+            .serve_with_incoming(TcpListenerStream::new(listener)),
+    );
+    let disk = tempfile::tempdir().unwrap();
+    let store = Arc::new(CountStore {
+        ufs: MockUfs::new(),
+        gets: 0.into(),
+        active: 0.into(),
+        gate: tokio::sync::Semaphore::new(0),
+    });
+    let config = WorkerConfig {
+        master_addr,
+        data_addr: "127.0.0.1:0".parse().unwrap(),
+        control_addr: "127.0.0.1:0".parse().unwrap(),
+        disks: vec![DiskConfig {
+            path: disk.path().into(),
+            capacity_bytes: 32 << 20,
+        }],
+        ..Default::default()
+    };
+    let worker = open_worker::start_with_ufs_factory(config, {
+        let store = store.clone();
+        Arc::new(move |_| Ok(store.clone()))
+    })
+    .await
+    .unwrap();
+    let addr = worker.data_addr();
+    let start = |req, flags| async move {
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        Frame {
+            request_id: 1,
+            flags,
+            payload: Payload::ReadBlockReq(req),
+        }
+        .write_to(&mut stream)
+        .await
+        .unwrap();
+        stream
+    };
+    let wait_active = |n| {
+        let store = &store;
+        async move {
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while store.active.load(Ordering::SeqCst) != n {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+        }
+    };
+    let slow = ReadBlockReq {
+        mount_id: 1,
+        mount_rev: 1,
+        file_version: 1,
+        block_size: 65536,
+        length: 4,
+        ufs_rel_path: "slow".into(),
+        etag: store.ufs.put("slow", b"slow"),
+        ..Default::default()
+    };
+    let mut clients = vec![];
+    for inode_id in 1..=64 {
+        clients.push(
+            start(
+                ReadBlockReq {
+                    inode_id,
+                    ..slow.clone()
+                },
+                FLAG_CANCEL_ON_EOF,
+            )
+            .await,
+        );
+    }
+    wait_active(64).await;
+    drop(clients);
+    wait_active(0).await;
+    let healthy = ReadBlockReq {
+        inode_id: 65,
+        ufs_rel_path: "healthy".into(),
+        etag: store.ufs.put("healthy", b"good"),
+        ..slow.clone()
+    };
+    let mut stream = start(healthy, FLAG_CANCEL_ON_EOF).await;
+    assert_eq!(
+        read_block(&mut stream, 1, 4).await.unwrap().unwrap(),
+        "good"
+    );
+
+    let mut timed = start(
+        ReadBlockReq {
+            inode_id: 66,
+            timeout_ms: 100,
+            ..slow.clone()
+        },
+        0,
+    )
+    .await;
+    wait_active(1).await;
+    assert_eq!(
+        read_block(&mut timed, 1, 4).await.unwrap(),
+        Err(FrameStatus::Cancelled)
+    );
+    wait_active(0).await;
+
+    // Legacy clients may pipeline and half-close while the first read is suspended.
+    let mut half = start(
+        ReadBlockReq {
+            inode_id: 67,
+            ..slow.clone()
+        },
+        0,
+    )
+    .await;
+    Frame {
+        request_id: 2,
+        flags: 0,
+        payload: Payload::Ping,
+    }
+    .write_to(&mut half)
+    .await
+    .unwrap();
+    half.shutdown().await.unwrap();
+    wait_active(1).await;
+    let calls = store.gets.load(Ordering::SeqCst);
+    let mut second = start(
+        ReadBlockReq {
+            inode_id: 67,
+            timeout_ms: 100,
+            ..slow
+        },
+        FLAG_CANCEL_ON_EOF,
+    )
+    .await;
+    assert_eq!(
+        read_block(&mut second, 1, 4).await.unwrap(),
+        Err(FrameStatus::Cancelled)
+    );
+    assert_eq!(store.active.load(Ordering::SeqCst), 1);
+    assert_eq!(store.gets.load(Ordering::SeqCst), calls);
+    store.gate.add_permits(1);
+    assert_eq!(read_block(&mut half, 1, 4).await.unwrap().unwrap(), "slow");
+    assert_eq!(
+        Frame::read_from(&mut half).await.unwrap().payload,
+        Payload::Pong
+    );
+    worker.shutdown().await.unwrap();
     server.abort();
 }

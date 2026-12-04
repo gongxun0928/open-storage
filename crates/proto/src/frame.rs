@@ -6,6 +6,9 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub const FLAG_LOCAL_ONLY: u8 = 1;
 pub const FLAG_CRC32: u8 = 2;
+/// Sequential request: closing the write side cancels this read. Clients using
+/// write-half-close to delimit requests, or pipelining frames, leave this unset.
+pub const FLAG_CANCEL_ON_EOF: u8 = 4;
 pub const MAX_PAYLOAD: usize = 4 << 20;
 pub const HEADER_LEN: usize = 20;
 
@@ -54,6 +57,9 @@ pub struct ReadBlockReq {
     pub ufs_rel_path: String,
     #[prost(string, tag = "10")]
     pub etag: String,
+    /// Relative deadline from receipt. Zero uses the worker limit.
+    #[prost(uint64, tag = "11")]
+    pub timeout_ms: u64,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Payload {
