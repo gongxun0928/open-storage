@@ -67,7 +67,7 @@ trait Metadata: Clone + Send + Sync + 'static {
 }
 trait File: Clone + Send + Sync + 'static {
     fn attr(&self) -> &InodeAttr;
-    fn read_at(
+    fn read_at_pinned(
         &self,
         offset: u64,
         len: u64,
@@ -92,8 +92,8 @@ impl File for OpenFile {
     fn attr(&self) -> &InodeAttr {
         self.attr()
     }
-    async fn read_at(&self, offset: u64, len: u64) -> open_common::Result<bytes::Bytes> {
-        self.read_at(offset, len).await
+    async fn read_at_pinned(&self, offset: u64, len: u64) -> open_common::Result<bytes::Bytes> {
+        self.read_at_pinned(offset, len).await
     }
 }
 pub struct OpenFuseFs {
@@ -187,22 +187,7 @@ impl<B: Metadata> Bridge<B> {
         if len == 0 {
             return Ok(bytes::Bytes::new());
         }
-        {
-            let fs = &self.client;
-            let bytes = file.read_at(offset, len).await.map_err(errno)?;
-            // read_at may refresh and retry. The metadata version increases
-            // monotonically. Only deliver bytes while the pinned version is current.
-            let current = fs.getattr(ino).await.map_err(errno)?;
-            verify_version(file.attr(), &current)?;
-            Ok(bytes)
-        }
-    }
-}
-fn verify_version(pinned: &InodeAttr, current: &InodeAttr) -> Posix<()> {
-    if current.file_version != pinned.file_version || current.etag != pinned.etag {
-        Err(libc::EIO)
-    } else {
-        Ok(())
+        file.read_at_pinned(offset, len).await.map_err(errno)
     }
 }
 fn check_flags(flags: i32) -> Posix<()> {
@@ -391,12 +376,15 @@ mod tests {
     #[derive(Clone, Default)]
     struct Namespace(Arc<AtomicU64>, Option<Arc<tokio::sync::Barrier>>);
     #[derive(Clone)]
-    struct Handle(InodeAttr);
+    struct Handle(InodeAttr, Arc<AtomicU64>);
     impl File for Handle {
         fn attr(&self) -> &InodeAttr {
             &self.0
         }
-        async fn read_at(&self, off: u64, len: u64) -> open_common::Result<Bytes> {
+        async fn read_at_pinned(&self, off: u64, len: u64) -> open_common::Result<Bytes> {
+            if self.1.load(Ordering::Relaxed) != self.0.file_version {
+                return Err(Error::StaleVersion("file".into()));
+            }
             Ok(Bytes::from_static(b"abcdef").slice(off as usize..(off + len) as usize))
         }
     }
@@ -443,7 +431,7 @@ mod tests {
             }])
         }
         fn open_attr(&self, attr: InodeAttr) -> open_common::Result<Handle> {
-            Ok(Handle(attr))
+            Ok(Handle(attr, self.0.clone()))
         }
     }
 
@@ -542,6 +530,64 @@ mod tests {
         assert_eq!(
             bridge.open_handle(999_999, libc::O_RDONLY).await,
             Err(libc::ENOENT)
+        );
+    }
+
+    #[tokio::test]
+    async fn pinned_reads_avoid_post_read_getattr_and_never_mix_versions() {
+        use open_client::mock::{Cluster, FrameStatus, MockWorker};
+        let worker = MockWorker::new();
+        let cluster = Cluster::start(1, vec![worker.clone()], 4).await;
+        let mount_id = cluster.master.mount("ds");
+        let meta = &cluster.meta[0];
+        let dir = meta.dir(ROOT_INODE_ID, "ds");
+        let ino = meta.file(dir, "obj.bin", mount_id, "obj.bin", 6, 2);
+        worker.hold(ino, 1, b"v11111");
+        let fs = cluster.connect().await;
+        let bridge = Bridge::new(fs.clone());
+
+        let fh_v1 = bridge.open_handle(ino, libc::O_RDONLY).await.unwrap();
+        let calls_after_open = meta.calls().len();
+        for _ in 0..10 {
+            assert_eq!(
+                bridge.read_range(ino, fh_v1, 0, 6).await.unwrap(),
+                Bytes::from_static(b"v11111")
+            );
+            assert_eq!(
+                bridge.read_range(ino, fh_v1, 1, 4).await.unwrap(),
+                Bytes::from_static(b"1111")
+            );
+        }
+        assert_eq!(meta.calls().len(), calls_after_open);
+
+        meta.overwrite(ino, 8);
+        worker.hold(ino, 2, b"v2222222");
+        let refreshed = fs.refresh(ino, 1).await.unwrap();
+        assert_eq!(refreshed.file_version, 2);
+
+        let fh_v2 = bridge.open_handle(ino, libc::O_RDONLY).await.unwrap();
+        let calls_after_second_open = meta.calls().len();
+        assert_eq!(
+            bridge.read_range(ino, fh_v1, 0, 6).await.unwrap(),
+            Bytes::from_static(b"v11111")
+        );
+        assert_eq!(
+            bridge.read_range(ino, fh_v2, 0, 8).await.unwrap(),
+            Bytes::from_static(b"v2222222")
+        );
+        assert_eq!(meta.calls().len(), calls_after_second_open);
+
+        meta.overwrite(ino, 9);
+        worker.hold(ino, 3, b"v33333333");
+        worker.fail(ino, 1, 1, FrameStatus::StaleVersion);
+        assert_eq!(bridge.read_range(ino, fh_v1, 0, 6).await, Err(libc::EIO));
+        worker.fail(ino, 2, 0, FrameStatus::StaleVersion);
+        assert_eq!(bridge.read_range(ino, fh_v2, 0, 8).await, Err(libc::EIO));
+
+        let fh_v3 = bridge.open_handle(ino, libc::O_RDONLY).await.unwrap();
+        assert_eq!(
+            bridge.read_range(ino, fh_v3, 0, 9).await.unwrap(),
+            Bytes::from_static(b"v33333333")
         );
     }
 }
