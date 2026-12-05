@@ -63,7 +63,7 @@ trait Metadata: Clone + Send + Sync + 'static {
     fn getattr(&self, ino: u64) -> impl Future<Output = open_common::Result<InodeAttr>> + Send;
     fn read_dir(&self, ino: u64)
     -> impl Future<Output = open_common::Result<Vec<DirEntry>>> + Send;
-    fn open(&self, path: &str) -> impl Future<Output = open_common::Result<Self::File>> + Send;
+    fn open_attr(&self, attr: InodeAttr) -> open_common::Result<Self::File>;
 }
 trait File: Clone + Send + Sync + 'static {
     fn attr(&self) -> &InodeAttr;
@@ -84,8 +84,8 @@ impl Metadata for CacheFileSystem {
     async fn read_dir(&self, ino: u64) -> open_common::Result<Vec<DirEntry>> {
         self.read_dir(ino).await
     }
-    async fn open(&self, path: &str) -> open_common::Result<Self::File> {
-        self.open(path).await
+    fn open_attr(&self, attr: InodeAttr) -> open_common::Result<Self::File> {
+        self.open_attr(attr)
     }
 }
 impl File for OpenFile {
@@ -161,24 +161,14 @@ impl<B: Metadata> Bridge<B> {
         check_flags(flags)?;
         let file = {
             let fs = &self.client;
-            let mut a = fs.getattr(ino).await.map_err(errno)?;
+            let a = fs.getattr(ino).await.map_err(errno)?;
             if a.kind == InodeKind::Directory {
                 return Err(libc::EISDIR);
             }
-            let mut names = Vec::new();
-            while a.inode_id != ROOT_INODE_ID {
-                names.push(a.name);
-                if a.parent_id == ROOT_INODE_ID {
-                    break;
-                }
-                a = fs.getattr(a.parent_id).await.map_err(errno)?;
-            }
-            names.reverse();
-            let file = fs.open(&names.join("/")).await.map_err(errno)?;
-            if file.attr().inode_id != ino {
+            if a.inode_id != ino {
                 return Err(libc::ESTALE);
             }
-            file
+            fs.open_attr(a).map_err(errno)?
         };
         let fh = self.next.fetch_add(1, AtomicOrdering::Relaxed);
         self.handles.lock().insert(fh, file);
@@ -452,9 +442,8 @@ mod tests {
                 kind: child.kind,
             }])
         }
-        async fn open(&self, path: &str) -> open_common::Result<Handle> {
-            assert_eq!(path, "dir/file");
-            Ok(Handle(self.getattr(3).await?))
+        fn open_attr(&self, attr: InodeAttr) -> open_common::Result<Handle> {
+            Ok(Handle(attr))
         }
     }
 
@@ -515,5 +504,44 @@ mod tests {
             bridge.handles.lock().remove(&fh);
             assert_eq!(bridge.read_range(3, fh, 0, 1).await, Err(libc::EBADF));
         }
+    }
+
+    #[tokio::test]
+    async fn open_uses_fetched_attr_without_walking_ancestors() {
+        use open_client::mock::{Cluster, MockWorker};
+        let worker = MockWorker::new();
+        let cluster = Cluster::start(1, vec![worker.clone()], 4).await;
+        let mount_id = cluster.master.mount("ds");
+        let meta = &cluster.meta[0];
+        let mut targets = Vec::new();
+        for depth in [1usize, 10, 100] {
+            let mut parent = ROOT_INODE_ID;
+            for step in 0..depth {
+                parent = meta.dir(parent, &format!("d-{depth}-{step}"));
+            }
+            let file_ino = meta.file(parent, "leaf.bin", mount_id, "leaf.bin", 6, 2);
+            worker.hold(file_ino, 1, b"abcdef");
+            targets.push((depth, parent, file_ino));
+        }
+        let fs = cluster.connect().await;
+        let bridge = Bridge::new(fs);
+        for (depth, dir_ino, file_ino) in targets {
+            let before = meta.calls().len();
+            let fh = bridge.open_handle(file_ino, libc::O_RDONLY).await.unwrap();
+            let calls = &meta.calls()[before..];
+            assert_eq!(calls, &[format!("get_attr {file_ino}")], "depth={depth}");
+            assert_eq!(
+                bridge.read_range(file_ino, fh, 0, 6).await.unwrap(),
+                "abcdef"
+            );
+            assert_eq!(
+                bridge.open_handle(dir_ino, libc::O_RDONLY).await,
+                Err(libc::EISDIR)
+            );
+        }
+        assert_eq!(
+            bridge.open_handle(999_999, libc::O_RDONLY).await,
+            Err(libc::ENOENT)
+        );
     }
 }
