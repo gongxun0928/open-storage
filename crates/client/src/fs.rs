@@ -625,6 +625,32 @@ impl OpenFile {
         }
     }
 
+    /// Reads up to `len` bytes starting at `offset` strictly from the
+    /// version this handle is pinned to.
+    ///
+    /// When a worker reports [`Error::StaleVersion`], the MetaStore is asked
+    /// to refresh the inode for future opens, while this pinned read fails
+    /// with [`Error::StaleVersion`] instead of switching versions mid-handle.
+    pub async fn read_at_pinned(&self, offset: u64, len: u64) -> Result<Bytes> {
+        let file = &self.attr;
+        let mut data = Vec::with_capacity(len.min(file.size.saturating_sub(offset)) as usize);
+        for span in BlockSpans::new(file.size, file.block_size, offset, len) {
+            match self.fs.inner.read_block(file, span).await {
+                Ok(piece) => data.extend_from_slice(&piece),
+                Err(error @ Error::StaleVersion(_)) => {
+                    let _ = self
+                        .fs
+                        .inner
+                        .refresh(file.inode_id, file.file_version)
+                        .await;
+                    return Err(error);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(data.into())
+    }
+
     /// Reads the whole file; see [`OpenFile::read_at`]. Should the file have
     /// been overwritten, that is the whole new version.
     pub async fn read_all(&self) -> Result<Bytes> {
