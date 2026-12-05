@@ -120,8 +120,21 @@ pub struct FetchStats {
     pub fetched_written: AtomicU64,
     pub peer_hit: AtomicU64,
     pub ufs_fetch: AtomicU64,
+    pub singleflight_dedup: AtomicU64,
     pub cache_write_failed: AtomicU64,
     pub index_hint_skipped: AtomicU64,
+    pub peer_bytes_by_priority: [AtomicU64; 3],
+    pub ufs_bytes_by_priority: [AtomicU64; 3],
+}
+
+impl FetchPriority {
+    const fn index(self) -> usize {
+        match self {
+            Self::Foreground => 0,
+            Self::Readahead => 1,
+            Self::Background => 2,
+        }
+    }
 }
 
 struct Bucket {
@@ -287,6 +300,9 @@ impl P0FetchEngine {
         let flight = {
             let mut flights = self.flights.lock();
             if let Some(existing) = flights.get(&key).and_then(Weak::upgrade) {
+                self.stats
+                    .singleflight_dedup
+                    .fetch_add(1, Ordering::Relaxed);
                 if req.priority == FetchPriority::Foreground {
                     existing.promote.send_replace(true);
                 }
@@ -393,16 +409,21 @@ impl P0FetchEngine {
                 .unwrap(),
             None => self.budget.clone().acquire_many_owned(len).await.unwrap(),
         };
+        let p_idx = req.priority.index();
         let mut hit = None;
         if let Some((addr, peer)) = peer {
             match peer.read_from_peer(addr, &meta).await {
                 Ok(Some(bytes)) => {
-                    if resolve_size && !bytes.is_empty() && bytes.len() <= len as usize {
-                        hit = Some(bytes);
+                    let checked = if resolve_size && !bytes.is_empty() && bytes.len() <= len as usize
+                    {
+                        bytes
                     } else {
-                        hit = Some(check_len(bytes, len)?);
-                    }
+                        check_len(bytes, len)?
+                    };
                     self.stats.peer_hit.fetch_add(1, Ordering::Relaxed);
+                    self.stats.peer_bytes_by_priority[p_idx]
+                        .fetch_add(checked.len() as u64, Ordering::Relaxed);
+                    hit = Some(checked);
                 }
                 Ok(None) | Err(Error::Io(_)) | Err(Error::NotFound(_)) => {}
                 Err(e) => return Err(e),
@@ -416,7 +437,10 @@ impl P0FetchEngine {
                 }
                 let len = meta.expected_block_len()?;
                 self.stats.ufs_fetch.fetch_add(1, Ordering::Relaxed);
-                check_len(self.source.fetch(&meta).await?, len)?
+                let checked = check_len(self.source.fetch(&meta).await?, len)?;
+                self.stats.ufs_bytes_by_priority[p_idx]
+                    .fetch_add(checked.len() as u64, Ordering::Relaxed);
+                checked
             }
         };
         let write_error = self.local.put(meta.key, data.clone()).await.err();
@@ -584,6 +608,11 @@ mod tests {
             &b"xyz"[..]
         );
         assert_eq!(src.calls.load(Ordering::Relaxed), 1);
+        assert_eq!(engine.stats.singleflight_dedup.load(Ordering::Relaxed), 63);
+        assert_eq!(
+            engine.stats.ufs_bytes_by_priority[0].load(Ordering::Relaxed),
+            3
+        );
     }
 
     #[tokio::test]

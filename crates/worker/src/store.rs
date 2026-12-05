@@ -271,6 +271,17 @@ impl ShardedFoyerStore {
             .chain(self.unavailable.iter().cloned())
             .collect()
     }
+    pub fn healthy_capacity_and_allocated(&self) -> (u64, u64) {
+        let mut capacity = 0u64;
+        let mut allocated = 0u64;
+        for d in &self.disks {
+            if d.error.read().is_empty() {
+                capacity += d.config.capacity_bytes;
+                allocated += d.cache.storage().device().allocated() as u64;
+            }
+        }
+        (capacity, allocated)
+    }
     pub async fn close(&self) -> Result<()> {
         let mut result = Ok(());
         for d in &self.disks {

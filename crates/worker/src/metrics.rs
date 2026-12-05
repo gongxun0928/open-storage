@@ -63,17 +63,29 @@ impl WorkerMetrics {
                 unhealthy += 1;
             }
         }
+        let (capacity, allocated) = self.disks.healthy_capacity_and_allocated();
         Metrics {
             cache_hits: load(&stats.verified_hit).into(),
             cache_misses: (load(&stats.peer_hit) + load(&stats.ufs_fetch)).into(),
             peer_fetch_bytes: load(&self.counted.peer_fetch_bytes).into(),
             ufs_fetch_bytes: load(&self.counted.ufs_fetch_bytes).into(),
-            // The fetch engine does not count the reads that join a fetch.
-            singleflight_dedup: 0.into(),
+            peer_priority_bytes: [
+                load(&stats.peer_bytes_by_priority[0]).into(),
+                load(&stats.peer_bytes_by_priority[1]).into(),
+                load(&stats.peer_bytes_by_priority[2]).into(),
+            ],
+            ufs_priority_bytes: [
+                load(&stats.ufs_bytes_by_priority[0]).into(),
+                load(&stats.ufs_bytes_by_priority[1]).into(),
+                load(&stats.ufs_bytes_by_priority[2]).into(),
+            ],
+            singleflight_dedup: load(&stats.singleflight_dedup).into(),
             cache_write_failed: load(&stats.cache_write_failed).into(),
             stale_version: load(&self.counted.stale_version).into(),
             healthy_disks: healthy.into(),
             unhealthy_disks: unhealthy.into(),
+            cache_capacity_bytes: capacity.into(),
+            cache_allocated_bytes: allocated.into(),
         }
     }
 }
