@@ -369,12 +369,24 @@ async fn metrics_endpoint_reports_what_the_worker_did() {
         65536
     );
     assert_eq!(
+        sample(
+            &text,
+            "open_store_fetch_priority_bytes_total{source=\"ufs\",priority=\"p0\"}"
+        ),
+        65536
+    );
+    assert_eq!(
         sample(&text, "open_store_fetch_bytes_total{source=\"peer\"}"),
         0
     );
     assert_eq!(sample(&text, "open_store_cache_write_failed_total"), 0);
     assert_eq!(sample(&text, "open_store_worker_healthy_disks"), 1);
     assert_eq!(sample(&text, "open_store_worker_unhealthy_disks"), 0);
+    assert_eq!(
+        sample(&text, "open_store_worker_cache_capacity_bytes"),
+        32 << 20
+    );
+    assert!(sample(&text, "open_store_worker_cache_allocated_bytes") > 0);
 
     // A hot read comes from the disk: UFS is not asked again.
     assert_eq!(
@@ -413,6 +425,8 @@ async fn metrics_endpoint_reports_what_the_worker_did() {
     let text = scrape(&metrics).await;
     assert_eq!(sample(&text, "open_store_worker_healthy_disks"), 0);
     assert_eq!(sample(&text, "open_store_worker_unhealthy_disks"), 1);
+    assert_eq!(sample(&text, "open_store_worker_cache_capacity_bytes"), 0);
+    assert_eq!(sample(&text, "open_store_worker_cache_allocated_bytes"), 0);
     worker.shutdown().await.unwrap();
     server.abort();
 }
@@ -589,6 +603,8 @@ async fn run_tasks() {
     // and nothing from UFS.
     let stats = new.metrics().snapshot();
     assert_eq!(stats.peer_fetch_bytes.load(Ordering::SeqCst), 4 << 20);
+    assert_eq!(stats.peer_priority_bytes[0].load(Ordering::SeqCst), 2 << 20);
+    assert_eq!(stats.peer_priority_bytes[2].load(Ordering::SeqCst), 2 << 20);
     assert_eq!(stats.ufs_fetch_bytes.load(Ordering::SeqCst), 0);
     assert_eq!(stats.cache_misses.load(Ordering::SeqCst), 2);
     old.shutdown().await.unwrap();

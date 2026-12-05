@@ -24,6 +24,10 @@ pub struct Metrics {
     pub peer_fetch_bytes: AtomicU64,
     /// Bytes of the fetched blocks that came from UFS.
     pub ufs_fetch_bytes: AtomicU64,
+    /// Bytes of the fetched blocks that came from another worker, by `[p0, p1, p2]`.
+    pub peer_priority_bytes: [AtomicU64; 3],
+    /// Bytes of the fetched blocks that came from UFS, by `[p0, p1, p2]`.
+    pub ufs_priority_bytes: [AtomicU64; 3],
     /// Reads that joined a fetch another read had started, instead of
     /// starting one of their own.
     pub singleflight_dedup: AtomicU64,
@@ -37,6 +41,10 @@ pub struct Metrics {
     pub healthy_disks: AtomicU64,
     /// Cache disks that are not: offline, or never opened.
     pub unhealthy_disks: AtomicU64,
+    /// Total configured capacity in bytes of healthy cache disks.
+    pub cache_capacity_bytes: AtomicU64,
+    /// Bytes allocated on healthy cache disks.
+    pub cache_allocated_bytes: AtomicU64,
 }
 
 impl Metrics {
@@ -48,11 +56,28 @@ impl Metrics {
             (&self.cache_misses, &other.cache_misses),
             (&self.peer_fetch_bytes, &other.peer_fetch_bytes),
             (&self.ufs_fetch_bytes, &other.ufs_fetch_bytes),
+            (
+                &self.peer_priority_bytes[0],
+                &other.peer_priority_bytes[0],
+            ),
+            (
+                &self.peer_priority_bytes[1],
+                &other.peer_priority_bytes[1],
+            ),
+            (
+                &self.peer_priority_bytes[2],
+                &other.peer_priority_bytes[2],
+            ),
+            (&self.ufs_priority_bytes[0], &other.ufs_priority_bytes[0]),
+            (&self.ufs_priority_bytes[1], &other.ufs_priority_bytes[1]),
+            (&self.ufs_priority_bytes[2], &other.ufs_priority_bytes[2]),
             (&self.singleflight_dedup, &other.singleflight_dedup),
             (&self.cache_write_failed, &other.cache_write_failed),
             (&self.stale_version, &other.stale_version),
             (&self.healthy_disks, &other.healthy_disks),
             (&self.unhealthy_disks, &other.unhealthy_disks),
+            (&self.cache_capacity_bytes, &other.cache_capacity_bytes),
+            (&self.cache_allocated_bytes, &other.cache_allocated_bytes),
         ] {
             mine.fetch_add(theirs.load(Ordering::Relaxed), Ordering::Relaxed);
         }
@@ -84,6 +109,38 @@ impl Metrics {
             &[
                 ("{source=\"peer\"}", value(&self.peer_fetch_bytes)),
                 ("{source=\"ufs\"}", value(&self.ufs_fetch_bytes)),
+            ],
+        );
+        family(
+            &mut out,
+            "open_store_fetch_priority_bytes_total",
+            "Bytes of the fetched blocks, by source and priority.",
+            "counter",
+            &[
+                (
+                    "{source=\"peer\",priority=\"p0\"}",
+                    value(&self.peer_priority_bytes[0]),
+                ),
+                (
+                    "{source=\"peer\",priority=\"p1\"}",
+                    value(&self.peer_priority_bytes[1]),
+                ),
+                (
+                    "{source=\"peer\",priority=\"p2\"}",
+                    value(&self.peer_priority_bytes[2]),
+                ),
+                (
+                    "{source=\"ufs\",priority=\"p0\"}",
+                    value(&self.ufs_priority_bytes[0]),
+                ),
+                (
+                    "{source=\"ufs\",priority=\"p1\"}",
+                    value(&self.ufs_priority_bytes[1]),
+                ),
+                (
+                    "{source=\"ufs\",priority=\"p2\"}",
+                    value(&self.ufs_priority_bytes[2]),
+                ),
             ],
         );
         family(
@@ -121,6 +178,20 @@ impl Metrics {
             "gauge",
             &[("", value(&self.unhealthy_disks))],
         );
+        family(
+            &mut out,
+            "open_store_worker_cache_capacity_bytes",
+            "Configured capacity in bytes of healthy cache disks.",
+            "gauge",
+            &[("", value(&self.cache_capacity_bytes))],
+        );
+        family(
+            &mut out,
+            "open_store_worker_cache_allocated_bytes",
+            "Bytes allocated on healthy cache disks.",
+            "gauge",
+            &[("", value(&self.cache_allocated_bytes))],
+        );
         out
     }
 }
@@ -146,11 +217,15 @@ mod tests {
             cache_misses: 3.into(),
             peer_fetch_bytes: 11.into(),
             ufs_fetch_bytes: 13.into(),
+            peer_priority_bytes: [6.into(), 3.into(), 2.into()],
+            ufs_priority_bytes: [8.into(), 4.into(), 1.into()],
             singleflight_dedup: 2.into(),
             cache_write_failed: 1.into(),
             stale_version: 5.into(),
             healthy_disks: 4.into(),
             unhealthy_disks: 1.into(),
+            cache_capacity_bytes: 1024.into(),
+            cache_allocated_bytes: 256.into(),
         }
     }
 
@@ -276,8 +351,11 @@ mod tests {
                 "open_store_cache_misses_total",
                 "open_store_cache_write_failed_total",
                 "open_store_fetch_bytes_total",
+                "open_store_fetch_priority_bytes_total",
                 "open_store_singleflight_dedup_total",
                 "open_store_stale_version_total",
+                "open_store_worker_cache_allocated_bytes",
+                "open_store_worker_cache_capacity_bytes",
                 "open_store_worker_healthy_disks",
                 "open_store_worker_unhealthy_disks",
             ]
@@ -299,11 +377,20 @@ mod tests {
             [("", 1)]
         );
         assert_eq!(family("open_store_stale_version_total").samples, [("", 5)]);
-        // Every counter is one series with no labels but the bytes, which
-        // come as one series per source.
         assert_eq!(
             family("open_store_fetch_bytes_total").samples,
             [("source=\"peer\"", 11), ("source=\"ufs\"", 13)]
+        );
+        assert_eq!(
+            family("open_store_fetch_priority_bytes_total").samples,
+            [
+                ("source=\"peer\",priority=\"p0\"", 6),
+                ("source=\"peer\",priority=\"p1\"", 3),
+                ("source=\"peer\",priority=\"p2\"", 2),
+                ("source=\"ufs\",priority=\"p0\"", 8),
+                ("source=\"ufs\",priority=\"p1\"", 4),
+                ("source=\"ufs\",priority=\"p2\"", 1),
+            ]
         );
         // Disks are a state, not a count of what happened.
         assert_eq!(family("open_store_worker_healthy_disks").kind, "gauge");
@@ -313,13 +400,21 @@ mod tests {
             family("open_store_worker_unhealthy_disks").samples,
             [("", 1)]
         );
+        assert_eq!(
+            family("open_store_worker_cache_capacity_bytes").samples,
+            [("", 1024)]
+        );
+        assert_eq!(
+            family("open_store_worker_cache_allocated_bytes").samples,
+            [("", 256)]
+        );
     }
 
     #[test]
     fn a_fresh_registry_is_all_zero_and_still_complete() {
         let text = Metrics::default().render_prometheus();
         let families = parse(&text);
-        assert_eq!(families.len(), 8);
+        assert_eq!(families.len(), 11);
         for (name, family) in families {
             assert!(
                 family.samples.iter().all(|(_, value)| *value == 0),
