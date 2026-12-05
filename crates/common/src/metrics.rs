@@ -17,35 +17,35 @@ use prometheus_client::{
     registry::Registry,
 };
 
-pub const HISTOGRAM_BOUNDS_MS: [u64; 10] = [1, 5, 10, 25, 50, 100, 250, 500, 1000, 5000];
 pub const HISTOGRAM_BOUNDS_SECS: [f64; 10] = [
     0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 5.0,
 ];
+const HISTOGRAM_BOUNDS_MS: [u64; 10] = [1, 5, 10, 25, 50, 100, 250, 500, 1000, 5000];
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, EncodeLabelValue)]
 #[allow(non_camel_case_types)]
-pub enum FetchSourceLabel {
+enum FetchSourceLabel {
     peer,
     ufs,
 }
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, EncodeLabelValue)]
 #[allow(non_camel_case_types)]
-pub enum FetchPriorityLabel {
+enum FetchPriorityLabel {
     p0,
     p1,
     p2,
 }
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
-pub struct SourceLabels {
-    pub source: FetchSourceLabel,
+struct SourceLabels {
+    source: FetchSourceLabel,
 }
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
-pub struct SourcePriorityLabels {
-    pub source: FetchSourceLabel,
-    pub priority: FetchPriorityLabel,
+struct SourcePriorityLabels {
+    source: FetchSourceLabel,
+    priority: FetchPriorityLabel,
 }
 
 /// Lock-free fixed-bucket latency histogram backed by atomics and encoded via
@@ -68,16 +68,7 @@ impl Clone for Histogram {
 impl Histogram {
     pub fn observe(&self, elapsed: Duration) {
         let us = u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX);
-        self.observe_us(us);
-    }
-
-    pub fn observe_ms(&self, ms: u64) {
-        self.observe_us(ms.saturating_mul(1_000));
-    }
-
-    pub fn observe_us(&self, us: u64) {
-        let ms = us / 1_000;
-        let idx = HISTOGRAM_BOUNDS_MS.partition_point(|&bound| bound < ms);
+        let idx = HISTOGRAM_BOUNDS_MS.partition_point(|&bound| bound < us / 1_000);
         self.buckets[idx].fetch_add(1, Ordering::Relaxed);
         self.sum_us.fetch_add(us, Ordering::Relaxed);
     }
@@ -107,16 +98,6 @@ impl Histogram {
         pairs[10] = (f64::INFINITY, inf);
         let sum = self.sum_us.load(Ordering::Relaxed) as f64 / 1_000_000.0;
         encoder.encode_histogram::<NoLabelSet>(sum, count, &pairs, None)
-    }
-}
-
-impl EncodeMetric for Histogram {
-    fn encode(&self, encoder: MetricEncoder<'_>) -> std::fmt::Result {
-        self.encode_into(encoder)
-    }
-
-    fn metric_type(&self) -> MetricType {
-        MetricType::Histogram
     }
 }
 
@@ -216,25 +197,41 @@ impl Metrics {
     /// encoded via [`prometheus_client::encoding::prometheus_text::encode`].
     pub fn render_prometheus(&self) -> String {
         #[derive(Debug)]
-        struct SnapshotCollector(Metrics);
+        struct Snapshot(Metrics);
 
-        impl Collector for SnapshotCollector {
+        impl Collector for Snapshot {
             fn encode(&self, mut encoder: DescriptorEncoder<'_>) -> std::fmt::Result {
                 let m = &self.0;
                 let value = |field: &AtomicU64| field.load(Ordering::Relaxed);
+                let counter = |enc: &mut DescriptorEncoder<'_>, name, help, v| {
+                    ConstCounter::new(v).encode(enc.encode_descriptor(
+                        name,
+                        help,
+                        None,
+                        MetricType::Counter,
+                    )?)
+                };
+                let gauge = |enc: &mut DescriptorEncoder<'_>, name, help, v: u64| {
+                    ConstGauge::new(v as i64).encode(enc.encode_descriptor(
+                        name,
+                        help,
+                        None,
+                        MetricType::Gauge,
+                    )?)
+                };
 
-                ConstCounter::new(value(&m.cache_hits)).encode(encoder.encode_descriptor(
+                counter(
+                    &mut encoder,
                     "open_store_cache_hits",
                     "Blocks a read found in the local disk cache.",
-                    None,
-                    MetricType::Counter,
-                )?)?;
-                ConstCounter::new(value(&m.cache_misses)).encode(encoder.encode_descriptor(
+                    value(&m.cache_hits),
+                )?;
+                counter(
+                    &mut encoder,
                     "open_store_cache_misses",
                     "Blocks fetched from a peer or from UFS because they were not cached: one per fetch, however many readers shared it.",
-                    None,
-                    MetricType::Counter,
-                )?)?;
+                    value(&m.cache_misses),
+                )?;
 
                 {
                     let mut fam = encoder.encode_descriptor(
@@ -282,78 +279,62 @@ impl Metrics {
                     }
                 }
 
-                ConstCounter::new(value(&m.singleflight_dedup)).encode(
-                    encoder.encode_descriptor(
-                        "open_store_singleflight_dedup",
-                        "Reads that joined a fetch another read had started.",
-                        None,
-                        MetricType::Counter,
-                    )?,
+                counter(
+                    &mut encoder,
+                    "open_store_singleflight_dedup",
+                    "Reads that joined a fetch another read had started.",
+                    value(&m.singleflight_dedup),
                 )?;
-                ConstCounter::new(value(&m.cache_write_failed)).encode(
-                    encoder.encode_descriptor(
-                        "open_store_cache_write_failed",
-                        "Fetched blocks that could not be written to the disk cache.",
-                        None,
-                        MetricType::Counter,
-                    )?,
+                counter(
+                    &mut encoder,
+                    "open_store_cache_write_failed",
+                    "Fetched blocks that could not be written to the disk cache.",
+                    value(&m.cache_write_failed),
                 )?;
-                ConstCounter::new(value(&m.stale_version)).encode(encoder.encode_descriptor(
+                counter(
+                    &mut encoder,
                     "open_store_stale_version",
                     "Reads refused because the object changed since its version was recorded.",
-                    None,
-                    MetricType::Counter,
-                )?)?;
-                ConstGauge::new(value(&m.healthy_disks) as i64).encode(
-                    encoder.encode_descriptor(
-                        "open_store_worker_healthy_disks",
-                        "Cache disks serving blocks.",
-                        None,
-                        MetricType::Gauge,
-                    )?,
+                    value(&m.stale_version),
                 )?;
-                ConstGauge::new(value(&m.unhealthy_disks) as i64).encode(
-                    encoder.encode_descriptor(
-                        "open_store_worker_unhealthy_disks",
-                        "Cache disks that serve no blocks: offline, or never opened.",
-                        None,
-                        MetricType::Gauge,
-                    )?,
+                gauge(
+                    &mut encoder,
+                    "open_store_worker_healthy_disks",
+                    "Cache disks serving blocks.",
+                    value(&m.healthy_disks),
                 )?;
-                ConstGauge::new(value(&m.cache_capacity_bytes) as i64).encode(
-                    encoder.encode_descriptor(
-                        "open_store_worker_cache_capacity_bytes",
-                        "Configured capacity in bytes of healthy cache disks.",
-                        None,
-                        MetricType::Gauge,
-                    )?,
+                gauge(
+                    &mut encoder,
+                    "open_store_worker_unhealthy_disks",
+                    "Cache disks that serve no blocks: offline, or never opened.",
+                    value(&m.unhealthy_disks),
                 )?;
-                ConstGauge::new(value(&m.cache_allocated_bytes) as i64).encode(
-                    encoder.encode_descriptor(
-                        "open_store_worker_cache_allocated_bytes",
-                        "Bytes allocated on healthy cache disks.",
-                        None,
-                        MetricType::Gauge,
-                    )?,
+                gauge(
+                    &mut encoder,
+                    "open_store_worker_cache_capacity_bytes",
+                    "Configured capacity in bytes of healthy cache disks.",
+                    value(&m.cache_capacity_bytes),
                 )?;
-                ConstGauge::new(value(&m.foreground_waiters) as i64).encode(
-                    encoder.encode_descriptor(
-                        "open_store_fetch_foreground_waiters",
-                        "Foreground reads waiting for a concurrency slot.",
-                        None,
-                        MetricType::Gauge,
-                    )?,
+                gauge(
+                    &mut encoder,
+                    "open_store_worker_cache_allocated_bytes",
+                    "Bytes allocated on healthy cache disks.",
+                    value(&m.cache_allocated_bytes),
                 )?;
-                ConstCounter::new(value(&m.priority_promotions)).encode(
-                    encoder.encode_descriptor(
-                        "open_store_fetch_priority_promotions",
-                        "Background fetches promoted to foreground priority.",
-                        None,
-                        MetricType::Counter,
-                    )?,
+                gauge(
+                    &mut encoder,
+                    "open_store_fetch_foreground_waiters",
+                    "Foreground reads waiting for a concurrency slot.",
+                    value(&m.foreground_waiters),
+                )?;
+                counter(
+                    &mut encoder,
+                    "open_store_fetch_priority_promotions",
+                    "Background fetches promoted to foreground priority.",
+                    value(&m.priority_promotions),
                 )?;
 
-                m.read_block_latency.encode(encoder.encode_descriptor(
+                m.read_block_latency.encode_into(encoder.encode_descriptor(
                     "open_store_worker_read_block_seconds",
                     "End-to-end duration of worker ReadBlock requests in seconds.",
                     None,
@@ -378,11 +359,11 @@ impl Metrics {
             }
         }
 
+        let mut out = String::new();
         let snapshot = Metrics::default();
         snapshot.add(self);
         let mut registry = Registry::default();
-        registry.register_collector(Box::new(SnapshotCollector(snapshot)));
-        let mut out = String::new();
+        registry.register_collector(Box::new(Snapshot(snapshot)));
         prometheus_client::encoding::prometheus_text::encode(&mut out, &registry)
             .expect("prometheus text encoding into String cannot fail");
         out
@@ -413,9 +394,9 @@ mod tests {
             priority_promotions: 2.into(),
             ..Default::default()
         };
-        m.read_block_latency.observe_ms(7);
-        m.peer_fetch_latency.observe_ms(2);
-        m.ufs_fetch_latency.observe_ms(40);
+        m.read_block_latency.observe(Duration::from_millis(7));
+        m.peer_fetch_latency.observe(Duration::from_millis(2));
+        m.ufs_fetch_latency.observe(Duration::from_millis(40));
         m
     }
 
