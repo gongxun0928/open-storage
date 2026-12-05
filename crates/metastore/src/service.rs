@@ -654,10 +654,11 @@ impl meta_service_server::MetaService for Service {
         if dir.version != 0 {
             return Err(Status::failed_precondition("not a directory"));
         }
+        let max_limit = if req.include_attrs { 256 } else { 4096 };
         let limit = if req.limit == 0 {
             256
         } else {
-            req.limit.min(4096) as usize
+            (req.limit as usize).min(max_limit)
         };
         if dir.id == ROOT_INODE_ID {
             let mut mounts: Vec<_> = self
@@ -684,10 +685,16 @@ impl meta_service_server::MetaService for Service {
                 } else {
                     self.mount_root(m).await?
                 };
+                let attr = req.include_attrs.then(|| {
+                    let mut a: InodeAttr = n.clone().into();
+                    a.mount_rev = m.mount_rev;
+                    a
+                });
                 entries.push(DirEntry {
                     inode_id: n.id,
                     kind: n.kind() as i32,
                     name: n.name,
+                    attr,
                 });
             }
             let next_page_token = if more {
@@ -707,6 +714,11 @@ impl meta_service_server::MetaService for Service {
         {
             return client.read_dir(r).await;
         }
+        let mount_rev = if req.include_attrs && dir.mount != 0 {
+            self.registry(dir.mount).await?.mounts[&dir.mount].mount_rev
+        } else {
+            0
+        };
         let mut start = child_key(req.dir_id, &req.page_token);
         if !req.page_token.is_empty() {
             start.push(0)
@@ -722,10 +734,18 @@ impl meta_service_server::MetaService for Service {
             let n: Inode = fetch(db.as_ref(), &inode_key(id))
                 .map_err(internal)?
                 .ok_or_else(|| Status::internal("dangling dirent"))?;
+            let attr = req.include_attrs.then(|| {
+                let mut a: InodeAttr = n.clone().into();
+                if a.mount_id != 0 {
+                    a.mount_rev = mount_rev;
+                }
+                a
+            });
             entries.push(DirEntry {
                 inode_id: id,
                 kind: n.kind() as i32,
                 name: n.name,
+                attr,
             });
         }
         let next_page_token = if more {

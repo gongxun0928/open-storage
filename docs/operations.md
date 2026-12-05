@@ -128,7 +128,7 @@ open-store worker --config /etc/open-store/cluster.toml --metrics-addr 0.0.0.0:9
 # S3 Gateway：无状态，放在离读者最近的地方
 open-store s3-gateway --master http://10.0.0.100:9000 --listen 0.0.0.0:9300
 
-# FUSE：只读挂载。非 root 用户要 --allow-other，需在 /etc/fuse.conf 里放开 user_allow_other
+# FUSE：只读挂载。非 root 用户要 --allow-other，需在 /etc/fuse.conf 里放开 user_allow_other；可选 --cached-read 开启版本隔离的内核页缓存读取
 mkdir -p /mnt/open-store
 open-store fuse --master http://10.0.0.100:9000 --mountpoint /mnt/open-store --allow-other
 ```
@@ -563,6 +563,6 @@ scripts/bench_m3.py --no-launch --s3-endpoint http://10.0.0.61:9500 \
 2. **Worker 重启会换 `worker_id`**，全集群槽位重排，重启那台机器上约 1/N 的缓存块还能被路由到。`RegisterWorkerRequest` 协议已支持带旧 id 重新注册，Worker 尚未持久化并在重启时复用它。
 3. **`import` 单 RPC 客户端默认超时较短**（CLI 默认 3 秒），大目录建议通过长超时客户端调用或按子目录分批；服务端 `Import` 已改为批量 Raft 提交（实测约 4,000–5,400 文件/秒）。
 4. **指标与探针缺口**：当前仅 Worker 暴露 `/metrics` 与 `/healthz`；`singleflight_dedup_total` 恒为 0，`fetch_bytes` 没有优先级维度；Master / MetaStore / Gateway / FUSE 的独立指标、Raft lag 观测与 Worker 摘流命令尚未补齐。
-5. **FUSE 边界**：只读挂载，`statfs` 当前返回 0 容量/inode，大目录 `readdir` 会先组装完整列表；使用空间预检或超大目录的作业应先做针对性验收。
+5. **FUSE 边界**：只读挂载，`statfs` 当前返回 0 容量/inode；FUSE `readdir` 已按目录句柄分页，但未预先 `import` 的目录首次惰性列举仍需由 MetaStore 拉完该目录的直接子项分页，使用空间预检或超大目录首次惰性列举的作业应先做针对性验收。
 
 > **已修复的历史限制**：多 Master 故障转移、线性一致 Follower Read、文件末尾越界预读 `HEAD`、`foyer` 写队列阈值（已由默认 16 MiB 提升至 **256 MiB**）以及 S3 Gateway 连接任务回收与并发上限（4096）均已在主分支解决。

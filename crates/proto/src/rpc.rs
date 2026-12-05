@@ -304,6 +304,7 @@ mod tests {
             dir_id: 7,
             limit: 1000,
             page_token: "c20".into(),
+            include_attrs: false,
         });
         roundtrip(metastore::ReadDirResponse {
             entries: vec![
@@ -311,11 +312,13 @@ mod tests {
                     inode_id: 8,
                     name: "a".into(),
                     kind: metastore::InodeType::Directory as i32,
+                    attr: None,
                 },
                 metastore::DirEntry {
                     inode_id: 9,
                     name: "b".into(),
                     kind: metastore::InodeType::File as i32,
+                    attr: None,
                 },
             ],
             next_page_token: "c21".into(),
