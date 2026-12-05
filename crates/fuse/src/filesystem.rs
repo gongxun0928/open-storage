@@ -1,6 +1,6 @@
 use super::FuseMountConfig;
 use fuser::*;
-use open_client::{CacheFileSystem, DirEntry, InodeAttr, InodeKind, OpenFile};
+use open_client::{CacheFileSystem, DirEntry, DirPage, InodeAttr, InodeKind, OpenFile};
 use open_common::{Error, ROOT_INODE_ID};
 use parking_lot::Mutex;
 use std::sync::{
@@ -8,7 +8,7 @@ use std::sync::{
     atomic::{AtomicU64, Ordering as AtomicOrdering},
 };
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{BTreeMap, HashMap, VecDeque},
     ffi::OsStr,
     future::Future,
     time::{Duration, SystemTime},
@@ -31,6 +31,9 @@ fn kind(kind: InodeKind) -> FileType {
 }
 const SYNTHETIC_INO_BIT: u64 = 1 << 63;
 const MAX_CACHED_INODES: usize = 4_096;
+const DIR_PAGE_LIMIT: u32 = 256;
+const MAX_CACHED_DIR_PAGES: usize = 2;
+const MAX_DIR_CHECKPOINTS: usize = 4_096;
 
 fn attr_with_ino(a: &InodeAttr, ino: u64) -> FileAttr {
     let dir = a.kind == InodeKind::Directory;
@@ -64,8 +67,12 @@ trait Metadata: Clone + Send + Sync + 'static {
         name: &str,
     ) -> impl Future<Output = open_common::Result<InodeAttr>> + Send;
     fn getattr(&self, ino: u64) -> impl Future<Output = open_common::Result<InodeAttr>> + Send;
-    fn read_dir(&self, ino: u64)
-    -> impl Future<Output = open_common::Result<Vec<DirEntry>>> + Send;
+    fn read_dir_page(
+        &self,
+        ino: u64,
+        page_token: &str,
+        limit: u32,
+    ) -> impl Future<Output = open_common::Result<DirPage>> + Send;
     fn open_attr(&self, attr: InodeAttr) -> open_common::Result<Self::File>;
 }
 trait File: Clone + Send + Sync + 'static {
@@ -84,8 +91,13 @@ impl Metadata for CacheFileSystem {
     async fn getattr(&self, ino: u64) -> open_common::Result<InodeAttr> {
         self.getattr(ino).await
     }
-    async fn read_dir(&self, ino: u64) -> open_common::Result<Vec<DirEntry>> {
-        self.read_dir(ino).await
+    async fn read_dir_page(
+        &self,
+        ino: u64,
+        page_token: &str,
+        limit: u32,
+    ) -> open_common::Result<DirPage> {
+        self.read_dir_page(ino, page_token, limit).await
     }
     fn open_attr(&self, attr: InodeAttr) -> open_common::Result<Self::File> {
         self.open_attr(attr)
@@ -128,8 +140,44 @@ struct CachedInode {
     primed: bool,
     active_cached_handles: usize,
 }
+#[derive(Clone)]
+struct CachedDirPage {
+    start_index: usize,
+    entries: Vec<DirEntry>,
+    next_page_token: String,
+}
+impl CachedDirPage {
+    fn end_index(&self) -> usize {
+        self.start_index + self.entries.len()
+    }
+    fn contains(&self, k: usize) -> bool {
+        self.start_index <= k && k < self.end_index()
+    }
+}
+struct DirHandle {
+    ino: u64,
+    dir_attr: InodeAttr,
+    pages: VecDeque<CachedDirPage>,
+    checkpoints: BTreeMap<usize, String>,
+}
+impl DirHandle {
+    fn new(ino: u64, dir_attr: InodeAttr) -> Self {
+        Self {
+            ino,
+            dir_attr,
+            pages: VecDeque::with_capacity(MAX_CACHED_DIR_PAGES),
+            checkpoints: BTreeMap::new(),
+        }
+    }
+    fn record_checkpoint(&mut self, index: usize, token: &str) {
+        if index > 0 && !token.is_empty() && self.checkpoints.len() < MAX_DIR_CHECKPOINTS {
+            self.checkpoints.insert(index, token.to_owned());
+        }
+    }
+}
 struct BridgeState<F> {
     handles: HashMap<u64, HandleEntry<F>>,
+    dir_handles: HashMap<u64, Arc<tokio::sync::Mutex<DirHandle>>>,
     fuse_inodes: HashMap<u64, CachedInode>,
     version_inos: HashMap<(u64, u64, String), u64>,
     fifo_inodes: VecDeque<u64>,
@@ -138,6 +186,7 @@ impl<F> Default for BridgeState<F> {
     fn default() -> Self {
         Self {
             handles: HashMap::new(),
+            dir_handles: HashMap::new(),
             fuse_inodes: HashMap::new(),
             version_inos: HashMap::new(),
             fifo_inodes: VecDeque::new(),
@@ -256,27 +305,136 @@ impl<B: Metadata> Bridge<B> {
             ino,
         ))
     }
+    #[cfg(test)]
     async fn entries(&self, ino: u64) -> Posix<Vec<DirEntry>> {
+        let fh = self.open_dir_handle(ino).await?;
+        let mut out = Vec::new();
+        let res = self
+            .readdir_batch(ino, fh, 0, |inode_id, _, ft, name| {
+                out.push(DirEntry {
+                    inode_id,
+                    name: name.to_owned(),
+                    kind: match ft {
+                        FileType::Directory => InodeKind::Directory,
+                        _ => InodeKind::File,
+                    },
+                });
+                false
+            })
+            .await;
+        self.release_dir_handle(fh);
+        res?;
+        Ok(out)
+    }
+    async fn open_dir_handle(&self, ino: u64) -> Posix<u64> {
+        let dir = self.client.getattr(ino).await.map_err(errno)?;
+        if dir.kind != InodeKind::Directory {
+            return Err(libc::ENOTDIR);
+        }
+        let fh = self.next.fetch_add(1, AtomicOrdering::Relaxed);
+        let handle = Arc::new(tokio::sync::Mutex::new(DirHandle::new(ino, dir)));
+        self.state.lock().dir_handles.insert(fh, handle);
+        Ok(fh)
+    }
+    fn release_dir_handle(&self, fh: u64) {
+        self.state.lock().dir_handles.remove(&fh);
+    }
+    async fn get_dir_handle(&self, ino: u64, fh: u64) -> Posix<Arc<tokio::sync::Mutex<DirHandle>>> {
+        let handle = self
+            .state
+            .lock()
+            .dir_handles
+            .get(&fh)
+            .cloned()
+            .ok_or(libc::EBADF)?;
+        if handle.lock().await.ino != ino {
+            return Err(libc::EBADF);
+        }
+        Ok(handle)
+    }
+    async fn ensure_dir_page(&self, handle: &mut DirHandle, k: usize) -> Posix<Option<usize>> {
+        if let Some(pos) = handle.pages.iter().position(|p| p.contains(k)) {
+            return Ok(Some(pos));
+        }
+        if let Some(last) = handle.pages.back()
+            && last.end_index() <= k
+            && last.next_page_token.is_empty()
         {
-            let fs = &self.client;
-            let dir = fs.getattr(ino).await.map_err(errno)?;
-            if dir.kind != InodeKind::Directory {
-                return Err(libc::ENOTDIR);
+            return Ok(None);
+        }
+        let (mut page_start, mut token) = match handle.pages.back() {
+            Some(last) if last.end_index() == k => (k, last.next_page_token.clone()),
+            _ => handle
+                .checkpoints
+                .range(..=k)
+                .next_back()
+                .map(|(&idx, tok)| (idx, tok.clone()))
+                .unwrap_or_else(|| (0, String::new())),
+        };
+        loop {
+            handle.record_checkpoint(page_start, &token);
+            let page = self
+                .client
+                .read_dir_page(handle.ino, &token, DIR_PAGE_LIMIT)
+                .await
+                .map_err(errno)?;
+            let count = page.entries.len();
+            let next_token = page.next_page_token.clone();
+            handle.record_checkpoint(page_start + count, &next_token);
+            if handle.pages.len() >= MAX_CACHED_DIR_PAGES {
+                handle.pages.pop_front();
             }
-            let mut result = vec![
-                DirEntry {
-                    inode_id: ino,
-                    name: ".".into(),
-                    kind: InodeKind::Directory,
-                },
-                DirEntry {
-                    inode_id: dir.parent_id.max(ROOT_INODE_ID),
-                    name: "..".into(),
-                    kind: InodeKind::Directory,
-                },
-            ];
-            result.extend(fs.read_dir(ino).await.map_err(errno)?);
-            Ok(result)
+            handle.pages.push_back(CachedDirPage {
+                start_index: page_start,
+                entries: page.entries,
+                next_page_token: next_token.clone(),
+            });
+            if k < page_start + count {
+                return Ok(Some(handle.pages.len() - 1));
+            }
+            if next_token.is_empty() || count == 0 {
+                return Ok(None);
+            }
+            page_start += count;
+            token = next_token;
+        }
+    }
+    async fn readdir_batch(
+        &self,
+        ino: u64,
+        fh: u64,
+        offset: i64,
+        mut add: impl FnMut(u64, i64, FileType, &str) -> bool,
+    ) -> Posix<()> {
+        let mut pos = usize::try_from(offset).map_err(|_| libc::EINVAL)?;
+        let handle_arc = self.get_dir_handle(ino, fh).await?;
+        let mut handle = handle_arc.lock().await;
+        if pos == 0 {
+            if add(ino, 1, FileType::Directory, ".") {
+                return Ok(());
+            }
+            pos = 1;
+        }
+        if pos == 1 {
+            let parent_ino = handle.dir_attr.parent_id.max(ROOT_INODE_ID);
+            if add(parent_ino, 2, FileType::Directory, "..") {
+                return Ok(());
+            }
+            pos = 2;
+        }
+        loop {
+            let k = pos - 2;
+            let Some(page_idx) = self.ensure_dir_page(&mut handle, k).await? else {
+                return Ok(());
+            };
+            let page = &handle.pages[page_idx];
+            for (local_idx, item) in page.entries[k - page.start_index..].iter().enumerate() {
+                let idx = k + local_idx;
+                if add(item.inode_id, (idx + 3) as i64, kind(item.kind), &item.name) {
+                    return Ok(());
+                }
+                pos = idx + 3;
+            }
         }
     }
     #[cfg(test)]
@@ -453,28 +611,32 @@ impl Filesystem for OpenFuseFs {
             }
         });
     }
+    fn opendir(&mut self, _: &Request<'_>, ino: u64, _: i32, reply: ReplyOpen) {
+        let bridge = self.bridge.clone();
+        self.runtime.spawn(async move {
+            match bridge.open_dir_handle(ino).await {
+                Ok(fh) => reply.opened(fh, 0),
+                Err(e) => reply.error(e),
+            }
+        });
+    }
     fn readdir(
         &mut self,
         _: &Request<'_>,
         ino: u64,
-        _: u64,
+        fh: u64,
         offset: i64,
         mut reply: ReplyDirectory,
     ) {
         let bridge = self.bridge.clone();
         self.runtime.spawn(async move {
-            let Ok(start) = usize::try_from(offset) else {
-                return reply.error(libc::EINVAL);
-            };
-            match bridge.entries(ino).await {
-                Ok(entries) => {
-                    for (i, e) in entries.iter().enumerate().skip(start) {
-                        if reply.add(e.inode_id, (i + 1) as i64, kind(e.kind), &e.name) {
-                            break;
-                        }
-                    }
-                    reply.ok()
-                }
+            match bridge
+                .readdir_batch(ino, fh, offset, |inode_id, next, ft, name| {
+                    reply.add(inode_id, next, ft, name)
+                })
+                .await
+            {
+                Ok(()) => reply.ok(),
                 Err(e) => reply.error(e),
             }
         });
@@ -483,7 +645,7 @@ impl Filesystem for OpenFuseFs {
         &mut self,
         _: &Request<'_>,
         ino: u64,
-        _: u64,
+        fh: u64,
         offset: i64,
         mut reply: ReplyDirectoryPlus,
     ) {
@@ -491,30 +653,36 @@ impl Filesystem for OpenFuseFs {
         let dir_ttl = self.entry_ttl;
         let cached_read = bridge.cached_read;
         self.runtime.spawn(async move {
-            let Ok(start) = usize::try_from(offset) else {
-                return reply.error(libc::EINVAL);
-            };
-            match bridge.entries(ino).await {
-                Ok(entries) => {
-                    for (i, e) in entries.iter().enumerate().skip(start) {
-                        let a = match bridge.client.getattr(e.inode_id).await.map_err(errno) {
-                            Ok(raw) => bridge.bind_inode(&raw),
-                            Err(code) => return reply.error(code),
-                        };
-                        let ttl = if cached_read && a.kind == FileType::RegularFile {
-                            Duration::ZERO
-                        } else {
-                            dir_ttl
-                        };
-                        if reply.add(a.ino, (i + 1) as i64, &e.name, &ttl, &a, 0) {
-                            break;
-                        }
-                    }
-                    reply.ok()
-                }
-                Err(e) => reply.error(e),
+            let mut batch = Vec::new();
+            if let Err(e) = bridge
+                .readdir_batch(ino, fh, offset, |inode_id, next, _, name| {
+                    batch.push((inode_id, next, name.to_owned()));
+                    false
+                })
+                .await
+            {
+                return reply.error(e);
             }
+            for (inode_id, next, name) in batch {
+                let a = match bridge.client.getattr(inode_id).await.map_err(errno) {
+                    Ok(raw) => bridge.bind_inode(&raw),
+                    Err(code) => return reply.error(code),
+                };
+                let ttl = if cached_read && a.kind == FileType::RegularFile {
+                    Duration::ZERO
+                } else {
+                    dir_ttl
+                };
+                if reply.add(a.ino, next, &name, &ttl, &a, 0) {
+                    break;
+                }
+            }
+            reply.ok()
         });
+    }
+    fn releasedir(&mut self, _: &Request<'_>, _: u64, fh: u64, _: i32, reply: ReplyEmpty) {
+        self.bridge.release_dir_handle(fh);
+        reply.ok();
     }
     fn open(&mut self, _: &Request<'_>, ino: u64, flags: i32, reply: ReplyOpen) {
         let bridge = self.bridge.clone();
@@ -647,13 +815,26 @@ mod tests {
                 _ => Err(Error::NotFound(name.into())),
             }
         }
-        async fn read_dir(&self, ino: u64) -> open_common::Result<Vec<DirEntry>> {
+        async fn read_dir_page(
+            &self,
+            ino: u64,
+            page_token: &str,
+            _: u32,
+        ) -> open_common::Result<DirPage> {
             let child = self.getattr(ino + 1).await?;
-            Ok(vec![DirEntry {
-                inode_id: child.inode_id,
-                name: child.name,
-                kind: child.kind,
-            }])
+            let entries = if child.name.as_str() > page_token {
+                vec![DirEntry {
+                    inode_id: child.inode_id,
+                    name: child.name,
+                    kind: child.kind,
+                }]
+            } else {
+                Vec::new()
+            };
+            Ok(DirPage {
+                entries,
+                next_page_token: String::new(),
+            })
         }
         fn open_attr(&self, attr: InodeAttr) -> open_common::Result<Handle> {
             Ok(Handle(attr, self.0.clone()))
@@ -1052,5 +1233,113 @@ mod tests {
         drop(f2);
         let _ = cached_stop_tx.send(());
         let _ = cached_task.await;
+    }
+
+    #[tokio::test]
+    async fn readdir_pages_by_handle_and_handles_retry_rewind_and_release() {
+        use open_client::mock::{Cluster, MockWorker};
+        let worker = MockWorker::new();
+        let cluster = Cluster::start(1, vec![worker], 4).await;
+        let mount_id = cluster.master.mount("ds");
+        let meta = &cluster.meta[0];
+        meta.set_page_size(256);
+        let dir = meta.dir(ROOT_INODE_ID, "ds");
+        for i in 0..10_000 {
+            let name = format!("f-{i:05}");
+            meta.file(dir, &name, mount_id, &name, 10, 4);
+        }
+        let fs = cluster.connect().await;
+        let bridge = Bridge::new(fs);
+
+        let fh = bridge.open_dir_handle(dir).await.unwrap();
+        let calls_before = meta.calls().len();
+        let mut collected = Vec::new();
+        let mut offset = 0i64;
+        let mut callbacks = 0usize;
+        loop {
+            callbacks += 1;
+            let mut batch_count = 0usize;
+            let mut next_off = offset;
+            bridge
+                .readdir_batch(dir, fh, offset, |ino, next, ft, name| {
+                    if batch_count == 17 {
+                        return true;
+                    }
+                    batch_count += 1;
+                    next_off = next;
+                    collected.push((ino, ft, name.to_owned()));
+                    false
+                })
+                .await
+                .unwrap();
+            let handle = bridge.state.lock().dir_handles.get(&fh).cloned().unwrap();
+            assert!(handle.lock().await.pages.len() <= MAX_CACHED_DIR_PAGES);
+            if batch_count == 0 {
+                break;
+            }
+            offset = next_off;
+        }
+        assert!(callbacks > 500);
+        assert_eq!(collected.len(), 10_002);
+        assert_eq!(collected[0].2, ".");
+        assert_eq!(collected[0].0, dir);
+        assert_eq!(collected[1].2, "..");
+        assert_eq!(collected[1].0, ROOT_INODE_ID);
+        assert_eq!(collected[2].2, "f-00000");
+        assert_eq!(collected[10_001].2, "f-09999");
+
+        let read_dir_calls = meta.calls()[calls_before..]
+            .iter()
+            .filter(|c| c.starts_with("read_dir "))
+            .count();
+        assert_eq!(read_dir_calls, 10_000usize.div_ceil(256));
+
+        let mut retry_items = Vec::new();
+        let retry_offset = 10_002i64 - 10;
+        let calls_before_retry = meta.calls().len();
+        bridge
+            .readdir_batch(dir, fh, retry_offset, |ino, _, ft, name| {
+                retry_items.push((ino, ft, name.to_owned()));
+                false
+            })
+            .await
+            .unwrap();
+        assert_eq!(meta.calls().len(), calls_before_retry);
+        assert_eq!(&retry_items[..], &collected[10_002 - 10..]);
+
+        let mut rewound_head = Vec::new();
+        bridge
+            .readdir_batch(dir, fh, 0, |ino, _, ft, name| {
+                if rewound_head.len() == 5 {
+                    return true;
+                }
+                rewound_head.push((ino, ft, name.to_owned()));
+                false
+            })
+            .await
+            .unwrap();
+        assert_eq!(&rewound_head[..], &collected[..5]);
+
+        let fh2 = bridge.open_dir_handle(dir).await.unwrap();
+        let mut h2_items = Vec::new();
+        bridge
+            .readdir_batch(dir, fh2, 0, |_, _, _, name| {
+                if h2_items.len() == 3 {
+                    return true;
+                }
+                h2_items.push(name.to_owned());
+                false
+            })
+            .await
+            .unwrap();
+        assert_eq!(h2_items, [".", "..", "f-00000"]);
+
+        bridge.release_dir_handle(fh);
+        bridge.release_dir_handle(fh2);
+        assert!(bridge.state.lock().dir_handles.is_empty());
+        assert_eq!(
+            bridge.readdir_batch(dir, fh, 0, |_, _, _, _| false).await,
+            Err(libc::EBADF)
+        );
     }
 }
