@@ -176,6 +176,64 @@ impl ObjectStore for MockUfs {
         })
     }
 
+    async fn list_directory(&self, prefix: &str, page_token: Option<&str>) -> Result<ListPage> {
+        let dir_prefix = if prefix.is_empty() || prefix.ends_with('/') {
+            prefix.to_string()
+        } else {
+            format!("{prefix}/")
+        };
+        let state = self.lock();
+        let bounds = match page_token {
+            Some(token) => (Excluded(token), Unbounded),
+            None => (Included(dir_prefix.as_str()), Unbounded),
+        };
+        let mut entries: Vec<ListEntry> = Vec::with_capacity(LIST_PAGE_SIZE);
+        let mut last_dir = String::new();
+        for (path, object) in state.objects.range::<str, _>(bounds) {
+            if !path.starts_with(&dir_prefix) {
+                break;
+            }
+            let rel = &path[dir_prefix.len()..];
+            if rel.is_empty() {
+                continue;
+            }
+            let item = match rel.split_once('/') {
+                Some((name, _)) => {
+                    let sub_prefix = format!("{dir_prefix}{name}/");
+                    if page_token.is_some_and(|t| sub_prefix.as_str() <= t)
+                        || last_dir == sub_prefix
+                    {
+                        continue;
+                    }
+                    last_dir.clone_from(&sub_prefix);
+                    ListEntry {
+                        path: sub_prefix,
+                        size: 0,
+                        etag: None,
+                        mtime_ms: None,
+                    }
+                }
+                None => ListEntry {
+                    path: path.clone(),
+                    size: object.data.len() as u64,
+                    etag: Some(content_etag(&object.data)),
+                    mtime_ms: Some(object.mtime_ms),
+                },
+            };
+            if entries.len() == LIST_PAGE_SIZE {
+                return Ok(ListPage {
+                    next_token: Some(entries.last().unwrap().path.clone()),
+                    entries,
+                });
+            }
+            entries.push(item);
+        }
+        Ok(ListPage {
+            entries,
+            next_token: None,
+        })
+    }
+
     async fn check_capabilities(&self) -> Result<()> {
         if self.conditional_read {
             Ok(())
@@ -481,5 +539,28 @@ mod tests {
         let meta = store.stat("a/bin").await.unwrap();
         assert_eq!(meta.size, 36);
         assert_eq!(store.list_prefix("", None).await.unwrap().entries.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn list_directory_pages_mixed_files_and_subdirectories() {
+        let ufs = MockUfs::new();
+        ufs.put("p/", []);
+        for i in 0..1200 {
+            if i % 2 == 0 {
+                ufs.put(&format!("p/d-{i:04}/child-0"), b"a");
+                ufs.put(&format!("p/d-{i:04}/child-1"), b"b");
+            } else {
+                ufs.put(&format!("p/f-{i:04}"), b"c");
+            }
+        }
+        let page1 = ufs.list_directory("p/", None).await.unwrap();
+        assert_eq!(page1.entries.len(), LIST_PAGE_SIZE);
+        assert!(page1.next_token.is_some());
+        let page2 = ufs
+            .list_directory("p/", page1.next_token.as_deref())
+            .await
+            .unwrap();
+        assert_eq!(page2.entries.len(), 1200 - LIST_PAGE_SIZE);
+        assert!(page2.next_token.is_none());
     }
 }

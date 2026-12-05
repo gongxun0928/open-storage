@@ -772,10 +772,12 @@ impl meta_service_server::MetaService for Service {
         let mut files = 0;
         let mut dirs = 0;
         loop {
-            let page = u
-                .list_prefix(&prefix, token.as_deref())
-                .await
-                .map_err(status)?;
+            let page = if r.recursive {
+                u.list_prefix(&prefix, token.as_deref()).await
+            } else {
+                u.list_directory(&prefix, token.as_deref()).await
+            }
+            .map_err(status)?;
             if token.is_none() {
                 if page.entries.is_empty() && !path.is_empty() && !r.ufs_rel_path.ends_with('/') {
                     return Err(Status::not_found("object or prefix missing"));

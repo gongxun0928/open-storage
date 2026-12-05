@@ -67,6 +67,13 @@ pub trait ObjectStore: Send + Sync {
     /// One page of the objects whose key starts with `prefix`, in key order.
     async fn list_prefix(&self, prefix: &str, page_token: Option<&str>) -> Result<ListPage>;
 
+    /// One page of the direct children below `prefix`: files and immediate
+    /// subdirectory prefixes (`<prefix><name>/`), in key order. Defaults to
+    /// [`ObjectStore::list_prefix`] for stores that do not override it.
+    async fn list_directory(&self, prefix: &str, page_token: Option<&str>) -> Result<ListPage> {
+        self.list_prefix(prefix, page_token).await
+    }
+
     /// Fail with [`open_common::Error::Unsupported`] unless the backend
     /// provides everything version-consistent reads need.
     async fn check_capabilities(&self) -> Result<()>;
