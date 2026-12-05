@@ -869,6 +869,7 @@ impl MetaService for ShardServer {
                     inode_id: *child,
                     name: attr.name.clone(),
                     kind: attr.kind,
+                    attr: request.include_attrs.then(|| attr.clone()),
                 }
             })
             .collect();

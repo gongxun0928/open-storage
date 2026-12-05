@@ -325,6 +325,7 @@ impl MetaLister for RpcClients {
                 dir_id: dir,
                 page_token: token,
                 limit: 32,
+                include_attrs: false,
             })
             .await?
             .into_inner();

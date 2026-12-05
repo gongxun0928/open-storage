@@ -57,8 +57,8 @@ pub use futures::{Stream, StreamExt};
 pub use reader::OpenFileReader;
 pub use topology::{MetaRoute, SlotTable, Topology, WorkerInfo};
 pub use types::{
-    DirEntry, DirPage, ImportStats, InodeAttr, InodeKind, JobInfo, JobKind, JobProgress, JobSpec,
-    JobState, MountInfo,
+    DirEntry, DirPage, DirPlusEntry, DirPlusPage, ImportStats, InodeAttr, InodeKind, JobInfo,
+    JobKind, JobProgress, JobSpec, JobState, MountInfo,
 };
 
 /// What [`OpenFile::read_stream`] returns: one piece per block.
