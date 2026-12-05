@@ -189,6 +189,7 @@ pub struct FuseMountConfig {
     pub attr_ttl_ms: u64,
     pub entry_ttl_ms: u64,
     pub allow_other: bool,
+    pub cached_read: bool,
 }
 
 impl FuseMountConfig {
@@ -199,6 +200,7 @@ impl FuseMountConfig {
             attr_ttl_ms: 1_000,
             entry_ttl_ms: 1_000,
             allow_other: false,
+            cached_read: false,
         }
     }
 }

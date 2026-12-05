@@ -158,6 +158,10 @@ pub struct FuseArgs {
     /// Let users other than the one mounting read from it too.
     #[arg(long)]
     pub allow_other: bool,
+
+    /// Serve read-only file data through the kernel page cache with version isolation.
+    #[arg(long)]
+    pub cached_read: bool,
 }
 
 /// Serve the cluster as a read-only S3 endpoint.
@@ -1433,8 +1437,13 @@ mod tests {
         };
         assert_eq!(args.cluster.master, "http://127.0.0.1:9000");
         assert_eq!(
-            (args.attr_ttl_ms, args.entry_ttl_ms, args.allow_other),
-            (None, None, false)
+            (
+                args.attr_ttl_ms,
+                args.entry_ttl_ms,
+                args.allow_other,
+                args.cached_read
+            ),
+            (None, None, false, false)
         );
         // Nowhere to mount is nowhere to mount.
         assert!(parse(&["fuse"]).is_err());
