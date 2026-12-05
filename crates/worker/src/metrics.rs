@@ -86,6 +86,11 @@ impl WorkerMetrics {
             unhealthy_disks: unhealthy.into(),
             cache_capacity_bytes: capacity.into(),
             cache_allocated_bytes: allocated.into(),
+            read_block_latency: self.counted.read_block_latency.clone(),
+            peer_fetch_latency: stats.peer_fetch_latency.clone(),
+            ufs_fetch_latency: stats.ufs_fetch_latency.clone(),
+            foreground_waiters: load(&stats.foreground_waiters).into(),
+            priority_promotions: load(&stats.priority_promotions).into(),
         }
     }
 }

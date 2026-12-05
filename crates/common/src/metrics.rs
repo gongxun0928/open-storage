@@ -4,7 +4,53 @@
 use std::{
     fmt::Write,
     sync::atomic::{AtomicU64, Ordering},
+    time::Duration,
 };
+
+pub const HISTOGRAM_BOUNDS_MS: [u64; 10] = [1, 5, 10, 25, 50, 100, 250, 500, 1000, 5000];
+pub const HISTOGRAM_LE_LABELS: [&str; 11] = [
+    "1", "5", "10", "25", "50", "100", "250", "500", "1000", "5000", "+Inf",
+];
+
+#[derive(Debug, Default)]
+pub struct Histogram {
+    pub buckets: [AtomicU64; 11],
+    pub sum_ms: AtomicU64,
+}
+
+impl Clone for Histogram {
+    fn clone(&self) -> Self {
+        Self {
+            buckets: std::array::from_fn(|i| AtomicU64::new(self.buckets[i].load(Ordering::Relaxed))),
+            sum_ms: AtomicU64::new(self.sum_ms.load(Ordering::Relaxed)),
+        }
+    }
+}
+
+impl Histogram {
+    pub fn observe(&self, elapsed: Duration) {
+        let ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
+        self.observe_ms(ms);
+    }
+
+    pub fn observe_ms(&self, ms: u64) {
+        let idx = HISTOGRAM_BOUNDS_MS.partition_point(|&bound| bound < ms);
+        self.buckets[idx].fetch_add(1, Ordering::Relaxed);
+        self.sum_ms.fetch_add(ms, Ordering::Relaxed);
+    }
+
+    pub fn add(&self, other: &Self) {
+        for (mine, theirs) in self.buckets.iter().zip(&other.buckets) {
+            mine.fetch_add(theirs.load(Ordering::Relaxed), Ordering::Relaxed);
+        }
+        self.sum_ms
+            .fetch_add(other.sum_ms.load(Ordering::Relaxed), Ordering::Relaxed);
+    }
+
+    pub fn count(&self) -> u64 {
+        self.buckets.iter().map(|b| b.load(Ordering::Relaxed)).sum()
+    }
+}
 
 /// Counters and gauges of the cache data path.
 ///
@@ -45,6 +91,16 @@ pub struct Metrics {
     pub cache_capacity_bytes: AtomicU64,
     /// Bytes allocated on healthy cache disks.
     pub cache_allocated_bytes: AtomicU64,
+    /// End-to-end latency of worker `ReadBlock` requests.
+    pub read_block_latency: Histogram,
+    /// Latency of fetching a block from a peer worker.
+    pub peer_fetch_latency: Histogram,
+    /// Latency of fetching a block from UFS.
+    pub ufs_fetch_latency: Histogram,
+    /// Foreground reads currently waiting for a concurrency slot.
+    pub foreground_waiters: AtomicU64,
+    /// Times a background flight was promoted by a foreground reader.
+    pub priority_promotions: AtomicU64,
 }
 
 impl Metrics {
@@ -78,9 +134,14 @@ impl Metrics {
             (&self.unhealthy_disks, &other.unhealthy_disks),
             (&self.cache_capacity_bytes, &other.cache_capacity_bytes),
             (&self.cache_allocated_bytes, &other.cache_allocated_bytes),
+            (&self.foreground_waiters, &other.foreground_waiters),
+            (&self.priority_promotions, &other.priority_promotions),
         ] {
             mine.fetch_add(theirs.load(Ordering::Relaxed), Ordering::Relaxed);
         }
+        self.read_block_latency.add(&other.read_block_latency);
+        self.peer_fetch_latency.add(&other.peer_fetch_latency);
+        self.ufs_fetch_latency.add(&other.ufs_fetch_latency);
     }
 
     /// The metrics in the Prometheus text format (`text/plain; version=0.0.4`).
@@ -192,6 +253,35 @@ impl Metrics {
             "gauge",
             &[("", value(&self.cache_allocated_bytes))],
         );
+        family(
+            &mut out,
+            "open_store_fetch_foreground_waiters",
+            "Foreground reads waiting for a concurrency slot.",
+            "gauge",
+            &[("", value(&self.foreground_waiters))],
+        );
+        family(
+            &mut out,
+            "open_store_fetch_priority_promotions_total",
+            "Background fetches promoted to foreground priority.",
+            "counter",
+            &[("", value(&self.priority_promotions))],
+        );
+        histogram_family(
+            &mut out,
+            "open_store_worker_read_block_duration_ms",
+            "End-to-end duration of worker ReadBlock requests in milliseconds.",
+            &[("", &self.read_block_latency)],
+        );
+        histogram_family(
+            &mut out,
+            "open_store_fetch_source_duration_ms",
+            "Duration of block fetches by source in milliseconds.",
+            &[
+                ("source=\"peer\"", &self.peer_fetch_latency),
+                ("source=\"ufs\"", &self.ufs_fetch_latency),
+            ],
+        );
         out
     }
 }
@@ -206,13 +296,37 @@ fn family(out: &mut String, name: &str, help: &str, kind: &str, series: &[(&str,
     }
 }
 
+fn histogram_family(out: &mut String, name: &str, help: &str, series: &[(&str, &Histogram)]) {
+    let _ = writeln!(out, "# HELP {name} {help}");
+    let _ = writeln!(out, "# TYPE {name} histogram");
+    for (labels, hist) in series {
+        let mut cumulative = 0u64;
+        for (le, bucket) in HISTOGRAM_LE_LABELS.iter().zip(&hist.buckets) {
+            cumulative += bucket.load(Ordering::Relaxed);
+            if labels.is_empty() {
+                let _ = writeln!(out, "{name}_bucket{{le=\"{le}\"}} {cumulative}");
+            } else {
+                let _ = writeln!(out, "{name}_bucket{{{labels},le=\"{le}\"}} {cumulative}");
+            }
+        }
+        let sum = hist.sum_ms.load(Ordering::Relaxed);
+        if labels.is_empty() {
+            let _ = writeln!(out, "{name}_sum {sum}");
+            let _ = writeln!(out, "{name}_count {cumulative}");
+        } else {
+            let _ = writeln!(out, "{name}_sum{{{labels}}} {sum}");
+            let _ = writeln!(out, "{name}_count{{{labels}}} {cumulative}");
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
 
     fn filled() -> Metrics {
-        Metrics {
+        let m = Metrics {
             cache_hits: 7.into(),
             cache_misses: 3.into(),
             peer_fetch_bytes: 11.into(),
@@ -226,7 +340,14 @@ mod tests {
             unhealthy_disks: 1.into(),
             cache_capacity_bytes: 1024.into(),
             cache_allocated_bytes: 256.into(),
-        }
+            foreground_waiters: 3.into(),
+            priority_promotions: 2.into(),
+            ..Default::default()
+        };
+        m.read_block_latency.observe_ms(7);
+        m.peer_fetch_latency.observe_ms(2);
+        m.ufs_fetch_latency.observe_ms(40);
+        m
     }
 
     #[test]
@@ -303,7 +424,7 @@ mod tests {
                     .get_mut(name)
                     .unwrap_or_else(|| panic!("TYPE before HELP: {line}"));
                 assert!(family.kind.is_empty(), "two TYPE lines for {name}");
-                assert!(matches!(kind, "counter" | "gauge"), "{line}");
+                assert!(matches!(kind, "counter" | "gauge" | "histogram"), "{line}");
                 family.kind = kind;
                 current = Some(name);
             } else {
@@ -316,7 +437,13 @@ mod tests {
                 let (name, labels) = sample.split_once('{').map_or((sample, ""), |(name, rest)| {
                     (name, rest.trim_end_matches('}'))
                 });
-                assert_eq!(Some(name), current, "a sample outside its family: {line}");
+                let family_name = current.unwrap_or("");
+                let matches_family = name == family_name
+                    || (families.get(family_name).is_some_and(|f| f.kind == "histogram")
+                        && (name.strip_suffix("_bucket") == Some(family_name)
+                            || name.strip_suffix("_sum") == Some(family_name)
+                            || name.strip_suffix("_count") == Some(family_name)));
+                assert!(matches_family, "a sample outside its family: {line}");
                 for (key, value) in labels.split(',').filter_map(|pair| pair.split_once('=')) {
                     assert!(
                         is_name(key) && value.starts_with('"') && value.ends_with('"'),
@@ -324,7 +451,7 @@ mod tests {
                     );
                 }
                 families
-                    .get_mut(name)
+                    .get_mut(family_name)
                     .unwrap()
                     .samples
                     .push((labels, value));
@@ -351,12 +478,16 @@ mod tests {
                 "open_store_cache_misses_total",
                 "open_store_cache_write_failed_total",
                 "open_store_fetch_bytes_total",
+                "open_store_fetch_foreground_waiters",
                 "open_store_fetch_priority_bytes_total",
+                "open_store_fetch_priority_promotions_total",
+                "open_store_fetch_source_duration_ms",
                 "open_store_singleflight_dedup_total",
                 "open_store_stale_version_total",
                 "open_store_worker_cache_allocated_bytes",
                 "open_store_worker_cache_capacity_bytes",
                 "open_store_worker_healthy_disks",
+                "open_store_worker_read_block_duration_ms",
                 "open_store_worker_unhealthy_disks",
             ]
         );
@@ -408,13 +539,35 @@ mod tests {
             family("open_store_worker_cache_allocated_bytes").samples,
             [("", 256)]
         );
+        assert_eq!(
+            family("open_store_fetch_foreground_waiters").samples,
+            [("", 3)]
+        );
+        assert_eq!(
+            family("open_store_fetch_priority_promotions_total").samples,
+            [("", 2)]
+        );
+        assert_eq!(
+            family("open_store_worker_read_block_duration_ms").kind,
+            "histogram"
+        );
+        assert!(
+            family("open_store_worker_read_block_duration_ms")
+                .samples
+                .contains(&("le=\"10\"", 1))
+        );
+        assert!(
+            family("open_store_worker_read_block_duration_ms")
+                .samples
+                .contains(&("le=\"+Inf\"", 1))
+        );
     }
 
     #[test]
     fn a_fresh_registry_is_all_zero_and_still_complete() {
         let text = Metrics::default().render_prometheus();
         let families = parse(&text);
-        assert_eq!(families.len(), 11);
+        assert_eq!(families.len(), 15);
         for (name, family) in families {
             assert!(
                 family.samples.iter().all(|(_, value)| *value == 0),
