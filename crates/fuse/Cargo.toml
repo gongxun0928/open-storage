@@ -17,4 +17,6 @@ tracing.workspace = true
 
 [dev-dependencies]
 open-client = { workspace = true, features = ["mock"] }
+tempfile.workspace = true
+
 

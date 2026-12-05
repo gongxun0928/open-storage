@@ -8,7 +8,7 @@ use std::sync::{
     atomic::{AtomicU64, Ordering as AtomicOrdering},
 };
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     ffi::OsStr,
     future::Future,
     time::{Duration, SystemTime},
@@ -29,12 +29,15 @@ fn kind(kind: InodeKind) -> FileType {
         InodeKind::File => FileType::RegularFile,
     }
 }
-fn attr(a: &InodeAttr) -> FileAttr {
+const SYNTHETIC_INO_BIT: u64 = 1 << 63;
+const MAX_CACHED_INODES: usize = 4_096;
+
+fn attr_with_ino(a: &InodeAttr, ino: u64) -> FileAttr {
     let dir = a.kind == InodeKind::Directory;
     let mtime =
         SystemTime::UNIX_EPOCH + Duration::from_millis(a.mtime_ms.unwrap_or(0).max(0) as u64);
     FileAttr {
-        ino: a.inode_id,
+        ino,
         size: a.size,
         blocks: a.size.div_ceil(512),
         atime: mtime,
@@ -105,34 +108,153 @@ pub struct OpenFuseFs {
 impl OpenFuseFs {
     pub fn new(client: CacheFileSystem, config: &FuseMountConfig) -> Self {
         Self {
-            bridge: Arc::new(Bridge::new(client)),
+            bridge: Arc::new(Bridge::with_cached_read(client, config.cached_read)),
             runtime: tokio::runtime::Handle::current(),
             attr_ttl: Duration::from_millis(config.attr_ttl_ms),
             entry_ttl: Duration::from_millis(config.entry_ttl_ms),
         }
     }
 }
+#[derive(Clone)]
+struct HandleEntry<F> {
+    file: F,
+    fuse_ino: u64,
+    cached_fuse_ino: Option<u64>,
+}
+#[derive(Clone)]
+struct CachedInode {
+    real_ino: u64,
+    attr: InodeAttr,
+    primed: bool,
+    active_cached_handles: usize,
+}
+struct BridgeState<F> {
+    handles: HashMap<u64, HandleEntry<F>>,
+    fuse_inodes: HashMap<u64, CachedInode>,
+    version_inos: HashMap<(u64, u64, String), u64>,
+    fifo_inodes: VecDeque<u64>,
+}
+impl<F> Default for BridgeState<F> {
+    fn default() -> Self {
+        Self {
+            handles: HashMap::new(),
+            fuse_inodes: HashMap::new(),
+            version_inos: HashMap::new(),
+            fifo_inodes: VecDeque::new(),
+        }
+    }
+}
+impl<F> BridgeState<F> {
+    fn evict_inactive_if_full(&mut self) {
+        let len = self.fifo_inodes.len();
+        for _ in 0..len {
+            if self.fuse_inodes.len() < MAX_CACHED_INODES {
+                break;
+            }
+            let Some(candidate) = self.fifo_inodes.pop_front() else {
+                break;
+            };
+            if let Some(entry) = self.fuse_inodes.get(&candidate) {
+                if entry.active_cached_handles == 0 {
+                    let vkey = (
+                        entry.real_ino,
+                        entry.attr.file_version,
+                        entry.attr.etag.clone(),
+                    );
+                    self.version_inos.remove(&vkey);
+                    self.fuse_inodes.remove(&candidate);
+                } else {
+                    self.fifo_inodes.push_back(candidate);
+                }
+            }
+        }
+    }
+}
 struct Bridge<B: Metadata> {
     client: B,
-    handles: Mutex<HashMap<u64, B::File>>,
+    cached_read: bool,
+    state: Mutex<BridgeState<B::File>>,
     next: AtomicU64,
+    next_ino: AtomicU64,
 }
 impl<B: Metadata> Bridge<B> {
+    #[cfg(test)]
     fn new(client: B) -> Self {
+        Self::with_cached_read(client, false)
+    }
+    fn with_cached_read(client: B, cached_read: bool) -> Self {
         Self {
             client,
-            handles: Default::default(),
+            cached_read,
+            state: Default::default(),
             next: AtomicU64::new(1),
+            next_ino: AtomicU64::new(1),
         }
+    }
+    fn bind_inode(&self, a: &InodeAttr) -> FileAttr {
+        if !self.cached_read || a.kind == InodeKind::Directory {
+            return attr_with_ino(a, a.inode_id);
+        }
+        let mut state = self.state.lock();
+        let vkey = (a.inode_id, a.file_version, a.etag.clone());
+        if let Some(&fuse_ino) = state.version_inos.get(&vkey) {
+            if let Some(cached) = state.fuse_inodes.get_mut(&fuse_ino) {
+                cached.attr = a.clone();
+            }
+            return attr_with_ino(a, fuse_ino);
+        }
+        let fuse_ino = match state.fuse_inodes.get(&a.inode_id) {
+            None => a.inode_id,
+            Some(existing) if existing.active_cached_handles == 0 && !existing.primed => {
+                let old_key = (
+                    existing.real_ino,
+                    existing.attr.file_version,
+                    existing.attr.etag.clone(),
+                );
+                state.version_inos.remove(&old_key);
+                a.inode_id
+            }
+            Some(_) => SYNTHETIC_INO_BIT | self.next_ino.fetch_add(1, AtomicOrdering::Relaxed),
+        };
+        if !state.fuse_inodes.contains_key(&fuse_ino) {
+            state.evict_inactive_if_full();
+            state.fifo_inodes.push_back(fuse_ino);
+        }
+        state.version_inos.insert(vkey, fuse_ino);
+        state.fuse_inodes.insert(
+            fuse_ino,
+            CachedInode {
+                real_ino: a.inode_id,
+                attr: a.clone(),
+                primed: false,
+                active_cached_handles: 0,
+            },
+        );
+        attr_with_ino(a, fuse_ino)
     }
     async fn lookup(&self, parent: u64, name: &OsStr) -> Posix<FileAttr> {
         let name = name.to_str().ok_or(libc::ENOENT)?.to_string();
-        Ok(attr(
-            &self.client.lookup(parent, &name).await.map_err(errno)?,
-        ))
+        let a = self.client.lookup(parent, &name).await.map_err(errno)?;
+        Ok(self.bind_inode(&a))
     }
     async fn metadata(&self, ino: u64) -> Posix<FileAttr> {
-        Ok(attr(&self.client.getattr(ino).await.map_err(errno)?))
+        if self.cached_read {
+            let cached = self.state.lock().fuse_inodes.get(&ino).cloned();
+            if let Some(cached) = cached {
+                if cached.active_cached_handles > 0 || ino >= SYNTHETIC_INO_BIT {
+                    return Ok(attr_with_ino(&cached.attr, ino));
+                }
+                let current = self.client.getattr(cached.real_ino).await.map_err(errno)?;
+                return Ok(attr_with_ino(&current, ino));
+            }
+            if ino >= SYNTHETIC_INO_BIT {
+                return Err(libc::ENOENT);
+            }
+        }
+        Ok(attr_with_ino(
+            &self.client.getattr(ino).await.map_err(errno)?,
+            ino,
+        ))
     }
     async fn entries(&self, ino: u64) -> Posix<Vec<DirEntry>> {
         {
@@ -157,30 +279,118 @@ impl<B: Metadata> Bridge<B> {
             Ok(result)
         }
     }
+    #[cfg(test)]
     async fn open_handle(&self, ino: u64, flags: i32) -> Posix<u64> {
+        self.open_handle_with_flags(ino, flags)
+            .await
+            .map(|(fh, _)| fh)
+    }
+    async fn open_handle_with_flags(&self, ino: u64, flags: i32) -> Posix<(u64, u32)> {
         check_flags(flags)?;
-        let file = {
-            let fs = &self.client;
-            let a = fs.getattr(ino).await.map_err(errno)?;
-            if a.kind == InodeKind::Directory {
-                return Err(libc::EISDIR);
-            }
-            if a.inode_id != ino {
+        let real_ino = if self.cached_read {
+            if let Some(cached) = self.state.lock().fuse_inodes.get(&ino) {
+                cached.real_ino
+            } else if ino < SYNTHETIC_INO_BIT {
+                ino
+            } else {
                 return Err(libc::ESTALE);
             }
-            fs.open_attr(a).map_err(errno)?
+        } else {
+            ino
         };
+        let fs = &self.client;
+        let a = fs.getattr(real_ino).await.map_err(errno)?;
+        if a.kind == InodeKind::Directory {
+            return Err(libc::EISDIR);
+        }
+        if a.inode_id != real_ino {
+            return Err(libc::ESTALE);
+        }
+        let file = fs.open_attr(a.clone()).map_err(errno)?;
         let fh = self.next.fetch_add(1, AtomicOrdering::Relaxed);
-        self.handles.lock().insert(fh, file);
-        Ok(fh)
+        let mut state = self.state.lock();
+        let (open_flags, cached_fuse_ino) = if !self.cached_read {
+            (consts::FOPEN_DIRECT_IO, None)
+        } else {
+            match state.fuse_inodes.get_mut(&ino) {
+                Some(cached)
+                    if cached.attr.file_version == a.file_version && cached.attr.etag == a.etag =>
+                {
+                    let flags = if cached.primed {
+                        consts::FOPEN_KEEP_CACHE
+                    } else {
+                        cached.primed = true;
+                        0
+                    };
+                    cached.active_cached_handles += 1;
+                    cached.attr = a;
+                    (flags, Some(ino))
+                }
+                Some(cached)
+                    if ino == real_ino
+                        && cached.active_cached_handles == 0
+                        && cached.attr.size == a.size =>
+                {
+                    let old_key = (
+                        cached.real_ino,
+                        cached.attr.file_version,
+                        cached.attr.etag.clone(),
+                    );
+                    let new_key = (real_ino, a.file_version, a.etag.clone());
+                    cached.attr = a;
+                    cached.primed = true;
+                    cached.active_cached_handles = 1;
+                    state.version_inos.remove(&old_key);
+                    state.version_inos.insert(new_key, ino);
+                    (0, Some(ino))
+                }
+                Some(_) => (consts::FOPEN_DIRECT_IO, None),
+                None => {
+                    state.evict_inactive_if_full();
+                    state.fifo_inodes.push_back(ino);
+                    let vkey = (real_ino, a.file_version, a.etag.clone());
+                    state.version_inos.insert(vkey, ino);
+                    state.fuse_inodes.insert(
+                        ino,
+                        CachedInode {
+                            real_ino,
+                            attr: a,
+                            primed: true,
+                            active_cached_handles: 1,
+                        },
+                    );
+                    (0, Some(ino))
+                }
+            }
+        };
+        state.handles.insert(
+            fh,
+            HandleEntry {
+                file,
+                fuse_ino: ino,
+                cached_fuse_ino,
+            },
+        );
+        Ok((fh, open_flags))
+    }
+    fn release_handle(&self, fh: u64) {
+        let mut state = self.state.lock();
+        if let Some(entry) = state.handles.remove(&fh)
+            && let Some(fuse_ino) = entry.cached_fuse_ino
+            && let Some(cached) = state.fuse_inodes.get_mut(&fuse_ino)
+        {
+            cached.active_cached_handles = cached.active_cached_handles.saturating_sub(1);
+        }
     }
     async fn read_range(&self, ino: u64, fh: u64, offset: i64, size: u32) -> Posix<bytes::Bytes> {
         let file = self
-            .handles
+            .state
             .lock()
+            .handles
             .get(&fh)
-            .filter(|f| f.attr().inode_id == ino)
+            .filter(|h| h.fuse_ino == ino || h.file.attr().inode_id == ino)
             .ok_or(libc::EBADF)?
+            .file
             .clone();
         let offset = u64::try_from(offset).map_err(|_| libc::EINVAL)?;
         let len = u64::from(size).min(file.attr().size.saturating_sub(offset));
@@ -206,10 +416,18 @@ impl Filesystem for OpenFuseFs {
     fn lookup(&mut self, _: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEntry) {
         let bridge = self.bridge.clone();
         let name = name.to_owned();
-        let ttl = self.entry_ttl;
+        let dir_ttl = self.entry_ttl;
+        let cached_read = bridge.cached_read;
         self.runtime.spawn(async move {
             match bridge.lookup(parent, &name).await {
-                Ok(a) => reply.entry(&ttl, &a, 0),
+                Ok(a) => {
+                    let ttl = if cached_read && a.kind == FileType::RegularFile {
+                        Duration::ZERO
+                    } else {
+                        dir_ttl
+                    };
+                    reply.entry(&ttl, &a, 0)
+                }
                 Err(e) => reply.error(e),
             }
         });
@@ -220,11 +438,12 @@ impl Filesystem for OpenFuseFs {
         self.runtime.spawn(async move {
             let a = match fh {
                 Some(fh) => bridge
-                    .handles
+                    .state
                     .lock()
+                    .handles
                     .get(&fh)
-                    .filter(|f| f.attr().inode_id == ino)
-                    .map(|f| attr(f.attr()))
+                    .filter(|h| h.fuse_ino == ino || h.file.attr().inode_id == ino)
+                    .map(|h| attr_with_ino(h.file.attr(), ino))
                     .ok_or(libc::EBADF),
                 None => bridge.metadata(ino).await,
             };
@@ -269,7 +488,8 @@ impl Filesystem for OpenFuseFs {
         mut reply: ReplyDirectoryPlus,
     ) {
         let bridge = self.bridge.clone();
-        let ttl = self.entry_ttl;
+        let dir_ttl = self.entry_ttl;
+        let cached_read = bridge.cached_read;
         self.runtime.spawn(async move {
             let Ok(start) = usize::try_from(offset) else {
                 return reply.error(libc::EINVAL);
@@ -277,11 +497,16 @@ impl Filesystem for OpenFuseFs {
             match bridge.entries(ino).await {
                 Ok(entries) => {
                     for (i, e) in entries.iter().enumerate().skip(start) {
-                        let a = match bridge.metadata(e.inode_id).await {
-                            Ok(a) => a,
+                        let a = match bridge.client.getattr(e.inode_id).await.map_err(errno) {
+                            Ok(raw) => bridge.bind_inode(&raw),
                             Err(code) => return reply.error(code),
                         };
-                        if reply.add(e.inode_id, (i + 1) as i64, &e.name, &ttl, &a, 0) {
+                        let ttl = if cached_read && a.kind == FileType::RegularFile {
+                            Duration::ZERO
+                        } else {
+                            dir_ttl
+                        };
+                        if reply.add(a.ino, (i + 1) as i64, &e.name, &ttl, &a, 0) {
                             break;
                         }
                     }
@@ -294,8 +519,8 @@ impl Filesystem for OpenFuseFs {
     fn open(&mut self, _: &Request<'_>, ino: u64, flags: i32, reply: ReplyOpen) {
         let bridge = self.bridge.clone();
         self.runtime.spawn(async move {
-            match bridge.open_handle(ino, flags).await {
-                Ok(fh) => reply.opened(fh, consts::FOPEN_DIRECT_IO),
+            match bridge.open_handle_with_flags(ino, flags).await {
+                Ok((fh, open_flags)) => reply.opened(fh, open_flags),
                 Err(e) => reply.error(e),
             }
         });
@@ -329,7 +554,7 @@ impl Filesystem for OpenFuseFs {
         _: bool,
         reply: ReplyEmpty,
     ) {
-        self.bridge.handles.lock().remove(&fh);
+        self.bridge.release_handle(fh);
         reply.ok()
     }
     fn statfs(&mut self, _: &Request<'_>, _: u64, reply: ReplyStatfs) {
@@ -489,7 +714,7 @@ mod tests {
             assert_eq!(errno(Error::StaleVersion("file".into())), libc::EIO);
             let next = bridge.open_handle(3, libc::O_RDONLY).await.unwrap();
             assert_eq!(bridge.read_range(3, next, 0, 6).await.unwrap(), "abcdef");
-            bridge.handles.lock().remove(&fh);
+            bridge.release_handle(fh);
             assert_eq!(bridge.read_range(3, fh, 0, 1).await, Err(libc::EBADF));
         }
     }
@@ -589,5 +814,243 @@ mod tests {
             bridge.read_range(ino, fh_v3, 0, 9).await.unwrap(),
             Bytes::from_static(b"v33333333")
         );
+    }
+
+    #[tokio::test]
+    async fn cached_read_mode_isolates_versions_and_preserves_cache_when_unchanged() {
+        use open_client::mock::{Cluster, FrameStatus, MockWorker};
+        let worker = MockWorker::new();
+        let cluster = Cluster::start(1, vec![worker.clone()], 4).await;
+        let mount_id = cluster.master.mount("ds");
+        let meta = &cluster.meta[0];
+        let dir = meta.dir(ROOT_INODE_ID, "ds");
+        let ino = meta.file(dir, "obj.bin", mount_id, "obj.bin", 6, 2);
+        worker.hold(ino, 1, b"v11111");
+        let fs = cluster.connect().await;
+
+        let direct_bridge = Bridge::with_cached_read(fs.clone(), false);
+        let (_, d_flags1) = direct_bridge
+            .open_handle_with_flags(ino, libc::O_RDONLY)
+            .await
+            .unwrap();
+        let (_, d_flags2) = direct_bridge
+            .open_handle_with_flags(ino, libc::O_RDONLY)
+            .await
+            .unwrap();
+        assert_eq!(d_flags1, consts::FOPEN_DIRECT_IO);
+        assert_eq!(d_flags2, consts::FOPEN_DIRECT_IO);
+
+        let cached_bridge = Bridge::with_cached_read(fs.clone(), true);
+        let entry_v1 = cached_bridge
+            .lookup(dir, OsStr::new("obj.bin"))
+            .await
+            .unwrap();
+        assert_eq!(entry_v1.ino, ino);
+
+        let meta_before_open1 = meta.calls().len();
+        let (fh1, flags1) = cached_bridge
+            .open_handle_with_flags(entry_v1.ino, libc::O_RDONLY)
+            .await
+            .unwrap();
+        assert_eq!(flags1, 0);
+        assert_eq!(meta.calls().len(), meta_before_open1 + 1);
+        assert_eq!(
+            cached_bridge
+                .read_range(entry_v1.ino, fh1, 0, 6)
+                .await
+                .unwrap(),
+            Bytes::from_static(b"v11111")
+        );
+
+        let meta_before_open2 = meta.calls().len();
+        let (fh2, flags2) = cached_bridge
+            .open_handle_with_flags(entry_v1.ino, libc::O_RDONLY)
+            .await
+            .unwrap();
+        assert_eq!(flags2, consts::FOPEN_KEEP_CACHE);
+        assert_eq!(meta.calls().len(), meta_before_open2 + 1);
+        cached_bridge.release_handle(fh2);
+
+        meta.overwrite(ino, 8);
+        worker.hold(ino, 2, b"v2222222");
+        let refreshed = fs.refresh(ino, 1).await.unwrap();
+        assert_eq!(refreshed.file_version, 2);
+
+        let entry_v2 = cached_bridge
+            .lookup(dir, OsStr::new("obj.bin"))
+            .await
+            .unwrap();
+        assert_ne!(entry_v2.ino, entry_v1.ino);
+        assert_eq!(entry_v2.size, 8);
+
+        let (fh_v2_a, flags_v2_a) = cached_bridge
+            .open_handle_with_flags(entry_v2.ino, libc::O_RDONLY)
+            .await
+            .unwrap();
+        assert_eq!(flags_v2_a, 0);
+        let (fh_v2_b, flags_v2_b) = cached_bridge
+            .open_handle_with_flags(entry_v2.ino, libc::O_RDONLY)
+            .await
+            .unwrap();
+        assert_eq!(flags_v2_b, consts::FOPEN_KEEP_CACHE);
+
+        assert_eq!(
+            cached_bridge
+                .read_range(entry_v1.ino, fh1, 0, 6)
+                .await
+                .unwrap(),
+            Bytes::from_static(b"v11111")
+        );
+        assert_eq!(
+            cached_bridge
+                .read_range(entry_v2.ino, fh_v2_a, 0, 8)
+                .await
+                .unwrap(),
+            Bytes::from_static(b"v2222222")
+        );
+
+        worker.fail(ino, 1, 0, FrameStatus::StaleVersion);
+        assert_eq!(
+            cached_bridge.read_range(entry_v1.ino, fh1, 0, 6).await,
+            Err(libc::EIO)
+        );
+        assert_eq!(
+            cached_bridge
+                .read_range(entry_v2.ino, fh_v2_b, 0, 8)
+                .await
+                .unwrap(),
+            Bytes::from_static(b"v2222222")
+        );
+
+        cached_bridge.release_handle(fh1);
+        cached_bridge.release_handle(fh_v2_a);
+        cached_bridge.release_handle(fh_v2_b);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn linux_fuse_mount_cached_read_and_shared_mmap_isolation() {
+        use open_client::mock::{Cluster, MockWorker};
+        use std::io::Read;
+        use std::os::fd::AsRawFd;
+
+        if !std::path::Path::new("/dev/fuse").exists() {
+            return;
+        }
+        let worker = MockWorker::new();
+        let cluster = Cluster::start(1, vec![worker.clone()], 4).await;
+        let mount_id = cluster.master.mount("ds");
+        let meta = &cluster.meta[0];
+        let dir = meta.dir(ROOT_INODE_ID, "ds");
+        let ino = meta.file(dir, "data.bin", mount_id, "data.bin", 4096, 4096);
+        let v1_bytes = vec![b'A'; 4096];
+        let v2_bytes = vec![b'B'; 8192];
+        worker.hold(ino, 1, &v1_bytes);
+
+        let direct_dir = tempfile::tempdir().unwrap();
+        let mut direct_cfg =
+            FuseMountConfig::new(direct_dir.path().to_path_buf(), cluster.config.clone());
+        direct_cfg.attr_ttl_ms = 0;
+        direct_cfg.entry_ttl_ms = 0;
+        direct_cfg.cached_read = false;
+        let (direct_stop_tx, direct_stop_rx) = tokio::sync::oneshot::channel();
+        let direct_path = direct_dir.path().join("ds/data.bin");
+        let direct_task = tokio::spawn(async move {
+            serve(direct_cfg, async move {
+                let _ = direct_stop_rx.await;
+            })
+            .await
+        });
+        let mut mounted = false;
+        for _ in 0..50 {
+            if direct_path.exists() {
+                mounted = true;
+                break;
+            }
+            if direct_task.is_finished() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        if !mounted {
+            let _ = direct_stop_tx.send(());
+            let _ = direct_task.await;
+            return;
+        }
+        let req_before_d1 = worker.requests().len();
+        assert_eq!(std::fs::read(&direct_path).unwrap(), v1_bytes);
+        let req_after_d1 = worker.requests().len();
+        assert_eq!(std::fs::read(&direct_path).unwrap(), v1_bytes);
+        let req_after_d2 = worker.requests().len();
+        assert!(req_after_d1 > req_before_d1);
+        assert!(req_after_d2 > req_after_d1);
+        let _ = direct_stop_tx.send(());
+        let _ = direct_task.await;
+
+        let cached_dir = tempfile::tempdir().unwrap();
+        let mut cached_cfg =
+            FuseMountConfig::new(cached_dir.path().to_path_buf(), cluster.config.clone());
+        cached_cfg.attr_ttl_ms = 0;
+        cached_cfg.entry_ttl_ms = 1_000;
+        cached_cfg.cached_read = true;
+        let (cached_stop_tx, cached_stop_rx) = tokio::sync::oneshot::channel();
+        let cached_path = cached_dir.path().join("ds/data.bin");
+        let cached_task = tokio::spawn(async move {
+            let _ = serve(cached_cfg, async move {
+                let _ = cached_stop_rx.await;
+            })
+            .await;
+        });
+        let mut cached_mounted = false;
+        for _ in 0..50 {
+            if cached_path.exists() {
+                cached_mounted = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(cached_mounted, "cached FUSE mount did not come up");
+
+        let req_before_c1 = worker.requests().len();
+        assert_eq!(std::fs::read(&cached_path).unwrap(), v1_bytes);
+        let req_after_c1 = worker.requests().len();
+        assert_eq!(std::fs::read(&cached_path).unwrap(), v1_bytes);
+        let req_after_c2 = worker.requests().len();
+        assert!(req_after_c1 > req_before_c1);
+        assert_eq!(req_after_c2, req_after_c1);
+
+        let f1 = std::fs::File::open(&cached_path).unwrap();
+        let ptr1 = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                4096,
+                libc::PROT_READ,
+                libc::MAP_SHARED,
+                f1.as_raw_fd(),
+                0,
+            )
+        };
+        assert_ne!(ptr1, libc::MAP_FAILED);
+        let mapped1 = unsafe { std::slice::from_raw_parts(ptr1 as *const u8, 4096) };
+        assert_eq!(mapped1, &v1_bytes[..]);
+
+        let fs = cluster.connect().await;
+        meta.overwrite(ino, 8192);
+        worker.hold(ino, 2, &v2_bytes);
+        fs.refresh(ino, 1).await.unwrap();
+
+        let mut f2 = std::fs::File::open(&cached_path).unwrap();
+        let mut buf2 = Vec::new();
+        f2.read_to_end(&mut buf2).unwrap();
+        assert_eq!(buf2, v2_bytes);
+        assert_eq!(mapped1, &v1_bytes[..]);
+
+        unsafe {
+            libc::munmap(ptr1, 4096);
+        }
+        drop(f1);
+        drop(f2);
+        let _ = cached_stop_tx.send(());
+        let _ = cached_task.await;
     }
 }
