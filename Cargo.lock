@@ -1953,6 +1953,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "bincode",
+ "crc32fast",
  "futures",
  "open-common",
  "open-consensus",
