@@ -787,3 +787,228 @@ async fn lazy_readdir_lists_direct_children_without_scanning_descendants() {
     h.shutdown().await.unwrap();
     server.abort();
 }
+
+#[tokio::test]
+async fn streaming_snapshot_descriptor_size_and_crash_consistency() {
+    use open_consensus::{
+        Config, CrashPoint, Faults,
+        openraft::{
+            BasicNode, CommittedLeaderId, Entry, EntryPayload, LogId, Membership,
+            RaftSnapshotBuilder, storage::RaftStateMachine,
+        },
+    };
+    use std::collections::BTreeSet;
+
+    let entry = |idx, mount, path: &str| Entry::<Config> {
+        log_id: LogId::new(CommittedLeaderId::new(1, 1), idx),
+        payload: EntryPayload::Normal(
+            backend::encode(&tree::Command::Import(tree::ImportEntry {
+                mount,
+                rev: 1,
+                name: "ds".into(),
+                block: 65536,
+                path: path.into(),
+                expected: 0,
+                object: Some(tree::Object {
+                    etag: format!("e-{idx}"),
+                    size: idx * 10,
+                    mtime: 1000,
+                }),
+            }))
+            .unwrap(),
+        ),
+    };
+
+    for kind in [MetaBackend::Memory, MetaBackend::RocksDb] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = backend::Store::open(kind, dir.path()).unwrap();
+        let mut nodes = std::collections::BTreeMap::new();
+        nodes.insert(1, BasicNode::new("127.0.0.1:9101"));
+        store
+            .apply([
+                Entry::<Config> {
+                    log_id: LogId::new(CommittedLeaderId::new(1, 1), 1),
+                    payload: EntryPayload::Membership(Membership::new(
+                        vec![BTreeSet::from([1u64])],
+                        nodes,
+                    )),
+                },
+                entry(2, 1, "initial/file"),
+            ])
+            .await
+            .unwrap();
+        let snap1 = store.build_snapshot().await.unwrap();
+        let raw_desc1 = store.backend.get(b"@snapshot").unwrap().unwrap();
+        assert!(raw_desc1.len() < 512);
+
+        let mut batch_entries = Vec::new();
+        for i in 0..1200 {
+            batch_entries.push(tree::ImportEntry {
+                mount: 1,
+                rev: 1,
+                name: "ds".into(),
+                block: 65536,
+                path: format!("bulk/f-{i:04}"),
+                expected: 0,
+                object: Some(tree::Object {
+                    etag: format!("etag-{i}"),
+                    size: i as u64,
+                    mtime: 2000,
+                }),
+            });
+        }
+        store
+            .apply([Entry::<Config> {
+                log_id: LogId::new(CommittedLeaderId::new(1, 1), 3),
+                payload: EntryPayload::Normal(
+                    backend::encode(&tree::Command::ImportBatch(batch_entries)).unwrap(),
+                ),
+            }])
+            .await
+            .unwrap();
+
+        let written_before_snap = store.backend.written_bytes();
+        let snap2 = store.build_snapshot().await.unwrap();
+        let written_for_snap = store.backend.written_bytes() - written_before_snap;
+        let raw_desc2 = store.backend.get(b"@snapshot").unwrap().unwrap();
+        assert_eq!(raw_desc1.len(), raw_desc2.len());
+        if kind == MetaBackend::RocksDb {
+            assert!(written_for_snap < 512);
+        }
+
+        for point in [
+            CrashPoint::BeforeRename,
+            CrashPoint::AfterRename,
+            CrashPoint::BeforeDirSync,
+            CrashPoint::AfterDirSync,
+            CrashPoint::BeforePurge,
+            CrashPoint::AfterPurge,
+        ] {
+            let crash_dir = tempfile::tempdir().unwrap();
+            let mut s = backend::Store::open(kind, crash_dir.path()).unwrap();
+            s.apply([entry(1, 1, "v1/a")]).await.unwrap();
+            let old_snap = s.build_snapshot().await.unwrap();
+            s.apply([entry(2, 1, "v2/b")]).await.unwrap();
+            s.faults = Faults::at(point);
+            assert!(s.build_snapshot().await.is_err());
+            drop(s);
+
+            let mut reopened = backend::Store::open(kind, crash_dir.path()).unwrap();
+            let current = reopened.get_current_snapshot().await.unwrap().unwrap();
+            let expected_idx = if point == CrashPoint::AfterPurge {
+                2
+            } else {
+                1
+            };
+            assert_eq!(
+                current.meta.last_log_id.map(|id| id.index),
+                Some(expected_idx),
+                "build_snapshot {kind:?} {point:?}"
+            );
+            drop(reopened);
+
+            let mut faulty_install =
+                backend::Store::open_with_faults(kind, crash_dir.path(), Faults::at(point))
+                    .unwrap();
+            let snap_to_install = if expected_idx == 1 {
+                store.get_current_snapshot().await.unwrap().unwrap()
+            } else {
+                old_snap
+            };
+            let target_idx = snap_to_install.meta.last_log_id.unwrap().index;
+            assert!(
+                faulty_install
+                    .install_snapshot(&snap_to_install.meta, snap_to_install.snapshot)
+                    .await
+                    .is_err()
+            );
+            drop(faulty_install);
+
+            let mut reopened_after_install = backend::Store::open(kind, crash_dir.path()).unwrap();
+            let recovered_snap = reopened_after_install
+                .get_current_snapshot()
+                .await
+                .unwrap()
+                .unwrap();
+            let expected_after_install = if point == CrashPoint::AfterPurge {
+                target_idx
+            } else {
+                expected_idx
+            };
+            assert_eq!(
+                recovered_snap.meta.last_log_id.map(|id| id.index),
+                Some(expected_after_install),
+                "install_snapshot {kind:?} {point:?}"
+            );
+            let expected_applied = if point == CrashPoint::AfterPurge {
+                target_idx
+            } else if kind == MetaBackend::RocksDb {
+                2
+            } else {
+                expected_idx
+            };
+            assert_eq!(
+                reopened_after_install
+                    .applied_state()
+                    .await
+                    .unwrap()
+                    .0
+                    .map(|id| id.index),
+                Some(expected_applied),
+                "applied_state {kind:?} {point:?}"
+            );
+        }
+
+        let follower_dir = tempfile::tempdir().unwrap();
+        let mut follower = backend::Store::open(kind, follower_dir.path()).unwrap();
+        follower
+            .install_snapshot(&snap2.meta, snap2.snapshot)
+            .await
+            .unwrap();
+        drop(follower);
+        let mut follower = backend::Store::open(kind, follower_dir.path()).unwrap();
+        assert_eq!(
+            store.applied_state().await.unwrap(),
+            follower.applied_state().await.unwrap()
+        );
+        assert_eq!(
+            store.backend.scan(b"d", b"", usize::MAX).unwrap(),
+            follower.backend.scan(b"d", b"", usize::MAX).unwrap()
+        );
+
+        if kind == MetaBackend::RocksDb {
+            let desc: backend::SnapshotDescriptor =
+                backend::fetch(follower.backend.as_ref(), b"@snapshot")
+                    .unwrap()
+                    .unwrap();
+            let first_batch: Vec<Vec<u8>> = follower
+                .backend
+                .scan(b"d", b"", backend::SNAPSHOT_BATCH_SIZE)
+                .unwrap()
+                .into_keys()
+                .collect();
+            follower
+                .backend
+                .apply_batch(
+                    backend::Records::from([(
+                        b"@installing".to_vec(),
+                        backend::encode(&desc).unwrap(),
+                    )]),
+                    first_batch,
+                )
+                .unwrap();
+            drop(follower);
+            let mut repaired = backend::Store::open(kind, follower_dir.path()).unwrap();
+            assert!(repaired.backend.get(b"@installing").unwrap().is_none());
+            assert_eq!(
+                store.applied_state().await.unwrap(),
+                repaired.applied_state().await.unwrap()
+            );
+            assert_eq!(
+                store.backend.scan(b"d", b"", usize::MAX).unwrap(),
+                repaired.backend.scan(b"d", b"", usize::MAX).unwrap()
+            );
+        }
+        drop(snap1);
+    }
+}

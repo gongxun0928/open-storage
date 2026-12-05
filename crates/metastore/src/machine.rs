@@ -3,17 +3,25 @@ use crate::{
     tree::{Command, apply},
 };
 use open_consensus::{
-    Config,
+    Config, CrashPoint, SnapshotFile,
     openraft::{
         self, BasicNode, Entry, EntryPayload, LogId, RaftSnapshotBuilder, Snapshot, SnapshotMeta,
         StorageError, StoredMembership, storage::RaftStateMachine,
     },
 };
-use std::io::{self, Cursor};
+use std::{
+    io::{self, SeekFrom},
+    sync::atomic::{AtomicU64, Ordering},
+};
+use tokio::io::{AsyncSeekExt, AsyncWriteExt};
+
 type Id = LogId<u64>;
 type Members = StoredMembership<u64, BasicNode>;
 type Meta = SnapshotMeta<u64, BasicNode>;
 type Err = StorageError<u64>;
+
+static RECEIVE_SEQ: AtomicU64 = AtomicU64::new(1);
+
 fn err(e: io::Error) -> Err {
     openraft::StorageIOError::new(
         openraft::ErrorSubject::StateMachine,
@@ -28,39 +36,60 @@ fn position(db: &dyn ReadView) -> io::Result<(Option<Id>, Members)> {
         fetch(db, b"members")?.unwrap_or_default(),
     ))
 }
-fn snap(meta: Meta, data: Vec<u8>) -> Snapshot<Config> {
-    Snapshot {
+fn open_snapshot(meta: Meta, path: &std::path::Path) -> io::Result<Snapshot<Config>> {
+    let file = std::fs::File::open(path)?;
+    Ok(Snapshot {
         meta,
-        snapshot: Box::new(Cursor::new(data)),
-    }
+        snapshot: Box::new(SnapshotFile::from_std_file(file)),
+    })
 }
 impl RaftSnapshotBuilder<Config> for Store {
     async fn build_snapshot(&mut self) -> Result<Snapshot<Config>, Err> {
         let _snapshot = self.snapshot.lock();
         let db = &self.backend;
-        let ((last_log_id, last_membership), rows) = {
+
+        let (meta, file_name, total_len, checksum) = {
             let view = db.view();
-            (
-                position(view.as_ref()).map_err(err)?,
-                view.scan(b"d", b"", usize::MAX).map_err(err)?,
-            )
-        };
-        let meta = Meta {
-            last_log_id,
-            last_membership,
-            snapshot_id: format!("{last_log_id:?}"),
+            let (last_log_id, last_membership) = position(view.as_ref()).map_err(err)?;
+            let meta = Meta {
+                last_log_id,
+                last_membership,
+                snapshot_id: format!("{last_log_id:?}"),
+            };
+            let file_name =
+                next_snapshot_file_name(&self.snapshot_dir, last_log_id).map_err(err)?;
+            let final_path = self.snapshot_dir.join(&file_name);
+            let (tmp_path, total_len, checksum) =
+                write_snapshot_records(&self.snapshot_dir, &file_name, |start| {
+                    view.scan(start, b"", SNAPSHOT_BATCH_SIZE)
+                })
+                .map_err(err)?;
+            self.faults.check(CrashPoint::BeforeRename).map_err(err)?;
+            std::fs::rename(&tmp_path, &final_path).map_err(err)?;
+            self.faults.check(CrashPoint::AfterRename).map_err(err)?;
+            self.faults.check(CrashPoint::BeforeDirSync).map_err(err)?;
+            std::fs::File::open(&self.snapshot_dir)
+                .and_then(|d| d.sync_all())
+                .map_err(err)?;
+            self.faults.check(CrashPoint::AfterDirSync).map_err(err)?;
+            (meta, file_name, total_len, checksum)
         };
 
-        let bytes = encode(&rows).map_err(err)?;
-        db.commit(
-            Records::from([(
-                b"@snapshot".to_vec(),
-                encode(&(&meta, &bytes)).map_err(err)?,
-            )]),
-            false,
+        let desc = SnapshotDescriptor {
+            meta: meta.clone(),
+            file_name: file_name.clone(),
+            file_len: total_len,
+            checksum,
+        };
+        self.faults.check(CrashPoint::BeforePurge).map_err(err)?;
+        db.apply_batch(
+            Records::from([(b"@snapshot".to_vec(), encode(&desc).map_err(err)?)]),
+            Vec::new(),
         )
         .map_err(err)?;
-        Ok(snap(meta, bytes))
+        self.faults.check(CrashPoint::AfterPurge).map_err(err)?;
+        cleanup_unreferenced_snapshots(&self.snapshot_dir, Some(&file_name)).map_err(err)?;
+        open_snapshot(meta, &self.snapshot_dir.join(&file_name)).map_err(err)
     }
 }
 impl RaftStateMachine<Config> for Store {
@@ -104,37 +133,88 @@ impl RaftStateMachine<Config> for Store {
         }
         Ok(out)
     }
-    async fn begin_receiving_snapshot(&mut self) -> Result<Box<Cursor<Vec<u8>>>, Err> {
-        Ok(Box::default())
+    async fn begin_receiving_snapshot(&mut self) -> Result<Box<SnapshotFile>, Err> {
+        let seq = RECEIVE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = self.snapshot_dir.join(format!("receiving-{seq}.tmp"));
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .map_err(err)?;
+        Ok(Box::new(SnapshotFile::from_staged_file(file, path)))
     }
     async fn install_snapshot(
         &mut self,
         meta: &Meta,
-        data: Box<Cursor<Vec<u8>>>,
+        mut data: Box<SnapshotFile>,
     ) -> Result<(), Err> {
-        let bytes = data.into_inner();
-        let mut rows: Records = decode(&bytes).map_err(err)?;
-        let last: Option<Id> = rows
-            .get(b"last".as_slice())
-            .map(|v| decode(v))
-            .transpose()
-            .map_err(err)?;
-        let members: Members = rows
-            .get(b"members".as_slice())
-            .map(|v| decode(v))
-            .transpose()
-            .map_err(err)?
-            .unwrap_or_default();
-        if last != meta.last_log_id || members != meta.last_membership {
+        data.flush().await.map_err(err)?;
+        data.sync_all().await.map_err(err)?;
+
+        let file_name =
+            next_snapshot_file_name(&self.snapshot_dir, meta.last_log_id).map_err(err)?;
+        let final_path = self.snapshot_dir.join(&file_name);
+        let tmp_path = if let Some(staged) = data.take_staged_path() {
+            drop(data);
+            staged
+        } else {
+            data.seek(SeekFrom::Start(0)).await.map_err(err)?;
+            let tmp = final_path.with_extension("tmp");
+            let mut out = tokio::fs::File::create(&tmp).await.map_err(err)?;
+            tokio::io::copy(&mut *data, &mut out).await.map_err(err)?;
+            out.flush().await.map_err(err)?;
+            out.sync_all().await.map_err(err)?;
+            tmp
+        };
+
+        let summary = stream_snapshot_batches(&tmp_path, |_| Ok(())).map_err(err)?;
+        if summary.last != meta.last_log_id || summary.members != meta.last_membership {
+            let _ = std::fs::remove_file(&tmp_path);
             return Err(err(io::Error::other("snapshot position mismatch")));
         }
-        rows.insert(b"@snapshot".to_vec(), encode(&(meta, bytes)).map_err(err)?);
+
         let _install = self.snapshot.lock();
-        self.commit(rows, true).map_err(err)
+        self.faults.check(CrashPoint::BeforeRename).map_err(err)?;
+        std::fs::rename(&tmp_path, &final_path).map_err(err)?;
+        self.faults.check(CrashPoint::AfterRename).map_err(err)?;
+        self.faults.check(CrashPoint::BeforeDirSync).map_err(err)?;
+        std::fs::File::open(&self.snapshot_dir)
+            .and_then(|d| d.sync_all())
+            .map_err(err)?;
+        self.faults.check(CrashPoint::AfterDirSync).map_err(err)?;
+
+        let desc = SnapshotDescriptor {
+            meta: meta.clone(),
+            file_name: file_name.clone(),
+            file_len: summary.file_len,
+            checksum: summary.checksum,
+        };
+        self.faults.check(CrashPoint::BeforePurge).map_err(err)?;
+        self.hot.begin(&Records::new(), true);
+        let apply_res =
+            apply_snapshot_file_to_backend(self.backend.as_ref(), &self.snapshot_dir, &desc);
+        self.hot.end();
+        apply_res.map_err(err)?;
+        self.faults.check(CrashPoint::AfterPurge).map_err(err)?;
+        cleanup_unreferenced_snapshots(&self.snapshot_dir, Some(&file_name)).map_err(err)?;
+        Ok(())
     }
     async fn get_current_snapshot(&mut self) -> Result<Option<Snapshot<Config>>, Err> {
-        Ok(fetch(self.backend.as_ref(), b"@snapshot")
-            .map_err(err)?
-            .map(|(m, b)| snap(m, b)))
+        let Some(desc) =
+            fetch::<SnapshotDescriptor>(self.backend.as_ref(), b"@snapshot").map_err(err)?
+        else {
+            return Ok(None);
+        };
+        let path = self.snapshot_dir.join(&desc.file_name);
+        let file = std::fs::File::open(&path).map_err(err)?;
+        if file.metadata().map_err(err)?.len() != desc.file_len {
+            return Err(err(io::Error::other("snapshot file length mismatch")));
+        }
+        Ok(Some(Snapshot {
+            meta: desc.meta,
+            snapshot: Box::new(SnapshotFile::from_std_file(file)),
+        }))
     }
 }

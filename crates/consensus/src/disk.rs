@@ -26,7 +26,7 @@ impl Faults {
     pub fn at(point: CrashPoint) -> Self {
         Self { point: Some(point) }
     }
-    pub(crate) fn check(&self, _point: CrashPoint) -> io::Result<()> {
+    pub fn check(&self, _point: CrashPoint) -> io::Result<()> {
         #[cfg(any(test, feature = "fault-injection"))]
         if self.point == Some(_point) {
             return Err(io::Error::other(format!("injected crash at {_point:?}")));

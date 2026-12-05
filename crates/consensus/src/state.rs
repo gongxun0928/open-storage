@@ -5,10 +5,11 @@ use openraft::{
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
     fs,
-    io::{self, Cursor},
+    io::{self, SeekFrom},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
 /// A deterministic service state. Encode application-level errors in the response.
 pub trait Application: Serialize + DeserializeOwned + Default + Send + Sync + 'static {
@@ -67,7 +68,7 @@ impl<A: Application> StateStore<A> {
 fn snapshot(meta: Meta, bytes: Vec<u8>) -> Snapshot<Config> {
     Snapshot {
         meta,
-        snapshot: Box::new(Cursor::new(bytes)),
+        snapshot: Box::new(SnapshotFile::from_bytes(bytes)),
     }
 }
 impl<A: Application> RaftSnapshotBuilder<Config> for StateStore<A> {
@@ -117,15 +118,17 @@ impl<A: Application> RaftStateMachine<Config> for StateStore<A> {
             })
             .collect())
     }
-    async fn begin_receiving_snapshot(&mut self) -> Result<Box<Cursor<Vec<u8>>>, StoreError> {
-        Ok(Box::new(Cursor::default()))
+    async fn begin_receiving_snapshot(&mut self) -> Result<Box<SnapshotFile>, StoreError> {
+        Ok(Box::new(SnapshotFile::default()))
     }
     async fn install_snapshot(
         &mut self,
         meta: &Meta,
-        data: Box<Cursor<Vec<u8>>>,
+        mut data: Box<SnapshotFile>,
     ) -> Result<(), StoreError> {
-        let bytes = data.into_inner();
+        data.seek(SeekFrom::Start(0)).await.map_err(storage_err)?;
+        let mut bytes = Vec::new();
+        data.read_to_end(&mut bytes).await.map_err(storage_err)?;
         let state: Applied<A> = bincode::deserialize(&bytes).map_err(storage_err)?;
         if (state.last, &state.membership) != (meta.last_log_id, &meta.last_membership) {
             return Err(storage_err("snapshot metadata mismatch"));
