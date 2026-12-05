@@ -103,6 +103,7 @@ pub async fn fuse(args: FuseArgs) -> anyhow::Result<()> {
         attr_ttl_ms,
         entry_ttl_ms,
         allow_other,
+        cached_read,
     } = args;
     // What is left out is what the mount makes of it.
     let mut config = open_fuse::FuseMountConfig::new(mountpoint, client_config(&cluster.master));
@@ -113,6 +114,7 @@ pub async fn fuse(args: FuseArgs) -> anyhow::Result<()> {
         config.entry_ttl_ms = ms;
     }
     config.allow_other = allow_other;
+    config.cached_read = cached_read;
     open_fuse::serve(config, first_ctrl_c()).await?;
     Ok(())
 }

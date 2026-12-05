@@ -620,6 +620,10 @@ impl MockMetaStore {
         self.0.lock().delay = Some(delay);
     }
 
+    pub fn set_page_size(&self, page_size: u32) {
+        self.0.lock().page_size = page_size.max(1);
+    }
+
     /// Makes every call go unanswered from now on.
     pub fn set_down(&self) {
         self.0.lock().down = true;
@@ -865,6 +869,7 @@ impl MetaService for ShardServer {
                     inode_id: *child,
                     name: attr.name.clone(),
                     kind: attr.kind,
+                    attr: request.include_attrs.then(|| attr.clone()),
                 }
             })
             .collect();

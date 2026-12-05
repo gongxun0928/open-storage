@@ -19,7 +19,8 @@ use parking_lot::RwLock;
 use tonic::transport::Channel;
 
 use crate::{
-    BlockStream, DirEntry, DirPage, ImportStats, InodeAttr, InodeKind, MountInfo,
+    BlockStream, DirEntry, DirPage, DirPlusEntry, DirPlusPage, ImportStats, InodeAttr, InodeKind,
+    MountInfo,
     data::DataPlane,
     master::MasterClient,
     meta::MetaRouter,
@@ -486,6 +487,7 @@ impl CacheFileSystem {
                             dir_id,
                             limit,
                             page_token,
+                            include_attrs: false,
                         })
                         .await
                 })
@@ -497,6 +499,42 @@ impl CacheFileSystem {
                         .entries
                         .into_iter()
                         .map(DirEntry::from_wire)
+                        .collect::<Result<Vec<_>>>()?,
+                    next_page_token: response.next_page_token,
+                })
+            })
+    }
+
+    /// One page of the entries of the directory `dir_id` together with their
+    /// [`InodeAttr`] when the MetaStore includes them in the response.
+    pub async fn read_dir_plus_page(
+        &self,
+        dir_id: InodeId,
+        page_token: &str,
+        limit: u32,
+    ) -> Result<DirPlusPage> {
+        let page_token = page_token.to_owned();
+        self.inner
+            .meta(dir_id, true, move |mut client| {
+                let page_token = page_token.clone();
+                boxed(async move {
+                    client
+                        .read_dir(ReadDirRequest {
+                            dir_id,
+                            limit,
+                            page_token,
+                            include_attrs: true,
+                        })
+                        .await
+                })
+            })
+            .await
+            .and_then(|response| {
+                Ok(DirPlusPage {
+                    entries: response
+                        .entries
+                        .into_iter()
+                        .map(DirPlusEntry::from_wire)
                         .collect::<Result<Vec<_>>>()?,
                     next_page_token: response.next_page_token,
                 })
@@ -623,6 +661,32 @@ impl OpenFile {
             }
             return Ok(data.into());
         }
+    }
+
+    /// Reads up to `len` bytes starting at `offset` strictly from the
+    /// version this handle is pinned to.
+    ///
+    /// When a worker reports [`Error::StaleVersion`], the MetaStore is asked
+    /// to refresh the inode for future opens, while this pinned read fails
+    /// with [`Error::StaleVersion`] instead of switching versions mid-handle.
+    pub async fn read_at_pinned(&self, offset: u64, len: u64) -> Result<Bytes> {
+        let file = &self.attr;
+        let mut data = Vec::with_capacity(len.min(file.size.saturating_sub(offset)) as usize);
+        for span in BlockSpans::new(file.size, file.block_size, offset, len) {
+            match self.fs.inner.read_block(file, span).await {
+                Ok(piece) => data.extend_from_slice(&piece),
+                Err(error @ Error::StaleVersion(_)) => {
+                    let _ = self
+                        .fs
+                        .inner
+                        .refresh(file.inode_id, file.file_version)
+                        .await;
+                    return Err(error);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(data.into())
     }
 
     /// Reads the whole file; see [`OpenFile::read_at`]. Should the file have
