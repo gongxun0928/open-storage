@@ -130,10 +130,50 @@ async fn exercise(backend: MetaBackend) {
         dir_id: parent,
         limit: 1,
         page_token: String::new(),
+        include_attrs: false,
     };
     let first = c.read_dir(page.clone()).await.unwrap().into_inner();
     assert_eq!(first.entries[0].name, "file");
+    assert!(first.entries[0].attr.is_none());
     let id = first.entries[0].inode_id;
+    let root_with_attrs = c
+        .read_dir(ReadDirRequest {
+            dir_id: ROOT_INODE_ID,
+            limit: 1000,
+            page_token: String::new(),
+            include_attrs: true,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(root_with_attrs.entries.len(), 1);
+    assert_eq!(
+        root_with_attrs.entries[0].attr.as_ref().map(|a| (
+            a.name.as_str(),
+            a.mount_id,
+            a.mount_rev
+        )),
+        Some(("models", 7, 3))
+    );
+    let with_attrs = c
+        .read_dir(ReadDirRequest {
+            dir_id: parent,
+            limit: 1000,
+            page_token: String::new(),
+            include_attrs: true,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(with_attrs.entries.len(), 2);
+    assert_eq!(
+        with_attrs.entries[0]
+            .attr
+            .as_ref()
+            .map(|a| (a.inode_id, a.size, a.mount_rev)),
+        Some((id, 3, 3))
+    );
+    assert!(with_attrs.entries[1].attr.is_some());
     page.page_token = first.next_page_token;
     let second = c.read_dir(page).await.unwrap().into_inner();
     assert_eq!(second.entries[0].name, "z");

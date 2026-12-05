@@ -43,6 +43,7 @@ message DirEntry {
   uint64 inode_id = 1;
   string name = 2;
   InodeType kind = 3;
+  InodeAttr attr = 4;
 }
 
 message ReadDirRequest {
@@ -51,6 +52,7 @@ message ReadDirRequest {
   uint32 limit = 2;
   // `next_page_token` of the previous page.
   string page_token = 3;
+  bool include_attrs = 4;
 }
 
 message ReadDirResponse {

@@ -19,7 +19,8 @@ use parking_lot::RwLock;
 use tonic::transport::Channel;
 
 use crate::{
-    BlockStream, DirEntry, DirPage, ImportStats, InodeAttr, InodeKind, MountInfo,
+    BlockStream, DirEntry, DirPage, DirPlusEntry, DirPlusPage, ImportStats, InodeAttr, InodeKind,
+    MountInfo,
     data::DataPlane,
     master::MasterClient,
     meta::MetaRouter,
@@ -486,6 +487,7 @@ impl CacheFileSystem {
                             dir_id,
                             limit,
                             page_token,
+                            include_attrs: false,
                         })
                         .await
                 })
@@ -497,6 +499,42 @@ impl CacheFileSystem {
                         .entries
                         .into_iter()
                         .map(DirEntry::from_wire)
+                        .collect::<Result<Vec<_>>>()?,
+                    next_page_token: response.next_page_token,
+                })
+            })
+    }
+
+    /// One page of the entries of the directory `dir_id` together with their
+    /// [`InodeAttr`] when the MetaStore includes them in the response.
+    pub async fn read_dir_plus_page(
+        &self,
+        dir_id: InodeId,
+        page_token: &str,
+        limit: u32,
+    ) -> Result<DirPlusPage> {
+        let page_token = page_token.to_owned();
+        self.inner
+            .meta(dir_id, true, move |mut client| {
+                let page_token = page_token.clone();
+                boxed(async move {
+                    client
+                        .read_dir(ReadDirRequest {
+                            dir_id,
+                            limit,
+                            page_token,
+                            include_attrs: true,
+                        })
+                        .await
+                })
+            })
+            .await
+            .and_then(|response| {
+                Ok(DirPlusPage {
+                    entries: response
+                        .entries
+                        .into_iter()
+                        .map(DirPlusEntry::from_wire)
                         .collect::<Result<Vec<_>>>()?,
                     next_page_token: response.next_page_token,
                 })

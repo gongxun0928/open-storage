@@ -122,6 +122,38 @@ pub struct DirPage {
     pub next_page_token: String,
 }
 
+/// One entry of a directory listing paired with its optional [`InodeAttr`], as
+/// [`CacheFileSystem::read_dir_plus_page`](crate::CacheFileSystem::read_dir_plus_page)
+/// hands it back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirPlusEntry {
+    pub entry: DirEntry,
+    pub attr: Option<InodeAttr>,
+}
+
+impl DirPlusEntry {
+    pub(crate) fn from_wire(entry: metastore::DirEntry) -> Result<Self> {
+        let attr = entry.attr.map(InodeAttr::from_wire).transpose()?;
+        Ok(Self {
+            entry: DirEntry {
+                inode_id: entry.inode_id,
+                name: entry.name,
+                kind: InodeKind::from_wire(entry.kind)?,
+            },
+            attr,
+        })
+    }
+}
+
+/// One page of a directory's entries with their attributes, as
+/// [`CacheFileSystem::read_dir_plus_page`](crate::CacheFileSystem::read_dir_plus_page)
+/// hands it back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirPlusPage {
+    pub entries: Vec<DirPlusEntry>,
+    pub next_page_token: String,
+}
+
 /// What a job does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum JobKind {
