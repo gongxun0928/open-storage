@@ -388,20 +388,20 @@ async fn metrics_endpoint_reports_what_the_worker_did() {
     );
     assert!(sample(&text, "open_store_worker_cache_allocated_bytes") > 0);
     assert_eq!(
-        sample(&text, "open_store_worker_read_block_duration_ms_count"),
+        sample(&text, "open_store_worker_read_block_seconds_count"),
         1
     );
     assert_eq!(
         sample(
             &text,
-            "open_store_fetch_source_duration_ms_count{source=\"ufs\"}"
+            "open_store_fetch_source_seconds_count{source=\"ufs\"}"
         ),
         1
     );
     assert_eq!(
         sample(
             &text,
-            "open_store_fetch_source_duration_ms_count{source=\"peer\"}"
+            "open_store_fetch_source_seconds_count{source=\"peer\"}"
         ),
         0
     );
