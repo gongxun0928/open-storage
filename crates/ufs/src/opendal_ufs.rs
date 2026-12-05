@@ -135,6 +135,29 @@ impl OpenDalUfs {
             )))
         }
     }
+
+    async fn open_lister(
+        &self,
+        prefix: &str,
+        page_token: Option<&str>,
+        recursive: bool,
+    ) -> Result<opendal::Lister> {
+        let list = self
+            .operator
+            .lister_with(prefix)
+            .recursive(recursive)
+            .limit(LIST_PAGE_SIZE + 1);
+        match page_token {
+            Some(token) if !recursive && token.ends_with('/') => {
+                let after = format!("{token}\u{10ffff}\u{10ffff}\u{10ffff}\u{10ffff}");
+                list.start_after(&after)
+            }
+            Some(token) => list.start_after(token),
+            None => list,
+        }
+        .await
+        .map_err(map_error)
+    }
 }
 
 #[async_trait]
@@ -170,17 +193,7 @@ impl ObjectStore for OpenDalUfs {
     async fn list_prefix(&self, prefix: &str, page_token: Option<&str>) -> Result<ListPage> {
         // The token is the last key of the previous page.
         let start_after = page_token.unwrap_or_default();
-        let list = self
-            .operator
-            .lister_with(prefix)
-            .recursive(true)
-            .limit(LIST_PAGE_SIZE + 1);
-        let mut lister = match page_token {
-            Some(_) => list.start_after(start_after),
-            None => list,
-        }
-        .await
-        .map_err(map_error)?;
+        let mut lister = self.open_lister(prefix, page_token, true).await?;
         let mut entries: Vec<ListEntry> = Vec::with_capacity(LIST_PAGE_SIZE);
         while let Some(entry) = lister.try_next().await.map_err(map_error)? {
             // Backends that cannot seek still start at the beginning of the prefix.
@@ -208,6 +221,83 @@ impl ObjectStore for OpenDalUfs {
         Ok(ListPage {
             entries,
             next_token: None,
+        })
+    }
+
+    async fn list_directory(&self, prefix: &str, page_token: Option<&str>) -> Result<ListPage> {
+        let dir_prefix = if prefix.is_empty() || prefix.ends_with('/') {
+            prefix.to_string()
+        } else {
+            format!("{prefix}/")
+        };
+        let raw_token = page_token.unwrap_or_default();
+        let mut lister = self.open_lister(&dir_prefix, page_token, false).await?;
+        let mut entries = std::collections::BTreeMap::new();
+        let mut saw_file_in_page = false;
+        let mut dirs_past_k = 0usize;
+        while let Some(entry) = lister.try_next().await.map_err(map_error)? {
+            let raw_path = entry.path();
+            if raw_path == "/" || raw_path == dir_prefix {
+                continue;
+            }
+            let meta = entry.metadata();
+            let is_dir = meta.is_dir();
+            if saw_file_in_page && is_dir {
+                if entries.len() > LIST_PAGE_SIZE {
+                    break;
+                }
+                saw_file_in_page = false;
+            }
+            if !is_dir {
+                saw_file_in_page = true;
+            }
+            let path = if is_dir && !raw_path.ends_with('/') {
+                format!("{raw_path}/")
+            } else {
+                raw_path.to_string()
+            };
+            if path.as_str() <= raw_token {
+                continue;
+            }
+            let item = if is_dir {
+                ListEntry {
+                    path: path.clone(),
+                    size: 0,
+                    etag: None,
+                    mtime_ms: None,
+                }
+            } else {
+                ListEntry {
+                    path: path.clone(),
+                    size: meta.content_length(),
+                    etag: meta.etag().map(|etag| etag.trim_matches('"').to_string()),
+                    mtime_ms: meta.last_modified().map(|time| time.timestamp_millis()),
+                }
+            };
+            entries.insert(path.clone(), item);
+            if entries.len() > LIST_PAGE_SIZE {
+                let k_path = entries.keys().nth(LIST_PAGE_SIZE - 1).unwrap();
+                if !is_dir && path.as_str() > k_path.as_str() {
+                    break;
+                }
+                if is_dir && path.as_str() > k_path.as_str() {
+                    dirs_past_k += 1;
+                    if dirs_past_k > LIST_PAGE_SIZE {
+                        break;
+                    }
+                } else {
+                    dirs_past_k = 0;
+                }
+            }
+        }
+        let mut entries: Vec<ListEntry> = entries.into_values().collect();
+        let next_token = (entries.len() > LIST_PAGE_SIZE).then(|| {
+            entries.truncate(LIST_PAGE_SIZE);
+            entries.last().unwrap().path.clone()
+        });
+        Ok(ListPage {
+            entries,
+            next_token,
         })
     }
 
@@ -594,6 +684,7 @@ mod tests {
     ) -> Reply {
         let objects = objects.lock().unwrap();
         let prefix = query.get("prefix").map(String::as_str).unwrap_or("");
+        let delimiter = query.get("delimiter").map(String::as_str).unwrap_or("");
         let after = query
             .get("start-after")
             .or_else(|| query.get("continuation-token"));
@@ -602,30 +693,67 @@ mod tests {
             .and_then(|limit| limit.parse().ok())
             .unwrap_or(1000);
 
-        let mut keys: Vec<&String> = objects
-            .keys()
-            .filter(|key| {
-                key.starts_with(prefix) && after.is_none_or(|after| key.as_str() > after.as_str())
-            })
-            .collect();
-        let truncated = keys.len() > limit;
-        keys.truncate(limit);
+        enum Item<'a> {
+            Object(&'a String),
+            Prefix(String),
+        }
+        impl Item<'_> {
+            fn name(&self) -> &str {
+                match self {
+                    Self::Object(k) => k.as_str(),
+                    Self::Prefix(p) => p.as_str(),
+                }
+            }
+        }
+
+        let mut items: Vec<Item<'_>> = Vec::new();
+        let mut seen_prefixes = std::collections::BTreeSet::new();
+        for key in objects.keys().filter(|key| {
+            key.starts_with(prefix) && after.is_none_or(|after| key.as_str() > after.as_str())
+        }) {
+            if !delimiter.is_empty() && key.as_str() != prefix {
+                let rel = &key[prefix.len()..];
+                if let Some((dir, _)) = rel.split_once(delimiter) {
+                    let cp = format!("{prefix}{dir}{delimiter}");
+                    if seen_prefixes.insert(cp.clone()) {
+                        items.push(Item::Prefix(cp));
+                    }
+                    continue;
+                }
+            }
+            if !delimiter.is_empty() && key.as_str() == prefix {
+                continue;
+            }
+            items.push(Item::Object(key));
+        }
+        items.sort_by(|a, b| a.name().cmp(b.name()));
+        let truncated = items.len() > limit;
+        items.truncate(limit);
 
         let mut body = String::from("<ListBucketResult>");
         body.push_str(&format!("<IsTruncated>{truncated}</IsTruncated>"));
         if truncated {
             body.push_str(&format!(
                 "<NextContinuationToken>{}</NextContinuationToken>",
-                keys.last().unwrap()
+                items.last().unwrap().name()
             ));
         }
-        for key in &keys {
-            body.push_str(&format!(
-                "<Contents><Key>{key}</Key><Size>{}</Size><ETag>{}</ETag>\
-                 <LastModified>2022-10-12T17:50:00.000Z</LastModified></Contents>",
-                objects[*key].len(),
-                quoted_etag(&objects[*key])
-            ));
+        for item in &items {
+            if let Item::Object(key) = item {
+                body.push_str(&format!(
+                    "<Contents><Key>{key}</Key><Size>{}</Size><ETag>{}</ETag>\
+                     <LastModified>2022-10-12T17:50:00.000Z</LastModified></Contents>",
+                    objects[*key].len(),
+                    quoted_etag(&objects[*key])
+                ));
+            }
+        }
+        for item in &items {
+            if let Item::Prefix(cp) = item {
+                body.push_str(&format!(
+                    "<CommonPrefixes><Prefix>{cp}</Prefix></CommonPrefixes>"
+                ));
+            }
         }
         body.push_str("</ListBucketResult>");
         Reply {
@@ -786,5 +914,90 @@ mod tests {
             .filter(|request| request.contains("list-type=2"))
             .count();
         assert_eq!(lists, 7);
+    }
+
+    #[tokio::test]
+    async fn s3_list_directory_uses_delimiter_and_pages_direct_children_only() {
+        let s3 = FakeS3::start().await;
+        s3.put("p/", b"");
+        s3.put("p/a/", b"");
+        for sub in ["a", "b", "c"] {
+            for i in 0..2000 {
+                s3.put(&format!("p/{sub}/{i:05}.bin"), b"x");
+            }
+        }
+        s3.put("p/root.bin", b"root");
+        let store = OpenDalUfs::s3(&s3.config("")).unwrap();
+
+        let page = store.list_directory("p/", None).await.unwrap();
+        assert_eq!(page.next_token, None);
+        let paths: Vec<&str> = page.entries.iter().map(|e| e.path.as_str()).collect();
+        assert_eq!(paths, ["p/a/", "p/b/", "p/c/", "p/root.bin"]);
+        assert_eq!(page.entries[3].size, 4);
+
+        let lists_before = s3
+            .requests()
+            .iter()
+            .filter(|r| r.contains("list-type=2"))
+            .count();
+        assert_eq!(lists_before, 1);
+
+        for i in 0..2500 {
+            if i % 50 == 25 {
+                s3.put(&format!("mix/item-{i:04}"), b"f");
+            } else {
+                s3.put(&format!("mix/item-{i:04}/leaf.bin"), b"d");
+            }
+        }
+        let mut all = Vec::new();
+        let mut token = None;
+        let mut pages = 0;
+        loop {
+            let p = store
+                .list_directory("mix/", token.as_deref())
+                .await
+                .unwrap();
+            pages += 1;
+            all.extend(p.entries.into_iter().map(|e| e.path));
+            token = p.next_token;
+            if token.is_none() {
+                break;
+            }
+        }
+        assert_eq!(pages, 3);
+        assert_eq!(all.len(), 2500);
+        assert!(all.windows(2).all(|w| w[0] < w[1]));
+
+        let memory = OpenDalUfs::memory().unwrap();
+        for i in 0..1500 {
+            if i % 40 == 10 {
+                memory
+                    .operator
+                    .write(&format!("m/item-{i:04}"), b"f".as_slice())
+                    .await
+                    .unwrap();
+            } else {
+                memory
+                    .operator
+                    .write(&format!("m/item-{i:04}/leaf"), b"d".as_slice())
+                    .await
+                    .unwrap();
+            }
+        }
+        let mut mem_all = Vec::new();
+        let mut mem_token = None;
+        loop {
+            let p = memory
+                .list_directory("m/", mem_token.as_deref())
+                .await
+                .unwrap();
+            mem_all.extend(p.entries.into_iter().map(|e| e.path));
+            mem_token = p.next_token;
+            if mem_token.is_none() {
+                break;
+            }
+        }
+        assert_eq!(mem_all.len(), 1500);
+        assert!(mem_all.windows(2).all(|w| w[0] < w[1]));
     }
 }

@@ -300,6 +300,10 @@ impl ObjectStore for CountedUfs {
         self.lists.fetch_add(1, Relaxed);
         self.inner.list_prefix(path, token).await
     }
+    async fn list_directory(&self, path: &str, token: Option<&str>) -> Result<ListPage> {
+        self.lists.fetch_add(1, Relaxed);
+        self.inner.list_directory(path, token).await
+    }
     async fn range_read(
         &self,
         path: &str,
@@ -690,4 +694,96 @@ fn rocks_read_view_survives_concurrent_commit() {
     });
     assert!(view.get(b"key").unwrap().is_none());
     assert_eq!(store.backend.get(b"key").unwrap(), Some(vec![1]));
+}
+
+#[tokio::test]
+async fn lazy_readdir_lists_direct_children_without_scanning_descendants() {
+    let dir = tempfile::tempdir().unwrap();
+    let (master_addr, server) = registry().await;
+    let mut cfg = MetaStoreConfig {
+        data_dir: dir.path().into(),
+        listen_addr: "127.0.0.1:0".parse().unwrap(),
+        backend: MetaBackend::Memory,
+        master_addr,
+        ..Default::default()
+    };
+    cfg.raft.peers.insert(1, cfg.listen_addr);
+    let u = Arc::new(CountedUfs::default());
+    u.inner.put("p/", b"");
+    u.inner.put("p/a/", b"");
+    for sub in ["a", "b", "c"] {
+        for i in 0..1_000 {
+            u.inner.put(&format!("p/{sub}/{i:05}.bin"), b"x");
+        }
+    }
+    u.inner.put("p/root.bin", b"root");
+    let factory: UfsFactory = {
+        let u = u.clone();
+        Arc::new(move |_| Ok(u.clone()))
+    };
+    let ttl = Duration::from_millis(200);
+    let h = start_with_options(
+        cfg,
+        factory,
+        ReadOptions {
+            negative_ttl: ttl,
+            listing_ttl: ttl,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let mut c = MetaServiceClient::connect(format!("http://{}", h.addr()))
+        .await
+        .unwrap();
+    let root = c
+        .lookup(lookup(ROOT_INODE_ID, "models"))
+        .await
+        .unwrap()
+        .into_inner()
+        .inode_id;
+    let p_ino = c
+        .lookup(lookup(root, "p"))
+        .await
+        .unwrap()
+        .into_inner()
+        .inode_id;
+
+    let lists_before = u.lists.load(Relaxed);
+    let res = c.read_dir(listing(p_ino)).await.unwrap().into_inner();
+    let lists_1k = u.lists.load(Relaxed) - lists_before;
+    assert_eq!(lists_1k, 1);
+    assert_eq!(
+        res.entries
+            .iter()
+            .map(|e| e.name.as_str())
+            .collect::<Vec<_>>(),
+        ["a", "b", "c", "root.bin"]
+    );
+
+    let lists_cached = u.lists.load(Relaxed);
+    let _ = c.read_dir(listing(p_ino)).await.unwrap();
+    assert_eq!(u.lists.load(Relaxed), lists_cached);
+
+    for sub in ["a", "b", "c"] {
+        for i in 1_000..10_000 {
+            u.inner.put(&format!("p/{sub}/{i:05}.bin"), b"x");
+        }
+    }
+    tokio::time::sleep(ttl + Duration::from_millis(50)).await;
+    let lists_before_10k = u.lists.load(Relaxed);
+    let res2 = c.read_dir(listing(p_ino)).await.unwrap().into_inner();
+    let lists_10k = u.lists.load(Relaxed) - lists_before_10k;
+    assert_eq!(lists_10k, 1);
+    assert_eq!(lists_10k, lists_1k);
+    assert_eq!(
+        res2.entries
+            .iter()
+            .map(|e| e.name.as_str())
+            .collect::<Vec<_>>(),
+        ["a", "b", "c", "root.bin"]
+    );
+
+    h.shutdown().await.unwrap();
+    server.abort();
 }

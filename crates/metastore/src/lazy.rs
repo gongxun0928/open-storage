@@ -118,7 +118,7 @@ impl Service {
                     Ok(meta) => Some(meta.into()),
                     Err(Error::NotFound(_)) => {
                         let page = u
-                            .list_prefix(&format!("{path}/"), None)
+                            .list_directory(&format!("{path}/"), None)
                             .await
                             .map_err(status)?;
                         if page.entries.is_empty() {
@@ -180,7 +180,7 @@ impl Service {
         let mut previous = String::new();
         loop {
             let page = u
-                .list_prefix(&prefix, token.as_deref())
+                .list_directory(&prefix, token.as_deref())
                 .await
                 .map_err(status)?;
             for entry in page.entries {
