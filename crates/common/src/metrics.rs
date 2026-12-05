@@ -1,10 +1,105 @@
-//! The metrics of the cache data path: counters and gauges that any thread
-//! updates without a lock, exported in the Prometheus text format.
+//! The metrics of the cache data path: counters, gauges and histograms that any
+//! thread updates without a lock, exported via `prometheus-client` in the
+//! standard Prometheus text format (`text/plain; version=0.0.4`).
 
 use std::{
-    fmt::Write,
     sync::atomic::{AtomicU64, Ordering},
+    time::Duration,
 };
+
+use prometheus_client::{
+    collector::Collector,
+    encoding::{
+        DescriptorEncoder, EncodeLabelSet, EncodeLabelValue, EncodeMetric, MetricEncoder,
+        NoLabelSet,
+    },
+    metrics::{MetricType, counter::ConstCounter, exemplar::Exemplar, gauge::ConstGauge},
+    registry::Registry,
+};
+
+pub const HISTOGRAM_BOUNDS_SECS: [f64; 10] = [
+    0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 5.0,
+];
+const HISTOGRAM_BOUNDS_MS: [u64; 10] = [1, 5, 10, 25, 50, 100, 250, 500, 1000, 5000];
+
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, EncodeLabelValue)]
+#[allow(non_camel_case_types)]
+enum FetchSourceLabel {
+    peer,
+    ufs,
+}
+
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, EncodeLabelValue)]
+#[allow(non_camel_case_types)]
+enum FetchPriorityLabel {
+    p0,
+    p1,
+    p2,
+}
+
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+struct SourceLabels {
+    source: FetchSourceLabel,
+}
+
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+struct SourcePriorityLabels {
+    source: FetchSourceLabel,
+    priority: FetchPriorityLabel,
+}
+
+/// Lock-free fixed-bucket latency histogram backed by atomics and encoded via
+/// [`prometheus_client`]'s [`MetricEncoder::encode_histogram`].
+#[derive(Debug, Default)]
+pub struct Histogram {
+    pub buckets: [AtomicU64; 11],
+    pub sum_us: AtomicU64,
+}
+
+impl Clone for Histogram {
+    fn clone(&self) -> Self {
+        Self {
+            buckets: std::array::from_fn(|i| AtomicU64::new(self.buckets[i].load(Ordering::Relaxed))),
+            sum_us: AtomicU64::new(self.sum_us.load(Ordering::Relaxed)),
+        }
+    }
+}
+
+impl Histogram {
+    pub fn observe(&self, elapsed: Duration) {
+        let us = u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX);
+        let idx = HISTOGRAM_BOUNDS_MS.partition_point(|&bound| bound < us / 1_000);
+        self.buckets[idx].fetch_add(1, Ordering::Relaxed);
+        self.sum_us.fetch_add(us, Ordering::Relaxed);
+    }
+
+    pub fn add(&self, other: &Self) {
+        for (mine, theirs) in self.buckets.iter().zip(&other.buckets) {
+            mine.fetch_add(theirs.load(Ordering::Relaxed), Ordering::Relaxed);
+        }
+        self.sum_us
+            .fetch_add(other.sum_us.load(Ordering::Relaxed), Ordering::Relaxed);
+    }
+
+    pub fn count(&self) -> u64 {
+        self.buckets.iter().map(|b| b.load(Ordering::Relaxed)).sum()
+    }
+
+    fn encode_into(&self, mut encoder: MetricEncoder<'_>) -> std::fmt::Result {
+        let mut pairs = [(0.0, 0u64); 11];
+        let mut count = 0u64;
+        for (i, &bound) in HISTOGRAM_BOUNDS_SECS.iter().enumerate() {
+            let c = self.buckets[i].load(Ordering::Relaxed);
+            count += c;
+            pairs[i] = (bound, c);
+        }
+        let inf = self.buckets[10].load(Ordering::Relaxed);
+        count += inf;
+        pairs[10] = (f64::INFINITY, inf);
+        let sum = self.sum_us.load(Ordering::Relaxed) as f64 / 1_000_000.0;
+        encoder.encode_histogram::<NoLabelSet>(sum, count, &pairs, None)
+    }
+}
 
 /// Counters and gauges of the cache data path.
 ///
@@ -45,6 +140,12 @@ pub struct Metrics {
     pub cache_capacity_bytes: AtomicU64,
     /// Bytes allocated on healthy cache disks.
     pub cache_allocated_bytes: AtomicU64,
+    /// End-to-end latency of worker `ReadBlock` requests.
+    pub read_block_latency: Histogram,
+    /// Latency of fetching a block from a peer worker.
+    pub peer_fetch_latency: Histogram,
+    /// Latency of fetching a block from UFS.
+    pub ufs_fetch_latency: Histogram,
 }
 
 impl Metrics {
@@ -81,128 +182,173 @@ impl Metrics {
         ] {
             mine.fetch_add(theirs.load(Ordering::Relaxed), Ordering::Relaxed);
         }
+        self.read_block_latency.add(&other.read_block_latency);
+        self.peer_fetch_latency.add(&other.peer_fetch_latency);
+        self.ufs_fetch_latency.add(&other.ufs_fetch_latency);
     }
 
-    /// The metrics in the Prometheus text format (`text/plain; version=0.0.4`).
+    /// The metrics in the Prometheus text format (`text/plain; version=0.0.4`),
+    /// encoded via [`prometheus_client::encoding::prometheus_text::encode`].
     pub fn render_prometheus(&self) -> String {
-        let value = |field: &AtomicU64| field.load(Ordering::Relaxed);
-        let mut out = String::new();
-        family(
-            &mut out,
-            "open_store_cache_hits_total",
-            "Blocks a read found in the local disk cache.",
-            "counter",
-            &[("", value(&self.cache_hits))],
-        );
-        family(
-            &mut out,
-            "open_store_cache_misses_total",
-            "Blocks fetched from a peer or from UFS because they were not cached: one per fetch, however many readers shared it.",
-            "counter",
-            &[("", value(&self.cache_misses))],
-        );
-        family(
-            &mut out,
-            "open_store_fetch_bytes_total",
-            "Bytes of the fetched blocks, by where they came from.",
-            "counter",
-            &[
-                ("{source=\"peer\"}", value(&self.peer_fetch_bytes)),
-                ("{source=\"ufs\"}", value(&self.ufs_fetch_bytes)),
-            ],
-        );
-        family(
-            &mut out,
-            "open_store_fetch_priority_bytes_total",
-            "Bytes of the fetched blocks, by source and priority.",
-            "counter",
-            &[
-                (
-                    "{source=\"peer\",priority=\"p0\"}",
-                    value(&self.peer_priority_bytes[0]),
-                ),
-                (
-                    "{source=\"peer\",priority=\"p1\"}",
-                    value(&self.peer_priority_bytes[1]),
-                ),
-                (
-                    "{source=\"peer\",priority=\"p2\"}",
-                    value(&self.peer_priority_bytes[2]),
-                ),
-                (
-                    "{source=\"ufs\",priority=\"p0\"}",
-                    value(&self.ufs_priority_bytes[0]),
-                ),
-                (
-                    "{source=\"ufs\",priority=\"p1\"}",
-                    value(&self.ufs_priority_bytes[1]),
-                ),
-                (
-                    "{source=\"ufs\",priority=\"p2\"}",
-                    value(&self.ufs_priority_bytes[2]),
-                ),
-            ],
-        );
-        family(
-            &mut out,
-            "open_store_singleflight_dedup_total",
-            "Reads that joined a fetch another read had started.",
-            "counter",
-            &[("", value(&self.singleflight_dedup))],
-        );
-        family(
-            &mut out,
-            "open_store_cache_write_failed_total",
-            "Fetched blocks that could not be written to the disk cache.",
-            "counter",
-            &[("", value(&self.cache_write_failed))],
-        );
-        family(
-            &mut out,
-            "open_store_stale_version_total",
-            "Reads refused because the object changed since its version was recorded.",
-            "counter",
-            &[("", value(&self.stale_version))],
-        );
-        family(
-            &mut out,
-            "open_store_worker_healthy_disks",
-            "Cache disks serving blocks.",
-            "gauge",
-            &[("", value(&self.healthy_disks))],
-        );
-        family(
-            &mut out,
-            "open_store_worker_unhealthy_disks",
-            "Cache disks that serve no blocks: offline, or never opened.",
-            "gauge",
-            &[("", value(&self.unhealthy_disks))],
-        );
-        family(
-            &mut out,
-            "open_store_worker_cache_capacity_bytes",
-            "Configured capacity in bytes of healthy cache disks.",
-            "gauge",
-            &[("", value(&self.cache_capacity_bytes))],
-        );
-        family(
-            &mut out,
-            "open_store_worker_cache_allocated_bytes",
-            "Bytes allocated on healthy cache disks.",
-            "gauge",
-            &[("", value(&self.cache_allocated_bytes))],
-        );
-        out
-    }
-}
+        #[derive(Debug)]
+        struct Snapshot(Metrics);
 
-/// Writes a metric family: what it says, its type, then a sample per series.
-/// `labels` is the brace-enclosed label set of a series, empty for none.
-fn family(out: &mut String, name: &str, help: &str, kind: &str, series: &[(&str, u64)]) {
-    let _ = writeln!(out, "# HELP {name} {help}");
-    let _ = writeln!(out, "# TYPE {name} {kind}");
-    for (labels, value) in series {
-        let _ = writeln!(out, "{name}{labels} {value}");
+        impl Collector for Snapshot {
+            fn encode(&self, mut encoder: DescriptorEncoder<'_>) -> std::fmt::Result {
+                let m = &self.0;
+                let value = |field: &AtomicU64| field.load(Ordering::Relaxed);
+                let counter = |enc: &mut DescriptorEncoder<'_>, name, help, v| {
+                    ConstCounter::new(v).encode(enc.encode_descriptor(
+                        name,
+                        help,
+                        None,
+                        MetricType::Counter,
+                    )?)
+                };
+                let gauge = |enc: &mut DescriptorEncoder<'_>, name, help, v: u64| {
+                    ConstGauge::new(v as i64).encode(enc.encode_descriptor(
+                        name,
+                        help,
+                        None,
+                        MetricType::Gauge,
+                    )?)
+                };
+
+                counter(
+                    &mut encoder,
+                    "open_store_cache_hits",
+                    "Blocks a read found in the local disk cache.",
+                    value(&m.cache_hits),
+                )?;
+                counter(
+                    &mut encoder,
+                    "open_store_cache_misses",
+                    "Blocks fetched from a peer or from UFS because they were not cached: one per fetch, however many readers shared it.",
+                    value(&m.cache_misses),
+                )?;
+
+                {
+                    let mut fam = encoder.encode_descriptor(
+                        "open_store_fetch_bytes",
+                        "Bytes of the fetched blocks, by where they came from.",
+                        None,
+                        MetricType::Counter,
+                    )?;
+                    for (source, v) in [
+                        (FetchSourceLabel::peer, value(&m.peer_fetch_bytes)),
+                        (FetchSourceLabel::ufs, value(&m.ufs_fetch_bytes)),
+                    ] {
+                        fam.encode_family(&SourceLabels { source })?
+                            .encode_counter::<NoLabelSet, _, f64>(
+                                &v,
+                                None::<&Exemplar<NoLabelSet, f64>>,
+                            )?;
+                    }
+                }
+
+                {
+                    let mut fam = encoder.encode_descriptor(
+                        "open_store_fetch_priority_bytes",
+                        "Bytes of the fetched blocks, by source and priority.",
+                        None,
+                        MetricType::Counter,
+                    )?;
+                    let priorities = [
+                        FetchPriorityLabel::p0,
+                        FetchPriorityLabel::p1,
+                        FetchPriorityLabel::p2,
+                    ];
+                    for (source, arr) in [
+                        (FetchSourceLabel::peer, &m.peer_priority_bytes),
+                        (FetchSourceLabel::ufs, &m.ufs_priority_bytes),
+                    ] {
+                        for (priority, cell) in priorities.into_iter().zip(arr) {
+                            let v = value(cell);
+                            fam.encode_family(&SourcePriorityLabels { source, priority })?
+                                .encode_counter::<NoLabelSet, _, f64>(
+                                    &v,
+                                    None::<&Exemplar<NoLabelSet, f64>>,
+                                )?;
+                        }
+                    }
+                }
+
+                counter(
+                    &mut encoder,
+                    "open_store_singleflight_dedup",
+                    "Reads that joined a fetch another read had started.",
+                    value(&m.singleflight_dedup),
+                )?;
+                counter(
+                    &mut encoder,
+                    "open_store_cache_write_failed",
+                    "Fetched blocks that could not be written to the disk cache.",
+                    value(&m.cache_write_failed),
+                )?;
+                counter(
+                    &mut encoder,
+                    "open_store_stale_version",
+                    "Reads refused because the object changed since its version was recorded.",
+                    value(&m.stale_version),
+                )?;
+                gauge(
+                    &mut encoder,
+                    "open_store_worker_healthy_disks",
+                    "Cache disks serving blocks.",
+                    value(&m.healthy_disks),
+                )?;
+                gauge(
+                    &mut encoder,
+                    "open_store_worker_unhealthy_disks",
+                    "Cache disks that serve no blocks: offline, or never opened.",
+                    value(&m.unhealthy_disks),
+                )?;
+                gauge(
+                    &mut encoder,
+                    "open_store_worker_cache_capacity_bytes",
+                    "Configured capacity in bytes of healthy cache disks.",
+                    value(&m.cache_capacity_bytes),
+                )?;
+                gauge(
+                    &mut encoder,
+                    "open_store_worker_cache_allocated_bytes",
+                    "Bytes allocated on healthy cache disks.",
+                    value(&m.cache_allocated_bytes),
+                )?;
+
+                m.read_block_latency.encode_into(encoder.encode_descriptor(
+                    "open_store_worker_read_block_seconds",
+                    "End-to-end duration of worker ReadBlock requests in seconds.",
+                    None,
+                    MetricType::Histogram,
+                )?)?;
+
+                {
+                    let mut fam = encoder.encode_descriptor(
+                        "open_store_fetch_source_seconds",
+                        "Duration of block fetches by source in seconds.",
+                        None,
+                        MetricType::Histogram,
+                    )?;
+                    for (source, hist) in [
+                        (FetchSourceLabel::peer, &m.peer_fetch_latency),
+                        (FetchSourceLabel::ufs, &m.ufs_fetch_latency),
+                    ] {
+                        hist.encode_into(fam.encode_family(&SourceLabels { source })?)?;
+                    }
+                }
+                Ok(())
+            }
+        }
+
+        let mut out = String::new();
+        let snapshot = Metrics::default();
+        snapshot.add(self);
+        let mut registry = Registry::default();
+        registry.register_collector(Box::new(Snapshot(snapshot)));
+        prometheus_client::encoding::prometheus_text::encode(&mut out, &registry)
+            .expect("prometheus text encoding into String cannot fail");
+        out
     }
 }
 
@@ -212,7 +358,7 @@ mod tests {
     use std::collections::BTreeMap;
 
     fn filled() -> Metrics {
-        Metrics {
+        let m = Metrics {
             cache_hits: 7.into(),
             cache_misses: 3.into(),
             peer_fetch_bytes: 11.into(),
@@ -226,7 +372,12 @@ mod tests {
             unhealthy_disks: 1.into(),
             cache_capacity_bytes: 1024.into(),
             cache_allocated_bytes: 256.into(),
-        }
+            ..Default::default()
+        };
+        m.read_block_latency.observe(Duration::from_millis(7));
+        m.peer_fetch_latency.observe(Duration::from_millis(2));
+        m.ufs_fetch_latency.observe(Duration::from_millis(40));
+        m
     }
 
     #[test]
@@ -265,7 +416,7 @@ mod tests {
         help: &'a str,
         kind: &'a str,
         /// `(labels, value)` per series.
-        samples: Vec<(&'a str, u64)>,
+        samples: Vec<(&'a str, f64)>,
     }
 
     /// The metric families of `text`, checked as the exposition format has
@@ -284,6 +435,9 @@ mod tests {
         // The metric whose samples follow: the one the last `# TYPE` line named.
         let mut current = None;
         for line in text.lines() {
+            if line == "# EOF" {
+                continue;
+            }
             if let Some((name, help)) = line
                 .strip_prefix("# HELP ")
                 .and_then(|rest| rest.split_once(' '))
@@ -303,20 +457,26 @@ mod tests {
                     .get_mut(name)
                     .unwrap_or_else(|| panic!("TYPE before HELP: {line}"));
                 assert!(family.kind.is_empty(), "two TYPE lines for {name}");
-                assert!(matches!(kind, "counter" | "gauge"), "{line}");
+                assert!(matches!(kind, "counter" | "gauge" | "histogram"), "{line}");
                 family.kind = kind;
                 current = Some(name);
             } else {
                 let (sample, value) = line
                     .rsplit_once(' ')
                     .unwrap_or_else(|| panic!("no sample: {line}"));
-                let value: u64 = value
+                let value: f64 = value
                     .parse()
                     .unwrap_or_else(|_| panic!("no number: {line}"));
                 let (name, labels) = sample.split_once('{').map_or((sample, ""), |(name, rest)| {
                     (name, rest.trim_end_matches('}'))
                 });
-                assert_eq!(Some(name), current, "a sample outside its family: {line}");
+                let family_name = current.unwrap_or("");
+                let matches_family = name == family_name
+                    || (families.get(family_name).is_some_and(|f| f.kind == "histogram")
+                        && (name.strip_suffix("_bucket") == Some(family_name)
+                            || name.strip_suffix("_sum") == Some(family_name)
+                            || name.strip_suffix("_count") == Some(family_name)));
+                assert!(matches_family, "a sample outside its family: {line}");
                 for (key, value) in labels.split(',').filter_map(|pair| pair.split_once('=')) {
                     assert!(
                         is_name(key) && value.starts_with('"') && value.ends_with('"'),
@@ -324,7 +484,7 @@ mod tests {
                     );
                 }
                 families
-                    .get_mut(name)
+                    .get_mut(family_name)
                     .unwrap()
                     .samples
                     .push((labels, value));
@@ -352,11 +512,13 @@ mod tests {
                 "open_store_cache_write_failed_total",
                 "open_store_fetch_bytes_total",
                 "open_store_fetch_priority_bytes_total",
+                "open_store_fetch_source_seconds",
                 "open_store_singleflight_dedup_total",
                 "open_store_stale_version_total",
                 "open_store_worker_cache_allocated_bytes",
                 "open_store_worker_cache_capacity_bytes",
                 "open_store_worker_healthy_disks",
+                "open_store_worker_read_block_seconds",
                 "open_store_worker_unhealthy_disks",
             ]
         );
@@ -366,47 +528,60 @@ mod tests {
             "Blocks a read found in the local disk cache."
         );
         assert_eq!(family("open_store_cache_hits_total").kind, "counter");
-        assert_eq!(family("open_store_cache_hits_total").samples, [("", 7)]);
-        assert_eq!(family("open_store_cache_misses_total").samples, [("", 3)]);
+        assert_eq!(family("open_store_cache_hits_total").samples, [("", 7.0)]);
+        assert_eq!(family("open_store_cache_misses_total").samples, [("", 3.0)]);
         assert_eq!(
             family("open_store_singleflight_dedup_total").samples,
-            [("", 2)]
+            [("", 2.0)]
         );
         assert_eq!(
             family("open_store_cache_write_failed_total").samples,
-            [("", 1)]
+            [("", 1.0)]
         );
-        assert_eq!(family("open_store_stale_version_total").samples, [("", 5)]);
+        assert_eq!(family("open_store_stale_version_total").samples, [("", 5.0)]);
         assert_eq!(
             family("open_store_fetch_bytes_total").samples,
-            [("source=\"peer\"", 11), ("source=\"ufs\"", 13)]
+            [("source=\"peer\"", 11.0), ("source=\"ufs\"", 13.0)]
         );
         assert_eq!(
             family("open_store_fetch_priority_bytes_total").samples,
             [
-                ("source=\"peer\",priority=\"p0\"", 6),
-                ("source=\"peer\",priority=\"p1\"", 3),
-                ("source=\"peer\",priority=\"p2\"", 2),
-                ("source=\"ufs\",priority=\"p0\"", 8),
-                ("source=\"ufs\",priority=\"p1\"", 4),
-                ("source=\"ufs\",priority=\"p2\"", 1),
+                ("source=\"peer\",priority=\"p0\"", 6.0),
+                ("source=\"peer\",priority=\"p1\"", 3.0),
+                ("source=\"peer\",priority=\"p2\"", 2.0),
+                ("source=\"ufs\",priority=\"p0\"", 8.0),
+                ("source=\"ufs\",priority=\"p1\"", 4.0),
+                ("source=\"ufs\",priority=\"p2\"", 1.0),
             ]
         );
-        // Disks are a state, not a count of what happened.
         assert_eq!(family("open_store_worker_healthy_disks").kind, "gauge");
-        assert_eq!(family("open_store_worker_healthy_disks").samples, [("", 4)]);
+        assert_eq!(family("open_store_worker_healthy_disks").samples, [("", 4.0)]);
         assert_eq!(family("open_store_worker_unhealthy_disks").kind, "gauge");
         assert_eq!(
             family("open_store_worker_unhealthy_disks").samples,
-            [("", 1)]
+            [("", 1.0)]
         );
         assert_eq!(
             family("open_store_worker_cache_capacity_bytes").samples,
-            [("", 1024)]
+            [("", 1024.0)]
         );
         assert_eq!(
             family("open_store_worker_cache_allocated_bytes").samples,
-            [("", 256)]
+            [("", 256.0)]
+        );
+        assert_eq!(
+            family("open_store_worker_read_block_seconds").kind,
+            "histogram"
+        );
+        assert!(
+            family("open_store_worker_read_block_seconds")
+                .samples
+                .contains(&("le=\"0.01\"", 1.0))
+        );
+        assert!(
+            family("open_store_worker_read_block_seconds")
+                .samples
+                .contains(&("le=\"+Inf\"", 1.0))
         );
     }
 
@@ -414,10 +589,10 @@ mod tests {
     fn a_fresh_registry_is_all_zero_and_still_complete() {
         let text = Metrics::default().render_prometheus();
         let families = parse(&text);
-        assert_eq!(families.len(), 11);
+        assert_eq!(families.len(), 13);
         for (name, family) in families {
             assert!(
-                family.samples.iter().all(|(_, value)| *value == 0),
+                family.samples.iter().all(|(_, value)| *value == 0.0),
                 "{name}"
             );
         }

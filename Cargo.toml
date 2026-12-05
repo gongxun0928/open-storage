@@ -51,6 +51,7 @@ hyper-util = { version = "0.1", features = ["tokio", "server-auto", "http1"] }
 opendal = { version = "0.51", features = ["services-s3", "services-memory", "services-fs"] }
 openraft = { version = "0.9", features = ["serde", "storage-v2"] }
 parking_lot = "0.12"
+prometheus-client = "0.26"
 prost = "0.13"
 rocksdb = { version = "0.25", default-features = false, features = ["lz4", "bindgen-runtime"] }
 s3s = "0.17"

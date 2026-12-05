@@ -557,7 +557,7 @@ def scrape(address):
     for line in body.decode().splitlines():
         if line and not line.startswith("#"):
             series, _, value = line.rpartition(" ")
-            samples[series] = int(value)
+            samples[series] = int(value) if value.isdigit() else float(value)
     return samples
 
 

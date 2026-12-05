@@ -387,6 +387,24 @@ async fn metrics_endpoint_reports_what_the_worker_did() {
         32 << 20
     );
     assert!(sample(&text, "open_store_worker_cache_allocated_bytes") > 0);
+    assert_eq!(
+        sample(&text, "open_store_worker_read_block_seconds_count"),
+        1
+    );
+    assert_eq!(
+        sample(
+            &text,
+            "open_store_fetch_source_seconds_count{source=\"ufs\"}"
+        ),
+        1
+    );
+    assert_eq!(
+        sample(
+            &text,
+            "open_store_fetch_source_seconds_count{source=\"peer\"}"
+        ),
+        0
+    );
 
     // A hot read comes from the disk: UFS is not asked again.
     assert_eq!(

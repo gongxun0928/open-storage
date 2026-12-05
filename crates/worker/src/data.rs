@@ -6,7 +6,7 @@ use open_proto::frame::*;
 use parking_lot::RwLock;
 use std::{
     sync::{Arc, atomic::Ordering},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::{
     net::{TcpListener, TcpStream},
@@ -97,6 +97,7 @@ async fn connection(
         match frame.payload {
             Payload::Ping => response(Payload::Pong).write_to(&mut stream).await?,
             Payload::ReadBlockReq(req) => {
+                let started = Instant::now();
                 let fetch = read(
                     &req,
                     frame.flags,
@@ -116,13 +117,17 @@ async fn connection(
                     result = fetch => result,
                     _ = tokio::time::sleep(timeout) => Err(Error::Cancelled("read deadline exceeded".into())),
                     ready = stream.peek(&mut probe), if frame.flags & FLAG_CANCEL_ON_EOF != 0 => {
-                        if ready? == 0 { return Ok(()); }
+                        if ready? == 0 {
+                            counted.read_block_latency.observe(started.elapsed());
+                            return Ok(());
+                        }
                         return Err(Error::Protocol("overlapping requests on a sequential connection".into()));
                     }
                 };
                 let data = match result {
                     Ok(data) => data,
                     Err(e) => {
+                        counted.read_block_latency.observe(started.elapsed());
                         if matches!(e, Error::StaleVersion(_)) {
                             counted.stale_version.fetch_add(1, Ordering::Relaxed);
                         }
@@ -184,6 +189,7 @@ async fn connection(
                 })
                 .write_to(&mut stream)
                 .await?;
+                counted.read_block_latency.observe(started.elapsed());
             }
             _ => return Err(Error::Protocol("expected request".into())),
         }
