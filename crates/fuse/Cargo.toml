@@ -14,3 +14,7 @@ open-common.workspace = true
 parking_lot.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+
+[dev-dependencies]
+open-client = { workspace = true, features = ["mock"] }
+
