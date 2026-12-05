@@ -126,23 +126,8 @@ pub struct FetchStats {
     pub index_hint_skipped: AtomicU64,
     pub peer_bytes_by_priority: [AtomicU64; 3],
     pub ufs_bytes_by_priority: [AtomicU64; 3],
-    pub foreground_waiters: AtomicU64,
-    pub priority_promotions: AtomicU64,
     pub peer_fetch_latency: Histogram,
     pub ufs_fetch_latency: Histogram,
-}
-
-struct WaitGuard<'a>(&'a AtomicU64);
-impl<'a> WaitGuard<'a> {
-    fn enter(counter: &'a AtomicU64) -> Self {
-        counter.fetch_add(1, Ordering::Relaxed);
-        Self(counter)
-    }
-}
-impl Drop for WaitGuard<'_> {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Relaxed);
-    }
 }
 
 impl FetchPriority {
@@ -373,21 +358,16 @@ impl P0FetchEngine {
             (FetchPolicy::PeerThenUfs { peer_addr }, Some(peer)) => Some((peer_addr, peer)),
             _ => None,
         };
-        let mut promoted = false;
         let slot = if req.priority == FetchPriority::Background {
             tokio::select! {
                 biased;
-                _ = promotion.wait_for(|raised| *raised) => {
-                    promoted = true;
-                    None
-                }
+                _ = promotion.wait_for(|raised| *raised) => None,
                 slot = self.background.acquire() => Some(slot.unwrap()),
             }
         } else {
             None
         };
         let _foreground_slot = if slot.is_none() && req.priority != FetchPriority::Readahead {
-            let _wait = WaitGuard::enter(&self.stats.foreground_waiters);
             Some(self.foreground.acquire().await.unwrap())
         } else {
             None
@@ -416,20 +396,12 @@ impl P0FetchEngine {
         let admitted = if slot.is_some() {
             tokio::select! {
                 biased;
-                _ = promotion.wait_for(|raised| *raised) => {
-                    promoted = true;
-                    None
-                }
+                _ = promotion.wait_for(|raised| *raised) => None,
                 permit = background => Some(permit),
             }
         } else {
             None
         };
-        if promoted {
-            self.stats
-                .priority_promotions
-                .fetch_add(1, Ordering::Relaxed);
-        }
         let permit = match admitted {
             Some(permit) => permit,
             None if req.priority == FetchPriority::Readahead => self
@@ -807,7 +779,6 @@ mod tests {
         assert_eq!(paced.await.unwrap().unwrap(), "xyz");
         assert_eq!(queued.await.unwrap().unwrap(), "xyz");
         assert_eq!(src.calls.load(Ordering::Relaxed), 2);
-        assert_eq!(engine.stats.priority_promotions.load(Ordering::Relaxed), 2);
         assert_eq!(engine.stats.ufs_fetch_latency.count(), 2);
     }
 }

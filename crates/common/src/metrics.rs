@@ -146,10 +146,6 @@ pub struct Metrics {
     pub peer_fetch_latency: Histogram,
     /// Latency of fetching a block from UFS.
     pub ufs_fetch_latency: Histogram,
-    /// Foreground reads currently waiting for a concurrency slot.
-    pub foreground_waiters: AtomicU64,
-    /// Times a background flight was promoted by a foreground reader.
-    pub priority_promotions: AtomicU64,
 }
 
 impl Metrics {
@@ -183,8 +179,6 @@ impl Metrics {
             (&self.unhealthy_disks, &other.unhealthy_disks),
             (&self.cache_capacity_bytes, &other.cache_capacity_bytes),
             (&self.cache_allocated_bytes, &other.cache_allocated_bytes),
-            (&self.foreground_waiters, &other.foreground_waiters),
-            (&self.priority_promotions, &other.priority_promotions),
         ] {
             mine.fetch_add(theirs.load(Ordering::Relaxed), Ordering::Relaxed);
         }
@@ -321,18 +315,6 @@ impl Metrics {
                     "Bytes allocated on healthy cache disks.",
                     value(&m.cache_allocated_bytes),
                 )?;
-                gauge(
-                    &mut encoder,
-                    "open_store_fetch_foreground_waiters",
-                    "Foreground reads waiting for a concurrency slot.",
-                    value(&m.foreground_waiters),
-                )?;
-                counter(
-                    &mut encoder,
-                    "open_store_fetch_priority_promotions",
-                    "Background fetches promoted to foreground priority.",
-                    value(&m.priority_promotions),
-                )?;
 
                 m.read_block_latency.encode_into(encoder.encode_descriptor(
                     "open_store_worker_read_block_seconds",
@@ -390,8 +372,6 @@ mod tests {
             unhealthy_disks: 1.into(),
             cache_capacity_bytes: 1024.into(),
             cache_allocated_bytes: 256.into(),
-            foreground_waiters: 3.into(),
-            priority_promotions: 2.into(),
             ..Default::default()
         };
         m.read_block_latency.observe(Duration::from_millis(7));
@@ -531,9 +511,7 @@ mod tests {
                 "open_store_cache_misses_total",
                 "open_store_cache_write_failed_total",
                 "open_store_fetch_bytes_total",
-                "open_store_fetch_foreground_waiters",
                 "open_store_fetch_priority_bytes_total",
-                "open_store_fetch_priority_promotions_total",
                 "open_store_fetch_source_seconds",
                 "open_store_singleflight_dedup_total",
                 "open_store_stale_version_total",
@@ -592,14 +570,6 @@ mod tests {
             [("", 256.0)]
         );
         assert_eq!(
-            family("open_store_fetch_foreground_waiters").samples,
-            [("", 3.0)]
-        );
-        assert_eq!(
-            family("open_store_fetch_priority_promotions_total").samples,
-            [("", 2.0)]
-        );
-        assert_eq!(
             family("open_store_worker_read_block_seconds").kind,
             "histogram"
         );
@@ -619,7 +589,7 @@ mod tests {
     fn a_fresh_registry_is_all_zero_and_still_complete() {
         let text = Metrics::default().render_prometheus();
         let families = parse(&text);
-        assert_eq!(families.len(), 15);
+        assert_eq!(families.len(), 13);
         for (name, family) in families {
             assert!(
                 family.samples.iter().all(|(_, value)| *value == 0.0),
