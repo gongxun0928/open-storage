@@ -1,7 +1,7 @@
 //! Positive, committed records only. CLOCK uses the dense index of the map
 //! as its ring, so invalidations never leave stale keys in a separate queue.
 use crate::{admission::Sketch, tree::Inode};
-use indexmap::IndexMap;
+use indexmap::{IndexMap, map::RawEntryApiV1};
 use parking_lot::RwLock;
 use std::{
     collections::hash_map::RandomState,
@@ -74,9 +74,9 @@ struct Clock<T> {
 }
 
 impl<T: Payload> Clock<T> {
-    fn new(budget: u64, heavykeeper: bool) -> Self {
+    fn new(budget: u64, heavykeeper: bool, hash: RandomState) -> Self {
         Self {
-            entries: IndexMap::new(),
+            entries: IndexMap::with_hasher(hash),
             hand: 0,
             peak_slots: 0,
             payload: 0,
@@ -101,10 +101,22 @@ impl<T: Payload> Clock<T> {
         self.peak_slots as u64 * SLOT_BYTES + self.payload + self.sketch_bytes()
     }
 
+    #[cfg(test)]
     fn get(&self, key: &[u8]) -> Option<T> {
-        if let Some(entry) = self.entries.get(key) {
+        self.get_hashed(key, self.entries.hasher().hash_one(key))
+    }
+
+    fn get_hashed(&self, key: &[u8], hash: u64) -> Option<T> {
+        if let Some((_, entry)) = self
+            .entries
+            .raw_entry_v1()
+            .from_key_hashed_nocheck(hash, key)
+        {
             self.hits.fetch_add(1, Ordering::Relaxed);
-            entry.referenced.store(true, Ordering::Relaxed);
+            // Only the exclusive CLOCK scan clears this bit.
+            if !entry.referenced.load(Ordering::Relaxed) {
+                entry.referenced.store(true, Ordering::Relaxed);
+            }
             Some(entry.value.clone())
         } else {
             self.misses.fetch_add(1, Ordering::Relaxed);
@@ -191,40 +203,49 @@ impl<T: Payload> Clock<T> {
     }
 
     fn clear(&mut self) {
-        self.entries = IndexMap::new();
+        self.entries = IndexMap::with_hasher(self.entries.hasher().clone());
         self.hand = 0;
         self.payload = 0;
         self.peak_slots = 0;
     }
 }
 
+// Separate adjacent shard locks and counters on cache-line boundaries.
+#[repr(align(64))]
+struct Shard<T>(RwLock<Clock<T>>);
+
+// Reserve low bits for the table bucket and high bits for its fingerprint.
+fn shard_index(hash: u64) -> usize {
+    (hash >> 32) as usize % SHARDS
+}
+
 struct Shards<T> {
     hash: RandomState,
-    maps: Box<[RwLock<Clock<T>>]>,
+    maps: Box<[Shard<T>]>,
 }
 
 impl<T: Payload> Shards<T> {
     fn new(bytes: u64, heavykeeper: bool) -> Self {
+        let hash = RandomState::new();
         let maps = (0..SHARDS as u64)
             .map(|i| {
-                RwLock::new(Clock::new(
+                let clock = Clock::new(
                     bytes / SHARDS as u64 + u64::from(i < bytes % SHARDS as u64),
                     heavykeeper,
-                ))
+                    hash.clone(),
+                );
+                Shard(RwLock::new(clock))
             })
             .collect();
-        Self {
-            hash: RandomState::new(),
-            maps,
-        }
+        Self { hash, maps }
     }
     fn shard(&self, key: &[u8]) -> &RwLock<Clock<T>> {
-        &self.maps[self.hash.hash_one(key) as usize % SHARDS]
+        &self.maps[shard_index(self.hash.hash_one(key))].0
     }
     fn stats(&self) -> CacheStats {
         let mut s = CacheStats::default();
         for shard in &self.maps {
-            let c = shard.read();
+            let c = shard.0.read();
             s.budget_bytes += c.budget;
             s.charged_bytes += c.charged();
             s.sketch_bytes += c.sketch_bytes();
@@ -247,19 +268,19 @@ impl<T: Payload> Shards<T> {
             return load();
         }
         let hash = self.hash.hash_one(key);
-        let shard = &self.maps[hash as usize % SHARDS];
+        let shard = &self.maps[shard_index(hash)];
         {
-            let clock = shard.read();
+            let clock = shard.0.read();
             if let Some(sketch) = &clock.sketch {
                 sketch.observe(hash);
             }
-            if let Some(value) = clock.get(key) {
+            if let Some(value) = clock.get_hashed(key, hash) {
                 return Ok(Some(value));
             }
         }
         let value = load()?;
         if let Some(value) = &value {
-            let mut clock = shard.write();
+            let mut clock = shard.0.write();
             // Pair publication with writer invalidation, including snapshot installs.
             if generation.load(Ordering::Acquire) == before {
                 clock.admit(key, value.clone(), &self.hash);
@@ -315,10 +336,10 @@ impl Hot {
         self.generation.fetch_add(1, Ordering::AcqRel);
         if replace {
             for shard in &self.dentries.maps {
-                shard.write().clear();
+                shard.0.write().clear();
             }
             for shard in &self.inodes.maps {
-                shard.write().clear();
+                shard.0.write().clear();
             }
         } else {
             for key in rows.keys() {
@@ -370,7 +391,7 @@ mod tests {
     #[test]
     fn second_chance_and_slot_reuse() {
         let hash = RandomState::new();
-        let mut c = Clock::<u64>::new(2 * (SLOT_BYTES + 16), false);
+        let mut c = Clock::<u64>::new(2 * (SLOT_BYTES + 16), false, hash.clone());
         c.admit(b"a", 1, &hash);
         c.admit(b"b", 2, &hash);
         assert_eq!(c.get(b"a"), Some(1));
@@ -412,7 +433,7 @@ mod tests {
     #[test]
     fn bounded_scan_does_not_partially_evict() {
         let hash = RandomState::new();
-        let mut c = Clock::<u64>::new(100 * (SLOT_BYTES + 16), false);
+        let mut c = Clock::<u64>::new(100 * (SLOT_BYTES + 16), false, hash.clone());
         for n in 0..100u64 {
             c.admit(&n.to_le_bytes(), n, &hash);
         }
@@ -426,7 +447,7 @@ mod tests {
     #[test]
     fn frequency_gate_protects_frequent_victim() {
         let hash = RandomState::new();
-        let mut c = Clock::<u64>::new(1024, true);
+        let mut c = Clock::<u64>::new(1024, true, hash.clone());
         for n in 0..7u64 {
             c.admit(&n.to_le_bytes(), n, &hash);
         }
@@ -470,6 +491,23 @@ mod tests {
             hot.end();
             let d = hot.stats().1;
             assert_eq!((d.entries, d.charged_bytes), (0, d.sketch_bytes));
+        }
+    }
+
+    #[test]
+    fn prehashed_lookup_survives_snapshot_replacement() {
+        let h = Hot::default();
+        for round in 1..=2 {
+            for k in 0..1000u64 {
+                let key = k.to_be_bytes();
+                assert_eq!(h.child(&key, || Ok(Some(round))).unwrap(), Some(round));
+                assert_eq!(
+                    h.child(&key, || panic!("expected hit")).unwrap(),
+                    Some(round)
+                );
+            }
+            h.begin(&Default::default(), true);
+            h.end();
         }
     }
 }
