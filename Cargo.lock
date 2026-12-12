@@ -1973,6 +1973,7 @@ dependencies = [
  "bincode",
  "crc32fast",
  "futures",
+ "indexmap 2.14.2",
  "open-common",
  "open-consensus",
  "open-proto",

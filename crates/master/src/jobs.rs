@@ -19,6 +19,7 @@ impl Service {
         let Reply::Job(saved) = self.write(Command::CreateCheckedJob(job, key)).await? else {
             unreachable!()
         };
+        self.job_wake.notify_one();
         Ok(saved)
     }
 
@@ -35,21 +36,48 @@ impl Service {
         JobScheduler::new(master.clone(), master, rpc.clone(), rpc)
     }
 }
+const FALLBACK: Duration = Duration::from_millis(20);
+
+// One consumer. A notification is a hint to harvest all committed jobs, never
+// a unit of work. Notify stores at most one permit while a pass is running.
+async fn wait_for_jobs(wake: &tokio::sync::Notify) {
+    tokio::select! {
+        _ = wake.notified() => {
+            // Fixed window from the first event. A sustained burst cannot
+            // postpone the pass by repeatedly extending the deadline.
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        _ = tokio::time::sleep(FALLBACK) => {}
+    }
+}
+
 pub async fn run(svc: Service) {
     let scheduler = svc.scheduler();
     let mut metrics = svc.node.metrics();
     loop {
-        if let Some(term) = svc.leader_term() {
-            tokio::select! {
-                _ = metrics.wait_for(|m| !m.state.is_leader() || m.current_term != term) => (),
-                result = scheduler.tick() => {
-                    if let Err(e) = result {
-                        tracing::debug!(%e, "job scheduler pass interrupted");
-                    }
-                }
+        let Some(term) = svc.leader_term() else {
+            if metrics.wait_for(|m| m.state.is_leader()).await.is_err() {
+                return;
+            }
+            continue;
+        };
+        // Drop the watch read guard before yielding or waiting for more jobs.
+        let result = tokio::select! {
+            changed = metrics.wait_for(|m| !m.state.is_leader() || m.current_term != term) => {
+                if changed.is_err() { return; }
+                continue;
+            }
+            result = scheduler.tick_with_hint() => result,
+        };
+        match result {
+            Ok(true) => tokio::task::yield_now().await,
+            Ok(false) => wait_for_jobs(&svc.job_wake).await,
+            Err(e) => {
+                tracing::debug!(%e, "job scheduler pass interrupted");
+                // Store/leadership failures affect the whole pass.
+                tokio::time::sleep(FALLBACK).await;
             }
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }
 #[async_trait::async_trait]
@@ -65,11 +93,9 @@ impl JobStore for Service {
     async fn active_jobs(&self) -> Result<Vec<JobRecord>, Status> {
         let jobs: Vec<_> = self.store.inspect(|_, s| {
             s.placement
-                .jobs
-                .values()
-                .map(|j| &j.record)
-                .filter(|j| j.state.active())
-                .cloned()
+                .active_ids
+                .iter()
+                .map(|id| s.placement.jobs[id].record.clone())
                 .collect()
         });
         if !jobs.is_empty() {
@@ -465,5 +491,25 @@ impl MetaLister for RpcClients {
             Some(bincode::serialize(&stack).map_err(|e| Status::internal(e.to_string()))?)
         };
         Ok(Page { files, next_cursor })
+    }
+}
+
+#[cfg(test)]
+mod wake_tests {
+    use super::*;
+    use tokio::{sync::Notify, time::Instant};
+
+    #[tokio::test(start_paused = true)]
+    async fn bursts_before_wait_cost_one_wake_then_fall_back() {
+        let wake = Notify::new();
+        for _ in 0..10_000 {
+            wake.notify_one();
+        }
+        let start = Instant::now();
+        wait_for_jobs(&wake).await;
+        assert!(start.elapsed() < FALLBACK);
+        let start = Instant::now();
+        wait_for_jobs(&wake).await;
+        assert_eq!(start.elapsed(), FALLBACK);
     }
 }

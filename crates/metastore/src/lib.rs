@@ -1,3 +1,4 @@
+mod admission;
 mod backend;
 mod hot;
 mod import;
@@ -7,6 +8,7 @@ mod machine;
 mod raft;
 mod service;
 mod tree;
+pub use hot::CacheStats;
 pub use service::UfsFactory;
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -37,6 +39,7 @@ impl Default for ReadOptions {
 /// Handle to a running `open-metastore` server instance.
 pub struct MetaStoreHandle {
     addr: SocketAddr,
+    hot: std::sync::Arc<hot::Hot>,
     shutdown_tx: Option<oneshot::Sender<()>>,
     task: JoinHandle<Result<()>>,
 }
@@ -44,6 +47,11 @@ pub struct MetaStoreHandle {
 impl MetaStoreHandle {
     pub fn addr(&self) -> SocketAddr {
         self.addr
+    }
+
+    /// Per-shard snapshots summed by cache, in (inode, dentry) order.
+    pub fn cache_stats(&self) -> (CacheStats, CacheStats) {
+        self.hot.stats()
     }
 
     pub async fn shutdown(mut self) -> Result<()> {
@@ -117,7 +125,13 @@ pub async fn start_with_options(
             .connect_lazy();
         peers.insert(id, channel);
     }
-    let db = backend::Store::open(config.backend, &config.data_dir)?;
+    let mut db = backend::Store::open(config.backend, &config.data_dir)?;
+    let hot = std::sync::Arc::new(hot::Hot::new(
+        config.inode_cache_bytes,
+        config.dentry_cache_bytes,
+        config.heavykeeper,
+    ));
+    db.hot = hot.clone();
     let (node, transport) = raft::start(&config.raft, &config.data_dir, db.clone()).await?;
     let svc = service::Service {
         node: node.clone(),
@@ -158,6 +172,7 @@ pub async fn start_with_options(
     });
     Ok(MetaStoreHandle {
         addr,
+        hot,
         shutdown_tx: Some(tx),
         task,
     })

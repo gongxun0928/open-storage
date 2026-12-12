@@ -111,7 +111,7 @@ pub struct StoredJob {
 }
 
 impl StoredJob {
-    fn legacy(record: JobRecord) -> Self {
+    pub(crate) fn legacy(record: JobRecord) -> Self {
         Self {
             record,
             mount_name: None,
@@ -149,6 +149,8 @@ pub struct Placement {
     pub offline: std::collections::BTreeSet<u64>,
     pub slots: Option<SlotTable>,
     pub jobs: BTreeMap<u64, StoredJob>,
+    // Derived locally. Preserve the snapshot wire format and rebuild on restore.
+    pub active_ids: std::collections::BTreeSet<u64>,
 }
 impl Serialize for Placement {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
@@ -169,7 +171,7 @@ impl<'de> Deserialize<'de> for Placement {
             ) -> Result<Placement, A::Error> {
                 use serde::de::Error;
                 let missing = || A::Error::custom("truncated placement");
-                Ok(match seq.next_element::<u8>()?.ok_or_else(missing)? {
+                let mut placement = match seq.next_element::<u8>()?.ok_or_else(missing)? {
                     0 => Placement::default(),
                     1 => Placement {
                         slots: Some(seq.next_element()?.ok_or_else(missing)?),
@@ -198,9 +200,16 @@ impl<'de> Deserialize<'de> for Placement {
                         jobs: seq.next_element()?.ok_or_else(missing)?,
                         keys: seq.next_element()?.ok_or_else(missing)?,
                         offline: seq.next_element()?.ok_or_else(missing)?,
+                        active_ids: Default::default(),
                     },
                     _ => return Err(A::Error::custom("unknown placement snapshot version")),
-                })
+                };
+                placement.active_ids = placement
+                    .jobs
+                    .iter()
+                    .filter_map(|(&id, job)| job.record.state.active().then_some(id))
+                    .collect();
+                Ok(placement)
             }
         }
         d.deserialize_tuple(5, Visitor)
@@ -272,6 +281,9 @@ impl MasterApp {
             failure: None,
             record: job,
         };
+        if saved.record.state.active() {
+            self.placement.active_ids.insert(id);
+        }
         jobs.insert(id, saved.clone());
         Reply::Job(saved)
     }
@@ -294,6 +306,9 @@ impl MasterApp {
                 .map(|n| n.saturating_add(result.loaded_bytes));
             job.failure = result.failure;
         }
+        if !after.state.active() {
+            self.placement.active_ids.remove(&before.job_id);
+        }
         job.record = after;
         Reply::Ok
     }
@@ -312,7 +327,8 @@ impl MasterApp {
                 };
                 let job = &mut job.record;
                 if job.state.active() {
-                    job.state = JobState::Cancelled
+                    job.state = JobState::Cancelled;
+                    self.placement.active_ids.remove(&id);
                 }
                 if job.state == JobState::Cancelled {
                     Reply::Ok

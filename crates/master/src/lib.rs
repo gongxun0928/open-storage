@@ -54,6 +54,7 @@ pub async fn start(config: MasterConfig) -> Result<MasterHandle> {
     let (node, transport) = raft::start(&config.raft, &config.data_dir, store.clone()).await?;
     let svc = service::Service {
         cfg: config.into(),
+        job_wake: Default::default(),
         node: node.clone(),
         store,
     };

@@ -4,6 +4,7 @@ use open_common::SlotTable;
 use open_proto::rpc::pb::{master::v1 as m, metastore::v1::InodeAttr, worker::v1 as w};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, sync::Arc};
+use tokio::time::{Duration, Instant};
 use tonic::{Code, Status};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -152,7 +153,26 @@ pub trait WorkerDispatcher: Send + Sync {
     async fn cancel(&self, addr: &str, id: u64) -> Result<(), Status>;
 }
 
+#[derive(Default)]
+struct Retries {
+    term: Option<u64>,
+    jobs: BTreeMap<u64, (Instant, Duration)>,
+}
+
+impl Retries {
+    fn defer(&mut self, id: u64) {
+        let delay = self
+            .jobs
+            .get(&id)
+            .map_or(Duration::from_millis(20), |(_, d)| {
+                (*d * 2).min(Duration::from_secs(1))
+            });
+        self.jobs.insert(id, (Instant::now() + delay, delay));
+    }
+}
+
 pub struct JobScheduler {
+    retries: parking_lot::Mutex<Retries>,
     store: Arc<dyn JobStore>,
     cluster: Arc<dyn ClusterSnapshot>,
     meta: Arc<dyn MetaLister>,
@@ -166,6 +186,7 @@ impl JobScheduler {
         workers: Arc<dyn WorkerDispatcher>,
     ) -> Self {
         Self {
+            retries: Default::default(),
             store,
             cluster,
             meta,
@@ -197,10 +218,39 @@ impl JobScheduler {
 
     /// A pass retries each active job from the last committed page, taking a fresh placement.
     pub async fn tick(&self) -> Result<(), Status> {
+        self.tick_with_hint().await.map(|_| ())
+    }
+
+    /// Harvest one page per eligible job. Only cursor progress committed by
+    /// this leader warrants another pass without waiting for a notification.
+    pub async fn tick_with_hint(&self) -> Result<bool, Status> {
         let Some(term) = self.cluster.leader_term() else {
-            return Ok(());
+            return Ok(false);
         };
-        for mut job in self.store.active_jobs().await? {
+        let jobs = self.store.active_jobs().await?;
+        {
+            let mut retries = self.retries.lock();
+            if retries.term != Some(term) {
+                retries.jobs.clear();
+                retries.term = Some(term);
+            } else if !retries.jobs.is_empty() {
+                // Discard deadlines of cancelled jobs, even when no work remains.
+                let active: std::collections::BTreeSet<_> = jobs.iter().map(|j| j.job_id).collect();
+                retries.jobs.retain(|id, _| active.contains(id));
+            }
+        }
+        let mut more = false;
+        for mut job in jobs {
+            let id = job.job_id;
+            if self
+                .retries
+                .lock()
+                .jobs
+                .get(&id)
+                .is_some_and(|(at, _)| Instant::now() < *at)
+            {
+                continue;
+            }
             self.guard(term, &job).await?;
             if job.state == JobState::Pending {
                 let before = job.clone();
@@ -223,6 +273,7 @@ impl JobScheduler {
                             | Code::ResourceExhausted
                     ) =>
                 {
+                    self.retries.lock().defer(id);
                     continue;
                 }
                 Err(e) => {
@@ -246,9 +297,17 @@ impl JobScheduler {
                 }
             }
             self.guard(term, &job).await?;
+            let active = next.state == JobState::Running;
+            let advanced = next.list_cursor != job.list_cursor;
             self.store.checkpoint(&job, next, result).await?;
+            if active && !advanced {
+                self.retries.lock().defer(id);
+            } else {
+                self.retries.lock().jobs.remove(&id);
+                more |= active;
+            }
         }
-        Ok(())
+        Ok(more)
     }
     async fn guard(&self, term: u64, job: &JobRecord) -> Result<(), Status> {
         if self.cluster.leader_term() != Some(term) {

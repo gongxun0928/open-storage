@@ -35,6 +35,7 @@ pub struct Service {
     pub node: RaftNode,
     pub store: StateStore<MasterApp>,
     pub cfg: Arc<MasterConfig>,
+    pub job_wake: Arc<tokio::sync::Notify>,
 }
 impl Service {
     pub async fn write(&self, c: Command) -> Result<Reply, Status> {

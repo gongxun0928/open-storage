@@ -9,6 +9,7 @@ async-trait.workspace = true
 bincode.workspace = true
 crc32fast.workspace = true
 futures.workspace = true
+indexmap.workspace = true
 open-common.workspace = true
 open-consensus.workspace = true
 open-proto.workspace = true
