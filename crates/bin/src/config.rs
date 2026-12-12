@@ -297,9 +297,9 @@ impl Layout {
                 listen_addr: args.metastore_addr,
                 raft: single_voter(args.metastore_addr)?,
                 data_dir: args.data_dir.join("metastore"),
-                internal_token: Default::default(),
                 backend: args.backend.into(),
                 master_addr: master_addr.clone(),
+                ..MetaStoreConfig::default()
             },
             workers: (0..args.workers)
                 .map(|i| WorkerConfig {
@@ -373,6 +373,9 @@ mod tests {
         listen_addr = "10.0.0.3:9100"
         data_dir = "/srv/metastore"
         backend = "memory"
+        inode_cache_bytes = 4294967296
+        dentry_cache_bytes = 0
+        heavykeeper = true
         master_addr = "http://10.0.0.1:9000"
 
         [metastore.raft]
@@ -412,6 +415,9 @@ mod tests {
         assert_eq!(config.metastore.listen_addr, addr("10.0.0.3:9100"));
         assert_eq!(config.metastore.data_dir, PathBuf::from("/srv/metastore"));
         assert_eq!(config.metastore.backend, MetaBackend::Memory);
+        assert_eq!(config.metastore.inode_cache_bytes, 1 << 32);
+        assert_eq!(config.metastore.dentry_cache_bytes, 0);
+        assert!(config.metastore.heavykeeper);
         assert_eq!(config.metastore.master_addr, "http://10.0.0.1:9000");
         assert_eq!(
             config.metastore.raft,
@@ -634,9 +640,9 @@ mod tests {
                     peers: BTreeMap::from([(1, addr("127.0.0.1:19101"))])
                 },
                 data_dir: PathBuf::from("/tmp/aio/metastore"),
-                internal_token: Default::default(),
                 backend: MetaBackend::Memory,
                 master_addr: "http://127.0.0.1:19000".into(),
+                ..MetaStoreConfig::default()
             }
         );
 
