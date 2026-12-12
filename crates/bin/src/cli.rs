@@ -220,6 +220,10 @@ pub struct ConfigArg {
 #[cfg(feature = "role-master")]
 #[derive(Debug, Args)]
 pub struct MasterArgs {
+    /// Optional job HTTP API listener. Set OPEN_STORE_HTTP_TOKEN for bearer auth.
+    #[arg(long, value_name = "ADDR")]
+    pub http_addr: Option<SocketAddr>,
+
     #[command(flatten)]
     pub config: ConfigArg,
 
@@ -353,6 +357,10 @@ fn parse_disk(value: &str) -> Result<open_common::DiskConfig, String> {
 ))]
 #[derive(Debug, Args)]
 pub struct AllInOneArgs {
+    /// Optional job HTTP API listener. Set OPEN_STORE_HTTP_TOKEN for bearer auth.
+    #[arg(long, value_name = "ADDR")]
+    pub http_addr: Option<SocketAddr>,
+
     /// Directory for everyone's state: `master/`, `metastore/` and `worker-N/` below it.
     #[arg(long, value_name = "DIR", default_value = "data")]
     pub data_dir: PathBuf,

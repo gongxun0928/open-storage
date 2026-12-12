@@ -7,6 +7,7 @@ use std::{collections::BTreeMap, sync::Arc};
 use tonic::{Code, Status};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "UPPERCASE")]
 pub enum JobKind {
     Load,
     Free,
@@ -24,6 +25,7 @@ impl From<JobKind> for m::JobKind {
     }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "UPPERCASE")]
 pub enum JobState {
     Pending,
     Running,
@@ -57,13 +59,61 @@ pub struct JobRecord {
     pub error: String,
 }
 
+impl JobRecord {
+    pub fn pending(
+        kind: JobKind,
+        mount_id: u32,
+        target_path: String,
+        recursive: bool,
+        replicas: u32,
+        bandwidth_limit: u64,
+    ) -> Self {
+        Self {
+            job_id: 0,
+            kind,
+            mount_id,
+            target_path,
+            recursive,
+            replicas,
+            bandwidth_limit,
+            state: JobState::Pending,
+            list_cursor: vec![],
+            progress: Progress::default(),
+            error: String::new(),
+        }
+    }
+}
+
+/// Committed with the page cursor. Discard this delta when a page is retried.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+pub struct PageResult {
+    pub loaded_bytes: u64,
+    pub failure: Option<JobFailure>,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub enum JobFailure {
+    PathNotFound,
+    PermissionDenied,
+    InvalidMetadata,
+    PreconditionFailed,
+    LoadFailed,
+    FreeFailed,
+    MetadataFailed,
+}
+
 #[async_trait]
 pub trait JobStore: Send + Sync {
     async fn create(&self, job: JobRecord) -> Result<JobRecord, Status>;
     async fn get(&self, id: u64) -> Result<JobRecord, Status>;
     async fn active_jobs(&self) -> Result<Vec<JobRecord>, Status>;
     /// Atomically replace only if the previous record still matches.
-    async fn checkpoint(&self, previous: &JobRecord, next: JobRecord) -> Result<(), Status>;
+    async fn checkpoint(
+        &self,
+        previous: &JobRecord,
+        next: JobRecord,
+        result: PageResult,
+    ) -> Result<(), Status>;
     async fn mark_cancelled(&self, id: u64) -> Result<(), Status>;
 }
 pub struct View {
@@ -155,10 +205,13 @@ impl JobScheduler {
             if job.state == JobState::Pending {
                 let before = job.clone();
                 job.state = JobState::Running;
-                self.store.checkpoint(&before, job.clone()).await?;
+                self.store
+                    .checkpoint(&before, job.clone(), PageResult::default())
+                    .await?;
             }
             let mut next = job.clone();
-            match self.page(term, &job, &mut next).await {
+            let mut result = PageResult::default();
+            match self.page(term, &job, &mut next, &mut result).await {
                 Ok(()) => (),
                 Err(e)
                     if matches!(
@@ -173,12 +226,27 @@ impl JobScheduler {
                     continue;
                 }
                 Err(e) => {
+                    result.failure = Some(match e.code() {
+                        Code::PermissionDenied | Code::Unauthenticated => {
+                            JobFailure::PermissionDenied
+                        }
+                        Code::NotFound => JobFailure::PathNotFound,
+                        Code::FailedPrecondition => JobFailure::PreconditionFailed,
+                        Code::InvalidArgument | Code::OutOfRange | Code::DataLoss => {
+                            JobFailure::InvalidMetadata
+                        }
+                        _ if next.progress.failed_blocks == job.progress.failed_blocks => {
+                            JobFailure::MetadataFailed
+                        }
+                        _ if job.kind == JobKind::Free => JobFailure::FreeFailed,
+                        _ => JobFailure::LoadFailed,
+                    });
                     next.state = JobState::Failed;
                     next.error = e.to_string();
                 }
             }
             self.guard(term, &job).await?;
-            self.store.checkpoint(&job, next).await?;
+            self.store.checkpoint(&job, next, result).await?;
         }
         Ok(())
     }
@@ -191,7 +259,13 @@ impl JobScheduler {
         }
         Ok(())
     }
-    async fn page(&self, term: u64, job: &JobRecord, next: &mut JobRecord) -> Result<(), Status> {
+    async fn page(
+        &self,
+        term: u64,
+        job: &JobRecord,
+        next: &mut JobRecord,
+        result: &mut PageResult,
+    ) -> Result<(), Status> {
         let view = self.cluster.snapshot();
         if job.kind == JobKind::Import {
             let (cursor, done) = self.meta.import_page(job, &view).await?;
@@ -218,6 +292,12 @@ impl JobScheduler {
                     return Err(e);
                 }
                 next.progress.done_blocks += end - start;
+                if job.kind == JobKind::Load {
+                    // Count a logical range once, after every requested replica succeeded.
+                    let block = u64::from(file.block_size);
+                    let bytes = (file.size - start * block).min((end - start) * block);
+                    result.loaded_bytes = result.loaded_bytes.saturating_add(bytes);
+                }
             }
         }
         if self.cluster.slot_version() != view.slot_version {

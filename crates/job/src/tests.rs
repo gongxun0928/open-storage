@@ -5,6 +5,7 @@ use tokio::sync::Notify;
 
 struct Lab {
     job: Mutex<JobRecord>,
+    loaded: AtomicU64,
     term: AtomicU64,
     owners: Mutex<Vec<u64>>,
     pages: Mutex<Vec<Vec<u8>>>,
@@ -31,6 +32,7 @@ impl Lab {
                 progress: Progress::default(),
                 error: String::new(),
             }),
+            loaded: 0.into(),
             term: 1.into(),
             owners: Mutex::new(vec![1, 2, 3]),
             pages: Default::default(),
@@ -64,11 +66,17 @@ impl JobStore for Lab {
             .into_iter()
             .collect())
     }
-    async fn checkpoint(&self, before: &JobRecord, after: JobRecord) -> Result<(), Status> {
+    async fn checkpoint(
+        &self,
+        before: &JobRecord,
+        after: JobRecord,
+        result: PageResult,
+    ) -> Result<(), Status> {
         let mut job = self.job.lock();
         if *job != *before {
             return Err(Status::aborted("changed"));
         }
+        self.loaded.fetch_add(result.loaded_bytes, SeqCst);
         *job = after;
         Ok(())
     }
@@ -206,6 +214,7 @@ async fn takeover_starts_at_checkpoint() {
     assert_eq!(*lab.pages.lock(), [vec![], vec![1]]);
     let j = lab.job.lock();
     assert_eq!(j.state, JobState::Succeeded);
+    assert_eq!(lab.loaded.load(SeqCst), 38);
     assert_eq!((j.progress.done_blocks, j.progress.total_blocks), (4, 4));
 }
 #[tokio::test]
@@ -235,6 +244,7 @@ async fn worker_loss_retries_page_at_new_primary() {
     assert_eq!(calls[1].1.kind(), m::JobKind::Load);
     assert_eq!(calls[2].1.source_peer_hint, format!("peer-{}", calls[1].0));
     assert_eq!(lab.job.lock().progress.done_blocks, 2);
+    assert_eq!(lab.loaded.load(SeqCst), 19);
 }
 
 #[tokio::test]
@@ -253,6 +263,7 @@ async fn uncheckpointed_replay_uses_same_task_id_and_counts_page_once() {
     let calls = lab.sent.lock();
     assert_eq!(calls[0], calls[1]);
     assert_eq!(lab.job.lock().progress.done_blocks, 2);
+    assert_eq!(lab.loaded.load(SeqCst), 19);
 }
 
 #[tokio::test]

@@ -1,3 +1,4 @@
+mod http;
 mod jobs;
 mod raft;
 mod service;
@@ -6,13 +7,14 @@ use std::future::Future;
 use std::net::SocketAddr;
 
 use open_common::{Error, MasterConfig, Result};
-use tokio::sync::oneshot;
+use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 /// Handle to a running `open-master` server instance.
 pub struct MasterHandle {
     addr: SocketAddr,
-    shutdown_tx: Option<oneshot::Sender<()>>,
+    http_addr: Option<SocketAddr>,
+    shutdown_tx: watch::Sender<()>,
     task: JoinHandle<Result<()>>,
 }
 
@@ -21,10 +23,12 @@ impl MasterHandle {
         self.addr
     }
 
-    pub async fn shutdown(mut self) -> Result<()> {
-        if let Some(tx) = self.shutdown_tx.take() {
-            let _ = tx.send(());
-        }
+    pub fn http_addr(&self) -> Option<SocketAddr> {
+        self.http_addr
+    }
+
+    pub async fn shutdown(self) -> Result<()> {
+        drop(self.shutdown_tx);
         self.task
             .await
             .map_err(|err| Error::Internal(format!("master task join failed: {err}")))?
@@ -44,6 +48,8 @@ pub async fn start(config: MasterConfig) -> Result<MasterHandle> {
     }
     let listener = tokio::net::TcpListener::bind(config.listen_addr).await?;
     let addr = listener.local_addr()?;
+    let http_listener = http::bind(&config).await?;
+    let http_addr = http_listener.as_ref().map(|l| l.local_addr()).transpose()?;
     let store = open_consensus::StateStore::open(&config.data_dir, Default::default())?;
     let (node, transport) = raft::start(&config.raft, &config.data_dir, store.clone()).await?;
     let svc = service::Service {
@@ -71,20 +77,37 @@ pub async fn start(config: MasterConfig) -> Result<MasterHandle> {
             }
         }
     });
-    let (tx, rx) = oneshot::channel();
+    let (tx, mut rx) = watch::channel(());
     let task = tokio::spawn(async move {
-        let res = tonic::transport::Server::builder()
-            .add_service(MountServiceServer::new(svc.clone()))
-            .add_service(ClusterServiceServer::new(svc.clone()))
-            .add_service(JobServiceServer::new(svc))
-            .serve_with_incoming_shutdown(
-                tonic::transport::server::TcpIncoming::from_listener(listener, true, None)
-                    .expect("pre-bound TCP listener"),
-                async {
-                    let _ = rx.await;
-                },
-            )
-            .await;
+        // Closing the handle stops both listeners before the scheduler and Raft.
+        let mut http_rx = rx.clone();
+        let http_svc = svc.clone();
+        let http = async move {
+            if let Some(listener) = http_listener {
+                axum::serve(listener, http::router(http_svc))
+                    .with_graceful_shutdown(async move {
+                        let _ = http_rx.changed().await;
+                    })
+                    .await?;
+            }
+            Ok::<_, Error>(())
+        };
+        let grpc = async move {
+            tonic::transport::Server::builder()
+                .add_service(MountServiceServer::new(svc.clone()))
+                .add_service(ClusterServiceServer::new(svc.clone()))
+                .add_service(JobServiceServer::new(svc))
+                .serve_with_incoming_shutdown(
+                    tonic::transport::server::TcpIncoming::from_listener(listener, true, None)
+                        .expect("pre-bound TCP listener"),
+                    async move {
+                        let _ = rx.changed().await;
+                    },
+                )
+                .await
+                .map_err(|e| Error::Internal(e.to_string()))
+        };
+        let res = tokio::try_join!(grpc, http);
         scheduler.abort();
         let _ = scheduler.await;
         expiry.abort();
@@ -93,11 +116,12 @@ pub async fn start(config: MasterConfig) -> Result<MasterHandle> {
         node.shutdown()
             .await
             .map_err(|e| Error::Consensus(e.to_string()))?;
-        res.map_err(|e| Error::Internal(e.to_string()))
+        res.map(|_| ())
     });
     Ok(MasterHandle {
         addr,
-        shutdown_tx: Some(tx),
+        http_addr,
+        shutdown_tx: tx,
         task,
     })
 }
