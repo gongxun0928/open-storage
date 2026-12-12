@@ -1,5 +1,6 @@
 mod backend;
 mod hot;
+mod import;
 mod lazy;
 mod machine;
 #[path = "../../master/src/raft.rs"]

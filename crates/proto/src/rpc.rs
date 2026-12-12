@@ -270,6 +270,7 @@ mod tests {
                 total_blocks: 100,
                 done_blocks: 60,
                 failed_blocks: 1,
+                ..Default::default()
             }),
         });
         roundtrip(master::GetJobStatusRequest { job_id: u64::MAX });
@@ -416,6 +417,7 @@ mod tests {
             (JobKind::Load, 1, "JOB_KIND_LOAD"),
             (JobKind::Free, 2, "JOB_KIND_FREE"),
             (JobKind::Replicate, 3, "JOB_KIND_REPLICATE"),
+            (JobKind::Import, 4, "JOB_KIND_IMPORT"),
         ];
         for (kind, value, name) in kinds {
             assert_eq!(kind as i32, value);

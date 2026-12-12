@@ -885,6 +885,12 @@ impl MetaService for ShardServer {
         }))
     }
 
+    async fn import_page(
+        &self,
+        _: Request<metastore::ImportPageRequest>,
+    ) -> Result<Response<metastore::ImportPageResponse>, Status> {
+        Err(Status::unimplemented("master-only RPC"))
+    }
     async fn import(
         &self,
         request: Request<metastore::ImportRequest>,

@@ -65,8 +65,6 @@ async fn run(command: cli::Command) -> anyhow::Result<()> {
         #[cfg(feature = "role-client")]
         cli::Command::Mount(args) => client::mount(args).await,
         #[cfg(feature = "role-client")]
-        cli::Command::Import(args) => client::import(args).await,
-        #[cfg(feature = "role-client")]
         cli::Command::Refresh(args) => client::refresh(args).await,
         #[cfg(feature = "role-client")]
         cli::Command::Ls(args) => client::ls(args).await,

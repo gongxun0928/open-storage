@@ -407,3 +407,101 @@ async fn authenticated_roles_read_with_rotated_mount_credentials() -> anyhow::Re
     master.shutdown().await?;
     Ok(())
 }
+
+#[cfg(all(
+    test,
+    feature = "role-master",
+    feature = "role-metastore",
+    feature = "role-client"
+))]
+#[tokio::test]
+async fn async_import_checkpoints_nested_metadata_without_workers() -> anyhow::Result<()> {
+    use open_common::{
+        ClientConfig, DEFAULT_BLOCK_SIZE, MasterConfig, MetaBackend, MetaStoreConfig, MountConfig,
+    };
+    let dir = tempfile::tempdir()?;
+    let ephemeral = "127.0.0.1:0".parse()?;
+    let reserved = std::net::TcpListener::bind(ephemeral)?;
+    let mut master_cfg = MasterConfig {
+        internal_token: open_common::config::InternalToken("test".into()),
+        listen_addr: ephemeral,
+        data_dir: dir.path().join("master"),
+        metastore_addrs: vec![format!("http://{}", reserved.local_addr()?)],
+        ..Default::default()
+    };
+    master_cfg.raft.peers.insert(1, ephemeral);
+    let master = open_master::start(master_cfg).await?;
+    let endpoint = format!("http://{}", master.addr());
+    let mut meta_cfg = MetaStoreConfig {
+        internal_token: open_common::config::InternalToken("test".into()),
+        listen_addr: reserved.local_addr()?,
+        master_addr: endpoint.clone(),
+        backend: MetaBackend::Memory,
+        data_dir: dir.path().join("meta"),
+        ..Default::default()
+    };
+    drop(reserved);
+    meta_cfg.raft.peers.insert(1, ephemeral);
+    let store = std::sync::Arc::new(open_ufs::MockUfs::new());
+    for i in 0..2100 {
+        store.put(&format!("train/a/b/{i:04}"), b"x");
+    }
+    store.put("train/empty/", b"");
+    store.put("train/z", b"last");
+    let meta = open_metastore::start_with_ufs_factory(
+        meta_cfg,
+        std::sync::Arc::new(move |_| Ok(store.clone())),
+    )
+    .await?;
+    let fs = open_client::CacheFileSystem::connect(ClientConfig {
+        master_addr: endpoint,
+        ..Default::default()
+    })
+    .await?;
+    let mount = fs
+        .create_mount(
+            "ds",
+            &MountConfig {
+                endpoint: "http://localhost".into(),
+                region: "r".into(),
+                bucket: "bucket".into(),
+                prefix: String::new(),
+                credentials: open_common::UfsCredentials::Reference("test".into()),
+                block_size: DEFAULT_BLOCK_SIZE,
+            },
+        )
+        .await?;
+    use open_client::JobState;
+    let first = fs.stat("/ds/train/a/b/0000").await?;
+    assert!(matches!(
+        fs.import_async("/ds-other/train").await,
+        Err(open_common::Error::NotFound(_))
+    ));
+    let job = fs.import_async("/ds/train").await?;
+    assert_eq!(job.mount_id, mount.mount_id);
+    assert_eq!(job.path, "/ds/train");
+    assert_eq!(job.job_id, 1);
+    assert_eq!(job.state, JobState::Pending);
+    assert!(job.recursive);
+    let done = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let j = fs.get_job_status(job.job_id).await.unwrap();
+            if !matches!(j.state, JobState::Pending | JobState::Running) {
+                break j;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await?;
+    assert_eq!(done.state, JobState::Succeeded, "{}", done.error);
+    assert_eq!(done.progress.imported_files, 2101);
+    assert_eq!(done.progress.completed_dirs, 4);
+    assert_eq!(done.progress.done_blocks, 0);
+    assert_eq!(fs.stat("/ds/train/a/b/0000").await?, first);
+    assert_eq!(fs.readdir("/ds/train/a/b").await?.len(), 2100);
+    assert!(fs.readdir("/ds/train/empty").await?.is_empty());
+    assert_eq!(fs.stat("/ds/train/z").await?.size, 4);
+    meta.shutdown().await?;
+    master.shutdown().await?;
+    Ok(())
+}

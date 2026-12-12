@@ -109,6 +109,10 @@ impl ClusterSnapshot for Lab {
 }
 #[async_trait]
 impl MetaLister for Lab {
+    async fn import_page(&self, job: &JobRecord, _: &View) -> Result<(Vec<u8>, bool), Status> {
+        self.pages.lock().push(job.list_cursor.clone());
+        Ok((vec![1], !job.list_cursor.is_empty()))
+    }
     async fn page(&self, job: &JobRecord, _: &View) -> Result<Page, Status> {
         self.pages.lock().push(job.list_cursor.clone());
         let first = job.list_cursor.is_empty();
@@ -260,4 +264,24 @@ async fn explicit_replication_count_includes_primary() {
     assert_eq!(calls.len(), 2);
     assert_eq!(calls[0].1.kind(), m::JobKind::Load);
     assert_eq!(calls[1].1.kind(), m::JobKind::Replicate);
+}
+
+#[tokio::test]
+async fn import_resumes_from_checkpoint_and_skips_workers() {
+    let lab = Lab::new(JobKind::Import);
+    lab.scheduler().tick().await.unwrap();
+    assert_eq!(lab.job.lock().state, JobState::Running);
+    lab.term.store(2, SeqCst);
+    lab.scheduler().tick().await.unwrap();
+    assert_eq!(*lab.pages.lock(), [vec![], vec![1]]);
+    assert_eq!(lab.job.lock().state, JobState::Succeeded);
+    assert!(lab.sent.lock().is_empty());
+
+    let lab = Lab::new(JobKind::Import);
+    lab.scheduler().tick().await.unwrap();
+    lab.scheduler().cancel(1).await.unwrap();
+    lab.scheduler().tick().await.unwrap();
+    assert_eq!(lab.job.lock().state, JobState::Cancelled);
+    assert_eq!(lab.pages.lock().len(), 1);
+    assert!(lab.cancelled.lock().is_empty());
 }

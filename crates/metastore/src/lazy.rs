@@ -1,7 +1,7 @@
 use crate::{
-    backend::fetch,
-    service::{Service, status, valid},
-    tree::{Inode, Object},
+    backend::{child_key, fetch},
+    service::{Service, internal, status, valid},
+    tree::Inode,
 };
 use open_common::{Error, ROOT_INODE_ID};
 use open_proto::rpc::pb::master::v1::MountInfo;
@@ -9,9 +9,19 @@ use open_ufs::{ListEntry, ObjectStore};
 use std::{sync::Arc, time::Instant};
 use tonic::Status;
 
-pub(crate) enum Listed<'a> {
-    Directory,
-    File(&'a ListEntry),
+// Only this contiguous range has been enumerated. A point lookup outside
+// it may have persisted a child without discovering any of its neighbours.
+#[derive(Clone)]
+pub(crate) struct Coverage {
+    at: Instant,
+    after: String,
+    // Relative UFS key, including the trailing slash on a directory. None = EOF.
+    through: Option<String>,
+}
+
+pub(crate) enum Listing {
+    Forward,
+    Ready(Option<String>),
 }
 
 impl Service {
@@ -87,56 +97,46 @@ impl Service {
         parent: u64,
         name: &str,
         path: &str,
-        listed: Option<Listed<'_>>,
     ) -> Result<Inode, Status> {
         let _guard = self.lock(m.mount_id, path).lock().await;
         if let Some(n) = self.child(parent, name).map_err(status)? {
             return Ok(n);
         }
         let key = (m.mount_id, path.to_owned());
-        let object = match listed {
-            Some(Listed::Directory) => None,
-            Some(Listed::File(entry)) => Some(match &entry.etag {
-                Some(etag) => Object {
-                    etag: etag.clone(),
-                    size: entry.size,
-                    mtime: entry.mtime_ms.unwrap_or_default(),
-                },
-                None => u.stat(path).await.map_err(status)?.into(),
-            }),
-            None => {
-                if self
-                    .cache
-                    .read()
-                    .missing
-                    .get(&key)
-                    .is_some_and(|t| t.elapsed() < self.negative_ttl)
-                {
+        if self
+            .cache
+            .read()
+            .missing
+            .get(&key)
+            .is_some_and(|t| t.elapsed() < self.negative_ttl)
+        {
+            return Err(Status::not_found("entry missing"));
+        }
+        let object = match u.stat(path).await {
+            Ok(meta) => Some(meta.into()),
+            Err(Error::NotFound(_)) => {
+                if !u.has_prefix(&format!("{path}/")).await.map_err(status)? {
+                    let mut cache = self.cache.write();
+                    if cache.swept.is_none_or(|t| t.elapsed() >= self.negative_ttl) {
+                        cache.missing.retain(|_, t| t.elapsed() < self.negative_ttl);
+                        cache.swept = Some(Instant::now());
+                    }
+                    cache.missing.insert(key, Instant::now());
                     return Err(Status::not_found("entry missing"));
                 }
-                match u.stat(path).await {
-                    Ok(meta) => Some(meta.into()),
-                    Err(Error::NotFound(_)) => {
-                        let page = u
-                            .list_directory(&format!("{path}/"), None)
-                            .await
-                            .map_err(status)?;
-                        if page.entries.is_empty() {
-                            let mut cache = self.cache.write();
-                            if cache.swept.is_none_or(|t| t.elapsed() >= self.negative_ttl) {
-                                cache.missing.retain(|_, t| t.elapsed() < self.negative_ttl);
-                                cache.swept = Some(Instant::now());
-                            }
-                            cache.missing.insert(key, Instant::now());
-                            return Err(Status::not_found("entry missing"));
-                        }
-                        None
-                    }
-                    Err(err) => return Err(status(err)),
-                }
+                None
             }
+            Err(err) => return Err(status(err)),
         };
-        self.persist(m, path, 0, object).await?;
+        if let Err(e) = self.persist(m, path, 0, object).await {
+            // A page may have populated this child while the point lookup
+            // was waiting on UFS.
+            if e.code() != tonic::Code::FailedPrecondition
+                || self.child(parent, name).map_err(status)?.is_none()
+            {
+                return Err(e);
+            }
+        }
         self.cache.write().missing.remove(&key);
         self.child(parent, name)
             .map_err(status)?
@@ -146,79 +146,109 @@ impl Service {
     pub(crate) async fn load_directory(
         &self,
         dir: &Inode,
+        after: &str,
         materialize: bool,
-    ) -> Result<bool, Status> {
+    ) -> Result<Listing, Status> {
         let _guard = self.listings[dir.id as usize % self.listings.len()]
             .lock()
             .await;
         drop(self.registry(dir.mount).await?);
-        if self
+        let prefix = self.child_prefix(dir).map_err(status)?;
+        let key = crate::tree::listed_key(dir.mount, prefix.trim_end_matches('/'));
+        if self.db.backend.get(&key).map_err(internal)?.is_some() {
+            return Ok(Listing::Ready(None));
+        }
+        let mut coverage = self
             .cache
             .read()
             .listed
             .get(&dir.id)
-            .is_some_and(|t| t.elapsed() < self.listing_ttl)
-        {
-            return Ok(true);
+            .filter(|c| {
+                c.at.elapsed() < self.listing_ttl
+                    && c.after.as_str() <= after
+                    && c.through.as_deref().is_none_or(|end| after <= end)
+            })
+            .cloned();
+        let mut start = child_key(dir.id, after);
+        if !after.is_empty() {
+            start.push(0);
         }
-        let prefix = self.child_prefix(dir).map_err(status)?;
-        let key = crate::tree::listed_key(dir.mount, prefix.trim_end_matches('/'));
-        if self
-            .db
-            .backend
-            .get(&key)
-            .map_err(crate::service::internal)?
-            .is_some()
-        {
-            return Ok(true);
-        }
-        if !materialize {
-            return Ok(false);
-        }
-        let (m, u) = self.mount(dir.mount).await?;
-        let mut token = None;
-        let mut previous = String::new();
+        let base = child_key(dir.id, "");
         loop {
-            let page = u
+            let mut resume = after;
+            if let Some(c) = &coverage {
+                let Some(end) = &c.through else {
+                    return Ok(Listing::Ready(None));
+                };
+                // A short page is valid. Never fill it with children discovered
+                // by point lookup beyond the known UFS boundary.
+                if self
+                    .db
+                    .backend
+                    .scan(&start, &base, 1)
+                    .map_err(internal)?
+                    .first_key_value()
+                    .is_some_and(|(k, _)| &k[base.len()..] <= end.as_bytes())
+                {
+                    return Ok(Listing::Ready(Some(end.clone())));
+                }
+                resume = end;
+            }
+            if !materialize {
+                return Ok(Listing::Forward);
+            }
+            let (m, u) = self.mount(dir.mount).await?;
+            let token = (!resume.is_empty()).then(|| format!("{prefix}{resume}"));
+            let mut page = u
                 .list_directory(&prefix, token.as_deref())
                 .await
                 .map_err(status)?;
-            for entry in page.entries {
-                let rel = entry
-                    .path
-                    .strip_prefix(&prefix)
-                    .ok_or_else(|| Status::internal("unexpected listing prefix"))?;
-                let (name, kind) = match rel.split_once('/') {
-                    Some((name, _)) => (name, Listed::Directory),
-                    None => (rel, Listed::File(&entry)),
-                };
-                if rel.is_empty() {
-                    continue;
+            let through = match page.next_token {
+                None => None,
+                Some(raw) => {
+                    let end = raw
+                        .strip_prefix(&prefix)
+                        .filter(|end| *end > resume)
+                        .ok_or_else(|| Status::internal("invalid UFS directory continuation"))?;
+                    // Object keys sort "a-" before "a/", while ReadDir sorts
+                    // "a" first. Only prefixes of the boundary key can straddle
+                    // that ordering change. Probe those prefixes before publishing.
+                    for (i, byte) in end.bytes().enumerate() {
+                        if i == 0 || byte >= b'/' {
+                            continue;
+                        }
+                        let name = &end[..i];
+                        if name <= resume || !valid(name) {
+                            continue;
+                        }
+                        let path = format!("{prefix}{name}/");
+                        if u.has_prefix(&path).await.map_err(status)? {
+                            page.entries.push(ListEntry {
+                                path,
+                                size: 0,
+                                etag: None,
+                                mtime_ms: None,
+                            });
+                        }
+                    }
+                    Some(end.to_owned())
                 }
-                if name.is_empty() || !valid(name) {
-                    return Err(Status::failed_precondition("invalid object name"));
-                }
-                if previous == name {
-                    continue;
-                }
-                self.discover(
-                    &m,
-                    u.as_ref(),
-                    dir.id,
-                    name,
-                    &format!("{prefix}{name}"),
-                    Some(kind),
-                )
-                .await?;
-                previous.clear();
-                previous.push_str(name);
-            }
-            token = page.next_token;
-            if token.is_none() {
-                break;
-            }
+            };
+            self.ingest(
+                &m,
+                u.as_ref(),
+                &prefix,
+                page.entries,
+                crate::import::ImportMode::Lazy,
+            )
+            .await?;
+            let next = Coverage {
+                at: coverage.as_ref().map_or_else(Instant::now, |c| c.at),
+                after: coverage.map_or_else(|| after.to_owned(), |c| c.after),
+                through,
+            };
+            self.cache.write().listed.insert(dir.id, next.clone());
+            coverage = Some(next);
         }
-        self.cache.write().listed.insert(dir.id, Instant::now());
-        Ok(true)
     }
 }

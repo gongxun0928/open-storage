@@ -1018,7 +1018,8 @@ async fn job_calls_reach_the_master_and_come_back_typed() {
             JobProgress {
                 total_blocks: 300,
                 done_blocks: 120,
-                failed_blocks: 0
+                failed_blocks: 0,
+                ..Default::default()
             }
         )
     );

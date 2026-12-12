@@ -466,7 +466,8 @@ impl CacheFileSystem {
     /// Entries come in ascending name order. A page starts with the first
     /// entry whose name is greater than `page_token` — the `next_page_token`
     /// of the page before, empty for the first — and holds at most `limit`
-    /// entries, or as many as the MetaStore allows in a page.
+    /// entries. A short page can have a continuation. Zero selects the
+    /// server default of 1000 for ordinary directory listings.
     ///
     /// Walking a large directory a page at a time, and starting from a name,
     /// is what keeps a listing of it cheap; see [`Self::read_dir`] for the

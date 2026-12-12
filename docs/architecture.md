@@ -120,9 +120,11 @@ M0 冻结 3 份 `.proto` 文件（package 分别为 `open.master.v1`、`open.met
 1. **`master.proto`**：
    - `MountService`：`CreateMount` / `DeleteMount` / `ListMounts` / `UpdateMountCredentials`。公开返回值省略凭据。MetaStore 通过认证后的 `SyncMounts` 获取完整配置，Worker 通过认证后的注册和心跳同步。
    - `ClusterService`：`RegisterWorker` / `Heartbeat`（返回 `SlotTable` 增量/全量、`Mount` 表修订、`MetaRoute`）/ `GetTopology`
-   - `JobService`：`SubmitJob(kind: Load|Free|Replicate, mount_id, target_path, recursive, replicas, bandwidth_limit)` / `GetJobStatus` / `CancelJob`
+   - `JobService`：`SubmitJob(kind: Load|Free|Replicate|Import, mount_id, target_path, recursive, replicas, bandwidth_limit)` / `GetJobStatus` / `CancelJob`
+   - `Import` 任务支持绝对路径。Master 在提交时将挂载名解析为固定 ID，按页调用 MetaStore 的内部 `ImportPage`，把游标和计数一起保存到任务检查点。该任务无需 Worker。
 2. **`metastore.proto`**：
-   - `MetaService`：`Lookup` / `GetAttr` / `ReadDir` / `Import` / `Refresh(inode_id, expected_version)`
+   - `MetaService`：`Lookup` / `GetAttr` / `ReadDir` / `Import` / `ImportPage` / `Refresh(inode_id, expected_version)`
+   - `ReadDir` 只返回已列举范围内的直接子项。惰性列举与主动导入共享批量写入逻辑，只有主动遍历完成的目录才持久化完成标记。
 3. **`worker.proto`**：
    - `WorkerControlService`：`SubmitTask(job_id, task_id, kind: Load|Free|Replicate, blocks, source_peer_hint)` / `CancelJob(job_id)` / `GetWorkerStats`
 

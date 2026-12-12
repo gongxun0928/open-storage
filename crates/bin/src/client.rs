@@ -8,7 +8,7 @@ use open_common::{ClientConfig, MountConfig, UfsCredentials};
 use tokio::io::AsyncWriteExt;
 
 use crate::cli::{
-    CatArgs, ImportArgs, JobArgs, JobCommand, LsArgs, MountArgs, MountCommand, MountCreateArgs,
+    CatArgs, JobArgs, JobCommand, LsArgs, MountArgs, MountCommand, MountCreateArgs,
     MountDeleteArgs, MountListArgs, RefreshArgs, StatArgs,
 };
 
@@ -109,12 +109,21 @@ fn job_fields(info: &JobInfo) -> Vec<String> {
         field("mount_id", info.mount_id),
         field("path", &info.path),
         field("recursive", info.recursive),
-        field("replicas", info.replicas),
-        field("bandwidth_limit", info.bandwidth_limit),
-        field("blocks_done", info.progress.done_blocks),
-        field("blocks_total", info.progress.total_blocks),
-        field("blocks_failed", info.progress.failed_blocks),
     ];
+    if info.kind == open_client::JobKind::Import {
+        fields.extend([
+            field("imported_files", info.progress.imported_files),
+            field("completed_dirs", info.progress.completed_dirs),
+        ]);
+    } else {
+        fields.extend([
+            field("replicas", info.replicas),
+            field("bandwidth_limit", info.bandwidth_limit),
+            field("blocks_done", info.progress.done_blocks),
+            field("blocks_total", info.progress.total_blocks),
+            field("blocks_failed", info.progress.failed_blocks),
+        ]);
+    }
     if !info.error.is_empty() {
         fields.push(field("error", &info.error));
     }
@@ -191,17 +200,6 @@ pub async fn mount(args: MountArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Bring the objects of a mount into the namespace.
-pub async fn import(args: ImportArgs) -> anyhow::Result<()> {
-    let stats = connect(&args.cluster.master)
-        .await?
-        .import(args.mount_id, &args.ufs_rel_path, args.recursive)
-        .await?;
-    print(&field("imported_files", stats.files))?;
-    print(&field("imported_dirs", stats.dirs))?;
-    Ok(())
-}
-
 /// Look at a file's object again, and report what moved on.
 pub async fn refresh(args: RefreshArgs) -> anyhow::Result<()> {
     let fs = connect(&args.cluster.master).await?;
@@ -225,20 +223,36 @@ pub async fn refresh(args: RefreshArgs) -> anyhow::Result<()> {
 
 /// List a directory.
 pub async fn ls(args: LsArgs) -> anyhow::Result<()> {
-    let entries = connect(&args.cluster.master)
-        .await?
-        .readdir(&args.path)
-        .await?;
-    print("inode\tkind\tname\n")?;
-    for entry in entries {
-        print(&format!(
-            "{}\t{}\t{}\n",
-            entry.inode_id,
-            kind(entry.kind),
-            entry.name
-        ))?;
+    use std::io::Write;
+    let fs = connect(&args.cluster.master).await?;
+    let dir = fs.stat(&args.path).await?;
+    if dir.kind != InodeKind::Directory {
+        anyhow::bail!("{} is not a directory", args.path);
     }
-    Ok(())
+    let mut token = String::new();
+    let mut output = String::from("inode\tkind\tname\n");
+    loop {
+        let page = fs.read_dir_page(dir.inode_id, &token, 0).await?;
+        for entry in page.entries {
+            use std::fmt::Write;
+            writeln!(
+                output,
+                "{}\t{}\t{}",
+                entry.inode_id,
+                kind(entry.kind),
+                entry.name
+            )?;
+        }
+        match std::io::stdout().lock().write_all(output.as_bytes()) {
+            Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => return Ok(()),
+            result => result?,
+        }
+        output.clear();
+        token = page.next_page_token;
+        if token.is_empty() {
+            return Ok(());
+        }
+    }
 }
 
 /// Show the attributes of a file or directory.
@@ -279,6 +293,13 @@ pub async fn cat(args: CatArgs) -> anyhow::Result<()> {
 /// Hand work to the Master, and ask how it goes.
 pub async fn job(args: JobArgs) -> anyhow::Result<()> {
     match args.command {
+        JobCommand::Import(args) => {
+            let info = connect(&args.cluster.master)
+                .await?
+                .import_async(&args.path)
+                .await?;
+            print(&job_fields(&info).concat())
+        }
         JobCommand::Submit(args) => submit(&args.cluster.master, args.spec()).await,
         JobCommand::Status(args) => {
             let info = connect(&args.cluster.master)
@@ -390,7 +411,8 @@ mod tests {
                 open_client::JobProgress {
                     total_blocks: 300,
                     done_blocks: 120,
-                    failed_blocks: 0
+                    failed_blocks: 0,
+                    ..Default::default()
                 }
             ))
             .join(""),
