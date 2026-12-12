@@ -475,7 +475,7 @@ umount /mnt/open-store && open-store fuse --master http://10.0.0.100:9000 --moun
 | `OpenStoreDiskOffline` | Worker 日志里的 `cache disk offline`（掉了）或 `cache disk unavailable`（启动时没打开） | 挂载丢了就恢复挂载；盘坏了就换盘，换上的新盘是空目录，自动生成新的 `disk_id`。**下线的盘恢复后需要重启 Worker 才会重新启用** |
 | `OpenStoreCacheWriteFailed` | 日志里的 `cache write failed`：是 `no healthy cache disk`、盘满，还是 `block was not admitted to disk cache` | 盘满了：调小 `capacity_bytes` 或扩盘，改了要重启。`not admitted` 且盘没满：并发回源丢写（第 8 节第 6 条），降低并发等修复 |
 | `OpenStoreHitRatioDrop` | 是不是刚做过 Free / 升级 / 扩缩容；数据集是否大过缓存总容量 | 预期的就等它回来；数据集大于缓存时命中率上限就是容量比，考虑加盘 |
-| `OpenStoreStaleVersionSpike` | 对象存储侧有没有在批量覆盖；客户端是否长时间持有打开的句柄 | 批量写入期间会触发，属于设计行为：宁可报错也不混版本。写入结束后重新打开文件即可 |
+| `OpenStoreStaleVersionSpike` | 对象存储侧有没有在批量覆盖；客户端是否长时间持有打开的句柄 | 批量写入期间会触发，属于设计行为：宁可报错也不混版本。写入结束后主动刷新，核对目标 ETag 并重新打开文件 |
 | 读报错 `does not answer` | Worker 进程在不在、端口通不通 | Worker 挂了会自动被剔除并重排槽位（`worker_timeout_ms` 后）；期间落在它身上的槽位读失败 |
 
 ### 6.2 缓存管理
@@ -493,11 +493,19 @@ open-store load --master http://10.0.0.100:9000 1 train/ --recursive --replicas 
 
 ### 6.3 对象被改写之后
 
-对象存储里的对象被覆盖后，旧的 `file_version` 读到会得到 `StaleVersion`。已交付 0 字节时客户端自动刷新重试一次；已交付过字节则直接报错，绝不拼接两个版本。要主动跟上新版本：
+**一致性边界**。UFS 是数据源。外部覆盖不会主动通知缓存，全部命中时可以一直读到旧版本。懒加载只有在回源校验发现 ETag 不匹配时才知道对象已变化。不要依赖下一次读取来发布更新。
+
+**业务更新流程**。对同一对象串行执行覆盖，等待 UFS 写入成功并可读，再主动刷新元数据：
 
 ```bash
 open-store refresh --master http://10.0.0.100:9000 /ds/train/part-000.bin
 ```
+
+核对返回的 ETag 与业务写入的目标版本。并发刷新可能返回其他请求已提交的版本，超时或结果不符时应重新查询并核对，不能直接宣布发布成功。`free` 只释放数据块，不更新文件版本。需要预热时，在确认刷新后执行 `load`。
+
+**单文件原子发布的目标语义**。以 MetaStore 提交该文件的新版本、ETag 和大小为切换点。与切换重叠的打开操作可绑定旧版或新版。发布成功后新打开的读者应绑定新版或更新的版本。已经绑定旧版的句柄或请求可以读完旧版，旧块无法取得时必须报错，不能用新版补齐。已输出部分内容的流失败后，调用方应丢弃本次结果并重新打开。多次独立 Range GET 需要调用方用同一个 ETag 做 `If-Match`。该边界不覆盖整目录、多个文件或 UFS 写入与元数据提交之间的时间窗口。
+
+**读取冲突处理**。SDK 在检测到版本冲突时返回 `StaleVersion`，不会自动刷新元数据。FUSE 返回 I/O 错误。S3 GET 在响应开始前返回 `InternalError`，开始后中断传输。客户端重试前应确认业务已经发布目标版本。启用客户端属性缓存或 FUSE 内核缓存时，还需验证发布后的失效行为，仅靠 TTL 无法保证切换后立即可见。
 
 ### 6.4 凭据轮换与卸载
 

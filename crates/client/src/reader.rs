@@ -8,8 +8,7 @@ use std::{
 };
 
 use bytes::{Buf, Bytes};
-use futures::future::BoxFuture;
-use open_common::{Error, Result};
+use open_common::Error;
 use tokio::io::{AsyncRead, AsyncSeek, ReadBuf, SeekFrom};
 
 use crate::{BlockStream, OpenFile, types::InodeAttr};
@@ -22,24 +21,11 @@ use crate::{BlockStream, OpenFile, types::InodeAttr};
 ///
 /// # One version per reader
 ///
-/// The first read settles the version, by the rule of
-/// [`OpenFile::read_stream`]: a stale answer before any byte is out starts
-/// that read over on the refreshed version. Every read after that, wherever a
-/// seek took the reader, comes from that same version. A worker finding it
-/// stale later on fails the read, and every read after it: a reader never
-/// moves on to another version, so it never hands out bytes of two as one
-/// file. Open the file again to read the newer one.
-///
-/// Until the first read nothing is settled. Seeking from the end of the file
-/// goes by the size of the version the file was opened at, and
-/// [`OpenFileReader::attr`] reports that version.
+/// Reads and seeks use the version pinned at open. Failure is terminal.
 pub struct OpenFileReader {
-    /// The version being read: the one the first read settled on.
     file: OpenFile,
     /// Where the next read starts.
     pos: u64,
-    /// Whether a piece was handed out: the version is settled from then on.
-    settled: bool,
     range: Range,
     /// What is left of the piece being handed out.
     piece: Bytes,
@@ -51,9 +37,6 @@ pub struct OpenFileReader {
 enum Range {
     /// Nothing is being read; the next read opens a range where `pos` is.
     Closed,
-    /// The first piece is being read, which settles the version.
-    Starting(BoxFuture<'static, Result<(InodeAttr, Option<Bytes>, BlockStream)>>),
-    /// Pieces are coming, all of the settled version.
     Open(BlockStream),
     /// The end of the file is reached; a seek opens the next range.
     Ended,
@@ -65,7 +48,6 @@ impl OpenFileReader {
         Self {
             file,
             pos: 0,
-            settled: false,
             range: Range::Closed,
             piece: Bytes::new(),
             failure: None,
@@ -74,10 +56,6 @@ impl OpenFileReader {
 
     /// The attributes of the version being read: the inode, its ETag, size
     /// and block size.
-    ///
-    /// Until the first read these are the attributes the file was opened at;
-    /// from then on those of the version the reader settled on, which may be
-    /// a newer one.
     pub fn attr(&self) -> &InodeAttr {
         self.file.attr()
     }
@@ -133,34 +111,10 @@ impl AsyncRead for OpenFileReader {
             }
             match &mut this.range {
                 Range::Closed => {
-                    let file = this.file.clone();
-                    this.range = if this.settled {
-                        // The version is settled: this range comes from it, come what may.
-                        Range::Open(file.settled_stream(this.pos, u64::MAX))
-                    } else {
-                        let pos = this.pos;
-                        Range::Starting(Box::pin(async move { file.stream(pos, u64::MAX).await }))
-                    };
-                }
-                Range::Starting(starting) => {
-                    let started = ready!(starting.as_mut().poll(cx));
-                    this.range = match started {
-                        Ok((version, piece, pieces)) => {
-                            // A start-over went to a newer version: this
-                            // reader reads that one from here on.
-                            if version != *this.file.attr() {
-                                this.file = this.file.on_version(version);
-                            }
-                            this.settled |= piece.is_some();
-                            this.piece = piece.unwrap_or_default();
-                            Range::Open(pieces)
-                        }
-                        Err(error) => return this.fail(error),
-                    };
+                    this.range = Range::Open(this.file.read_stream(this.pos, u64::MAX));
                 }
                 Range::Open(pieces) => match ready!(pieces.as_mut().poll_next(cx)) {
                     Some(Ok(piece)) => {
-                        this.settled = true;
                         this.piece = piece;
                     }
                     Some(Err(error)) => return this.fail(error),

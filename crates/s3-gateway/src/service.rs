@@ -272,30 +272,16 @@ impl S3 for Gateway {
             range,
             ..
         } = req.input;
-        let mut file = self.object(&bucket, &key).await?;
-        let mut refreshed = false;
-        let (offset, len, first, rest) = loop {
-            let attr = file.attr();
-            check_conditions(if_match.clone(), if_none_match.clone(), &attr.etag)?;
-            let (offset, len) = match &range {
-                None => (0, attr.size),
-                Some(range) => byte_range(range, attr.size)?,
-            };
-            let len = len.min(attr.size - offset);
-            let mut rest = file.settled_stream(offset, len);
-            match rest.next().await.transpose() {
-                Err(Error::StaleVersion(_)) if !refreshed => {
-                    let version = self
-                        .fs
-                        .refresh(attr.inode_id, attr.file_version)
-                        .await
-                        .map_err(internal)?;
-                    file = self.fs.open_attr(version).map_err(internal)?;
-                    refreshed = true;
-                }
-                result => break (offset, len, result.map_err(internal)?, rest),
-            }
+        let file = self.object(&bucket, &key).await?;
+        let attr = file.attr();
+        check_conditions(if_match, if_none_match, &attr.etag)?;
+        let (offset, len) = match &range {
+            None => (0, attr.size),
+            Some(range) => byte_range(range, attr.size)?,
         };
+        let len = len.min(attr.size - offset);
+        let mut rest = file.read_stream(offset, len);
+        let first = rest.next().await.transpose().map_err(internal)?;
         let version = file.attr();
         let body = BodyStream {
             object: format!("s3://{bucket}/{key}"),
@@ -376,12 +362,10 @@ fn internal(error: Error) -> S3Error {
     match error {
         // The mount is gone, so the bucket is.
         Error::InvalidMount(_) => s3_error!(NoSuchBucket),
-        // The object moved on again while it was being opened. Asking once
-        // more gets the newest version.
         Error::StaleVersion(_) => s3_error!(
             error,
             InternalError,
-            "The object changed while it was being opened; ask for it again"
+            "The published object version is unavailable"
         ),
         error => s3_error!(error, InternalError),
     }

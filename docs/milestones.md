@@ -64,7 +64,7 @@
    - 打开文件或发起逻辑读时，从 `open-metastore` 获取 `(mount_id, ufs_rel_path, inode_id, file_version, etag, size, block_size)`。
    - 后续读每一块都携带 `(mount_id, ufs_rel_path, inode_id, file_version, etag, block_idx)`：
      - **全缓存热读**：未触发刷新且块全命中时，直接读缓存（0 S3 请求）；`import`/`refresh` 提交后新打开立即看到新 `file_version`。
-     - **遇 `412 PreconditionFailed`（S3 被外部覆盖）**：若尚未向调用方交付任何字节，刷一次 `open-metastore` 拿新 `file_version` 整次重试 1 次；若已交付部分字节（例如块 0 已返回、块 1 遇 `412`），**直接报错中止，绝不拼凑半新半旧混版数据**。
+     - **回源遇 `412 PreconditionFailed`**。读取返回版本冲突，不自动刷新或重试。业务显式发布新版本后重新打开文件。
 2. **Worker 回源凭据**：
    - `open-master` 的 Raft 状态机是 Mount 表唯一权威（存 `mount_id, mount_rev, endpoint, bucket, prefix, ak/sk 或凭据引用`）。
    - Worker 启动及心跳时从 `open-master` 同步 Mount 表到内存，按 `mount_id` 懒初始化并复用 `OpenDAL Operator`；Client 永远不碰 AK/SK。
@@ -174,7 +174,7 @@ open-storage/
      - Stream-Through 边拉边吐 + 有界内存缓冲与慢读者背压保护；短读/校验失败绝不提交缓存，盘满写缓存失败仍保证前台读成功。
   5. **`open-client` & `open-store` CLI**：
      - `CacheFileSystem` + Rust 原生 SDK（`MetaRouter` + `SlotRouter` + TCP 连接池）；
-     - 版本固定与 0 字节边界跨块重试（已交付字节后遇 `412` 立即报错中止，绝不混版）；
+     - 句柄固定版本，任一块遇版本冲突均中止读取，绝不混版。
      - CLI：`all-in-one` / `master` / `metastore` / `worker` / `mount` / `umount` / `job import` / `refresh` / `ls` / `stat` / `cat`。
 - **团队分工**：
   - `gpt-6.2-astra`：`open-master`、`open-metastore`、`open-worker`（多盘 `foyer` + TCP Server）、`open-fetch` Phase 1
@@ -183,7 +183,7 @@ open-storage/
   - `grok-4.7`：M1 分布式端到端验收执行（多 Worker 读闭环、64 并发 SingleFlight、双块防混版、多盘换序/掉盘/强杀热恢复，不写生产代码）
 - **放行门禁（Exit Criteria）**：
   - [ ] 多 Worker 集群跑通 `mount -> import -> read(Miss) -> read(Hit)`，已缓存热读 S3 GET 请求为 **0**；
-  - [ ] **双块防混版测试**：旧块 0 命中缓存、块 1 回源前覆盖 S3——0 字节前遇 `412` 刷新重试成功，块 0 已交付后遇 `412` 立即报错，**混版字节数严格为 0**；`umount` / `mount_rev` 变更后旧请求立即被拒；
+  - [ ] **双块防混版测试**：旧块 0 命中缓存、块 1 回源前覆盖 S3——首字节前和块 0 已交付后遇 `412` 均报错且不自动刷新，**混版字节数严格为 0**；`umount` / `mount_rev` 变更后旧请求立即被拒；
   - [ ] **SingleFlight & 背压测试**：64 并发读同一未缓存块仅触发 **1 次** S3 Range GET；首个读者取消不影响其余 63 个；慢读者停读 + 晚加入 + 慢盘场景下快读者成功、内存受预算约束；
   - [ ] **多盘 HRW 热恢复测试**：调换多盘配置顺序重启 100% 读对；拔掉 1 盘后其余健康盘原有块 100% 原盘命中；`kill -9` 重启残块/串块命中为 **0**；
   - [ ] 零字节文件、1 字节文件及跨对齐边界尾块读取字节精确无填充泄露；Linux 实盘 `O_DIRECT` 满盘淘汰无 OOM/无死锁。
