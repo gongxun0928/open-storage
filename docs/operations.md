@@ -186,8 +186,10 @@ open-store mount create --master http://10.0.0.100:9000 \
 #   公共 bucket 省略 --access-key / --secret-key
 #   --block-size 默认 4 MiB（范围 64 KiB ~ 64 MiB），文件导入时固化进元数据
 
-# 2. 把对象纳入命名空间（/ds/<ufs_rel_path>）
-open-store import --master http://10.0.0.100:9000 1 train/ --recursive
+# 2. 可选。MASTER 指向上一步的 Master 地址，JOB_ID 取提交返回的 job_id
+open-store job import /ds/train --master "$MASTER"
+open-store job status "$JOB_ID" --master "$MASTER"
+open-store job cancel "$JOB_ID" --master "$MASTER"  # 仅在需要停止时执行
 
 # 3. 读取与校验
 open-store ls   --master http://10.0.0.100:9000 /ds/train
@@ -200,7 +202,12 @@ AWS_ACCESS_KEY_ID=x AWS_SECRET_ACCESS_KEY=x aws --endpoint-url http://10.0.0.41:
 
 凭据从环境变量带进命令行，别写进脚本和 shell 历史；轮换见第 6 节。
 
-**关于 `import`**：它是一个 RPC，客户端等 3 秒。一次 `import --recursive` 会把路径下每个对象都 `stat` 一遍并写一次元数据，目录太大就等不到结果，而且重试会从头再来。大目录按子目录分批导入，每批控制在几百个对象以内。
+**按需访问**。挂载后可直接读取或列举。未主动导入的目录按需发现直接子项，普通列举默认每页 1000 项。`ls` 逐页输出，SDK 的 `read_dir_page` 按续页标记继续，即使当前页未满也应检查该标记。`readdir` 会聚合全部页。
+
+**后台导入**。原顶层 `import` 命令已迁移至 `job import`，无需挂载 ID。支持挂载根 `/ds`、子目录或文件。Master 在提交前检查挂载，拒绝相对路径、根路径和未挂载路径。挂载内的对象由后台任务检查。任务只导入元数据，预热文件内容可用 `load`。
+
+提交成功返回 `job_id`，客户端可退出。用 `job status` 查看已处理文件数 `imported_files` 和遍历完成的目录数 `completed_dirs`。取消会阻止后续页调度，在途页可能完成，已提交的元数据会保留。SDK 对应 `import_async("/ds/train")`、`get_job_status` 和 `cancel_job`。
+
 
 ---
 
@@ -561,8 +568,8 @@ scripts/bench_m3.py --no-launch --s3-endpoint http://10.0.0.61:9500 \
 
 1. **安全与鉴权边界**：`open-s3-gateway` 当前仅校验桶名和只读方法（`GET`/`HEAD`），尚未内置 SigV4 身份认证；控制面 gRPC 为明文传输，Mount 静态 AK/SK 随 Master Raft 状态持久化。内网单租户灰度请配合独立网段、端口白名单与仅限目标前缀的只读账号；多租户或共享网络上线前需先补齐认证与 TLS。
 2. **Worker 重启会换 `worker_id`**，全集群槽位重排，重启那台机器上约 1/N 的缓存块还能被路由到。`RegisterWorkerRequest` 协议已支持带旧 id 重新注册，Worker 尚未持久化并在重启时复用它。
-3. **`import` 单 RPC 客户端默认超时较短**（CLI 默认 3 秒），大目录建议通过长超时客户端调用或按子目录分批；服务端 `Import` 已改为批量 Raft 提交（实测约 4,000–5,400 文件/秒）。
+3. SDK 的同步导入仍受客户端 RPC 时限约束。大目录建议使用 `job import`。主动导入完成的目录保留完成标记，外部新增对象可通过再次导入发现。
 4. **指标与探针缺口**：当前仅 Worker 暴露 `/metrics` 与 `/healthz`；`singleflight_dedup_total` 恒为 0，`fetch_bytes` 没有优先级维度；Master / MetaStore / Gateway / FUSE 的独立指标、Raft lag 观测与 Worker 摘流命令尚未补齐。
-5. **FUSE 边界**：只读挂载，`statfs` 当前返回 0 容量/inode；FUSE `readdir` 已按目录句柄分页，但未预先 `import` 的目录首次惰性列举仍需由 MetaStore 拉完该目录的直接子项分页，使用空间预检或超大目录首次惰性列举的作业应先做针对性验收。
+5. **FUSE 边界**。只读挂载，`statfs` 当前返回 0 容量和 inode。目录按句柄分页，遍历期间的外部变更不提供跨页快照。
 
 > **已修复的历史限制**：多 Master 故障转移、线性一致 Follower Read、文件末尾越界预读 `HEAD`、`foyer` 写队列阈值（已由默认 16 MiB 提升至 **256 MiB**）以及 S3 Gateway 连接任务回收与并发上限（4096）均已在主分支解决。

@@ -203,6 +203,8 @@ enum JobKind {
   JOB_KIND_FREE = 2;
   // Spread cached blocks to a slot's replica workers over PeerSource.
   JOB_KIND_REPLICATE = 3;
+  // Import metadata without fetching blocks.
+  JOB_KIND_IMPORT = 4;
 }
 
 enum JobState {
@@ -216,8 +218,9 @@ enum JobState {
 
 message SubmitJobRequest {
   JobKind kind = 1;
+  // Zero for Import by absolute namespace path. Resolved at submission.
   uint32 mount_id = 2;
-  // Path relative to the mount root.
+  // Absolute for Import with mount_id=0, otherwise relative to the mount root.
   string target_path = 3;
   // Also cover the subtree below a directory.
   bool recursive = 4;
@@ -231,12 +234,15 @@ message JobProgress {
   uint64 total_blocks = 1;
   uint64 done_blocks = 2;
   uint64 failed_blocks = 3;
+  uint64 imported_files = 4;
+  uint64 completed_dirs = 5;
 }
 
 message JobInfo {
   uint64 job_id = 1;
   JobKind kind = 2;
   uint32 mount_id = 3;
+  // Same path as submitted, including the mount name for absolute imports.
   string target_path = 4;
   bool recursive = 5;
   uint32 replicas = 6;

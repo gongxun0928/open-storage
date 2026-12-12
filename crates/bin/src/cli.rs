@@ -103,10 +103,6 @@ pub enum Command {
     #[cfg(feature = "role-client")]
     Mount(MountArgs),
 
-    /// Bring the objects of a mount into the namespace, where they can be read.
-    #[cfg(feature = "role-client")]
-    Import(ImportArgs),
-
     /// Look at a file's object again, and move on to its new version if it changed.
     #[cfg(feature = "role-client")]
     Refresh(RefreshArgs),
@@ -476,21 +472,13 @@ mod client_args {
         pub mount_id: u32,
     }
 
-    /// Bring the objects of a mount into the namespace, where they can be read.
     #[derive(Debug, Args)]
-    pub struct ImportArgs {
+    pub struct JobImportArgs {
         #[command(flatten)]
         pub cluster: MasterAddress,
 
-        /// The mount's id, as `mount list` shows.
-        pub mount_id: u32,
-
-        /// Object, or directory, relative to the root of the mount.
-        pub ufs_rel_path: String,
-
-        /// Also import everything below a directory.
-        #[arg(long)]
-        pub recursive: bool,
+        /// Absolute path including the mount name, e.g. /ds or /ds/train.
+        pub path: String,
     }
 
     /// Look at a file's object again, and move on to its new version if it changed.
@@ -551,13 +539,16 @@ mod client_args {
 
     #[derive(Debug, Subcommand)]
     pub enum JobCommand {
+        /// Queue a recursive metadata import and return the job ID immediately.
+        Import(JobImportArgs),
+
         /// Hand the Master a job to run in the background.
         Submit(JobSubmitArgs),
 
         /// The state and the progress of a job.
         Status(JobStatusArgs),
 
-        /// Ask for a job to stop. What its workers got through stays done.
+        /// Stop a job. Already committed work is retained.
         Cancel(JobCancelArgs),
     }
 
@@ -570,6 +561,8 @@ mod client_args {
         Free,
         /// Copy a path's cached blocks to the other workers of their slots.
         Replicate,
+        /// Import metadata without fetching file data.
+        Import,
     }
 
     #[cfg(feature = "role-client")]
@@ -579,6 +572,7 @@ mod client_args {
                 JobType::Load => Self::Load,
                 JobType::Free => Self::Free,
                 JobType::Replicate => Self::Replicate,
+                JobType::Import => Self::Import,
             }
         }
     }
@@ -593,11 +587,11 @@ mod client_args {
         #[arg(long = "type", value_enum, value_name = "KIND")]
         pub kind: JobType,
 
-        /// The mount's id, as `mount list` shows.
-        #[arg(long)]
-        pub mount_id: u32,
+        /// Mount ID for block jobs. Omit for import by absolute path.
+        #[arg(long, required_if_eq_any = [("kind", "load"), ("kind","free"), ("kind","replicate")])]
+        pub mount_id: Option<u32>,
 
-        /// Object, or directory, relative to the root of the mount.
+        /// Absolute path for import, or a path relative to the given mount.
         #[arg(long)]
         pub path: String,
 
@@ -693,9 +687,9 @@ mod client_args {
             } = self;
             open_client::JobSpec {
                 kind: (*kind).into(),
-                mount_id: *mount_id,
+                mount_id: mount_id.unwrap_or_default(),
                 path: path.clone(),
-                recursive: *recursive,
+                recursive: *recursive || (*kind == JobType::Import && mount_id.is_none()),
                 // Left out is the Master's to decide: 0 for none given.
                 replicas: replicas.unwrap_or(0),
                 bandwidth_limit: bandwidth_limit.unwrap_or(0),
@@ -756,7 +750,7 @@ mod client_args {
 
 #[cfg(feature = "role-client")]
 pub use client_args::{
-    CatArgs, FreeArgs, ImportArgs, JobArgs, JobCommand, LoadArgs, LsArgs, MountArgs, MountCommand,
+    CatArgs, FreeArgs, JobArgs, JobCommand, LoadArgs, LsArgs, MountArgs, MountCommand,
     MountCreateArgs, MountDeleteArgs, MountListArgs, RefreshArgs, StatArgs,
 };
 
@@ -772,7 +766,7 @@ pub use client_args::MasterAddress;
     feature = "role-worker",
     feature = "role-client"
 ))]
-use client_args::{JobCancelArgs, JobStatusArgs, JobSubmitArgs};
+use client_args::{JobCancelArgs, JobImportArgs, JobStatusArgs, JobSubmitArgs};
 
 #[cfg(all(
     test,
@@ -1138,14 +1132,14 @@ mod tests {
                 | Command::Mount(MountArgs {
                     command: MountCommand::Delete(MountDeleteArgs { cluster, .. }),
                 })
-                | Command::Import(ImportArgs { cluster, .. })
                 | Command::Refresh(RefreshArgs { cluster, .. })
                 | Command::Ls(LsArgs { cluster, .. })
                 | Command::Stat(StatArgs { cluster, .. })
                 | Command::Cat(CatArgs { cluster, .. })
                 | Command::Job(JobArgs {
                     command:
-                        JobCommand::Submit(JobSubmitArgs { cluster, .. })
+                        JobCommand::Import(JobImportArgs { cluster, .. })
+                        | JobCommand::Submit(JobSubmitArgs { cluster, .. })
                         | JobCommand::Status(JobStatusArgs { cluster, .. })
                         | JobCommand::Cancel(JobCancelArgs { cluster, .. }),
                 })
@@ -1171,8 +1165,8 @@ mod tests {
                 "--bucket",
                 "b",
             ],
-            vec!["import", "--master", URL, "7", "a/b"],
-            vec!["import", "7", "a/b", "--master", URL],
+            vec!["job", "import", "--master", URL, "/ds/a/b"],
+            vec!["job", "import", "/ds/a/b", "--master", URL],
             vec!["refresh", "--master", URL],
             vec!["ls", "--master", URL],
             vec!["stat", "--master", URL],
@@ -1299,11 +1293,12 @@ mod tests {
         };
         assert_eq!(job_id, 42);
 
-        // There are three kinds of job, and each goes over as itself.
+        // Each job kind goes over as itself.
         for (word, kind) in [
             ("load", open_client::JobKind::Load),
             ("free", open_client::JobKind::Free),
             ("replicate", open_client::JobKind::Replicate),
+            ("import", open_client::JobKind::Import),
         ] {
             let Command::Job(JobArgs {
                 command: JobCommand::Submit(args),
@@ -1474,17 +1469,24 @@ mod tests {
 
     #[test]
     fn paths_default_to_the_root_and_ranges_are_optional() {
-        let Command::Import(args) = parse(&["import", "7", "a/b", "--recursive"]).unwrap() else {
-            panic!("expected an import command")
+        let Command::Job(JobArgs {
+            command: JobCommand::Import(args),
+        }) = parse(&["job", "import", "/ds/train"]).unwrap()
+        else {
+            panic!("expected an import job")
         };
-        assert_eq!(
-            (args.mount_id, args.ufs_rel_path.as_str(), args.recursive),
-            (7, "a/b", true)
-        );
-        let Command::Import(args) = parse(&["import", "7", "a/b"]).unwrap() else {
-            panic!("expected an import command")
+        assert_eq!(args.path, "/ds/train");
+        assert!(parse(&["job", "import"]).is_err());
+        assert!(parse(&["job", "import", "7", "train"]).is_err());
+        assert!(parse(&["import", "7", "train"]).is_err());
+        let Command::Job(JobArgs {
+            command: JobCommand::Submit(args),
+        }) = parse(&["job", "submit", "--type", "import", "--path", "/ds/train"]).unwrap()
+        else {
+            panic!("expected a job submission")
         };
-        assert!(!args.recursive);
+        assert_eq!(args.spec().mount_id, 0);
+        assert!(args.spec().recursive);
 
         for words in [vec!["refresh"], vec!["refresh", "/ds/f"]] {
             let Command::Refresh(args) = parse(&words).unwrap() else {

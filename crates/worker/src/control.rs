@@ -99,7 +99,7 @@ impl WorkerControlService for Control {
     ) -> Result<Response<SubmitTaskResponse>, Status> {
         let req = request.into_inner();
         let kind = req.kind();
-        if kind == JobKind::Unspecified {
+        if matches!(kind, JobKind::Unspecified | JobKind::Import) {
             return Err(Status::invalid_argument("unsupported job kind"));
         }
         let key = (req.job_id, req.task_id);

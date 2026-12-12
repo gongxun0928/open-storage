@@ -100,7 +100,7 @@ open-storage/
 │   ├── consensus/    (open-consensus)    # 统一 OpenRaft 封装（分段 WAL + 原子快照）
 │   ├── ufs/          (open-ufs)          # OpenDAL S3 适配层（stat/range/If-Match/list）
 │   ├── fetch/        (open-fetch)        # 统一回源框架（窄 trait / SingleFlight / QoS / PeerSource / UfsSource）
-│   ├── job/          (open-job)          # 独立通用任务调度模块（JobScheduler: Load/Free/Replicate，初期嵌在 open-master Leader 启动）
+│   ├── job/          (open-job)          # 独立通用任务调度模块（JobScheduler: Load/Free/Replicate/Import，初期嵌在 open-master Leader 启动）
 │   ├── master/       (open-master)       # Cluster Master（Mount/SlotTable/MetaRoute/Job 状态机）
 │   ├── metastore/    (open-metastore)    # 目录树与版本元数据（OpenRaft + 细粒度锁 + RocksDB/Mem）
 │   ├── worker/       (open-worker)       # CacheWorker（多盘 foyer + FetchEngine + SubmitTask + TCP Server）
@@ -175,7 +175,7 @@ open-storage/
   5. **`open-client` & `open-store` CLI**：
      - `CacheFileSystem` + Rust 原生 SDK（`MetaRouter` + `SlotRouter` + TCP 连接池）；
      - 版本固定与 0 字节边界跨块重试（已交付字节后遇 `412` 立即报错中止，绝不混版）；
-     - CLI：`all-in-one` / `master` / `metastore` / `worker` / `mount` / `umount` / `import` / `refresh` / `ls` / `stat` / `cat`。
+     - CLI：`all-in-one` / `master` / `metastore` / `worker` / `mount` / `umount` / `job import` / `refresh` / `ls` / `stat` / `cat`。
 - **团队分工**：
   - `gpt-6.2-astra`：`open-master`、`open-metastore`、`open-worker`（多盘 `foyer` + TCP Server）、`open-fetch` Phase 1
   - `GLM-5.4[1m]`：`open-client`（`CacheFileSystem` + Rust SDK）、`open-store` CLI 与多进程/all-in-one 启动器

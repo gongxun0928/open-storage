@@ -136,6 +136,47 @@ impl OpenDalUfs {
         }
     }
 
+    async fn list_keys(
+        &self,
+        markers: bool,
+        prefix: &str,
+        page_token: Option<&str>,
+    ) -> Result<ListPage> {
+        // The token is the last key of the previous page.
+        let start_after = page_token.unwrap_or_default();
+        let mut lister = self.open_lister(prefix, page_token, true).await?;
+        let mut entries: Vec<ListEntry> = Vec::with_capacity(LIST_PAGE_SIZE);
+        while let Some(entry) = lister.try_next().await.map_err(map_error)? {
+            // Backends that cannot seek still start at the beginning of the prefix.
+            if entry.path() <= start_after {
+                continue;
+            }
+            // Zero-byte "directory" objects are not files.
+            if !markers && entry.metadata().is_dir() {
+                continue;
+            }
+            let meta = entry.metadata();
+            entries.push(ListEntry {
+                path: entry.path().to_string(),
+                size: meta.content_length(),
+                etag: meta.etag().map(|etag| etag.trim_matches('"').to_string()),
+                mtime_ms: meta.last_modified().map(|time| time.timestamp_millis()),
+            });
+            // A full page can be followed by an empty terminal page. Avoid
+            // fetching and discarding an entire remote page as lookahead.
+            if entries.len() == LIST_PAGE_SIZE {
+                return Ok(ListPage {
+                    next_token: Some(entries.last().unwrap().path.clone()),
+                    entries,
+                });
+            }
+        }
+        Ok(ListPage {
+            entries,
+            next_token: None,
+        })
+    }
+
     async fn open_lister(
         &self,
         prefix: &str,
@@ -146,7 +187,7 @@ impl OpenDalUfs {
             .operator
             .lister_with(prefix)
             .recursive(recursive)
-            .limit(LIST_PAGE_SIZE + 1);
+            .limit(LIST_PAGE_SIZE);
         match page_token {
             Some(token) if !recursive && token.ends_with('/') => {
                 let after = format!("{token}\u{10ffff}\u{10ffff}\u{10ffff}\u{10ffff}");
@@ -191,37 +232,20 @@ impl ObjectStore for OpenDalUfs {
     }
 
     async fn list_prefix(&self, prefix: &str, page_token: Option<&str>) -> Result<ListPage> {
-        // The token is the last key of the previous page.
-        let start_after = page_token.unwrap_or_default();
-        let mut lister = self.open_lister(prefix, page_token, true).await?;
-        let mut entries: Vec<ListEntry> = Vec::with_capacity(LIST_PAGE_SIZE);
-        while let Some(entry) = lister.try_next().await.map_err(map_error)? {
-            // Backends that cannot seek still start at the beginning of the prefix.
-            if entry.path() <= start_after {
-                continue;
-            }
-            // Zero-byte "directory" objects are not files.
-            if entry.metadata().is_dir() {
-                continue;
-            }
-            if entries.len() == LIST_PAGE_SIZE {
-                return Ok(ListPage {
-                    next_token: Some(entries.last().unwrap().path.clone()),
-                    entries,
-                });
-            }
-            let meta = entry.metadata();
-            entries.push(ListEntry {
-                path: entry.path().to_string(),
-                size: meta.content_length(),
-                etag: meta.etag().map(|etag| etag.trim_matches('"').to_string()),
-                mtime_ms: meta.last_modified().map(|time| time.timestamp_millis()),
-            });
-        }
-        Ok(ListPage {
-            entries,
-            next_token: None,
-        })
+        self.list_keys(false, prefix, page_token).await
+    }
+    async fn list_import(&self, prefix: &str, page_token: Option<&str>) -> Result<ListPage> {
+        self.list_keys(true, prefix, page_token).await
+    }
+    async fn has_prefix(&self, prefix: &str) -> Result<bool> {
+        let mut lister = self
+            .operator
+            .lister_with(prefix)
+            .recursive(true)
+            .limit(1)
+            .await
+            .map_err(map_error)?;
+        Ok(lister.try_next().await.map_err(map_error)?.is_some())
     }
 
     async fn list_directory(&self, prefix: &str, page_token: Option<&str>) -> Result<ListPage> {
@@ -235,7 +259,27 @@ impl ObjectStore for OpenDalUfs {
         let mut entries = std::collections::BTreeMap::new();
         let mut saw_file_in_page = false;
         let mut dirs_past_k = 0usize;
-        while let Some(entry) = lister.try_next().await.map_err(map_error)? {
+        let mut truncated = false;
+        let s3 = self.operator.info().scheme() == opendal::Scheme::S3;
+        let mut received = 0;
+        loop {
+            // OpenDAL yields the prefixes before the files of each S3 response.
+            // Drain buffered items for ordering, but don't wait on the next
+            // response once we have a full page (including any marker).
+            let next = if s3 && received >= LIST_PAGE_SIZE && !entries.is_empty() {
+                use futures::FutureExt;
+                let Some(next) = lister.try_next().now_or_never() else {
+                    truncated = true;
+                    break;
+                };
+                next
+            } else {
+                lister.try_next().await
+            };
+            let Some(entry) = next.map_err(map_error)? else {
+                break;
+            };
+            received += 1;
             let raw_path = entry.path();
             if raw_path == "/" || raw_path == dir_prefix {
                 continue;
@@ -291,7 +335,7 @@ impl ObjectStore for OpenDalUfs {
             }
         }
         let mut entries: Vec<ListEntry> = entries.into_values().collect();
-        let next_token = (entries.len() > LIST_PAGE_SIZE).then(|| {
+        let next_token = (truncated || entries.len() > LIST_PAGE_SIZE).then(|| {
             entries.truncate(LIST_PAGE_SIZE);
             entries.last().unwrap().path.clone()
         });
@@ -856,8 +900,8 @@ mod tests {
         let store = OpenDalUfs::s3(&s3.config("")).unwrap();
 
         let first = store.list_prefix("ds/train/", None).await.unwrap();
-        assert_eq!(first.entries.len(), 999);
-        assert_eq!(first.next_token.as_deref(), Some("ds/train/00998.bin"));
+        assert_eq!(first.entries.len(), 1000);
+        assert_eq!(first.next_token.as_deref(), Some("ds/train/00999.bin"));
         assert_eq!(
             first.entries[0],
             ListEntry {
@@ -873,15 +917,15 @@ mod tests {
             .unwrap();
         assert_eq!(
             (second.entries.len(), second.next_token.as_deref()),
-            (999, Some("ds/train/01997.bin"))
+            (1000, Some("ds/train/01999.bin"))
         );
-        assert_eq!(second.entries[0].path, "ds/train/00999.bin");
+        assert_eq!(second.entries[0].path, "ds/train/01000.bin");
         let third = store
             .list_prefix("ds/train/", second.next_token.as_deref())
             .await
             .unwrap();
-        assert_eq!((third.entries.len(), third.next_token.clone()), (502, None));
-        assert_eq!(third.entries[501].path, "ds/train/02499.bin");
+        assert_eq!((third.entries.len(), third.next_token.clone()), (500, None));
+        assert_eq!(third.entries[499].path, "ds/train/02499.bin");
 
         // A partial key is a prefix too.
         let partial = list_all(&store, "ds/train/0000").await;
@@ -914,6 +958,13 @@ mod tests {
             .filter(|request| request.contains("list-type=2"))
             .count();
         assert_eq!(lists, 7);
+        s3.put("ds/empty/", b"");
+        let page = store.list_import("ds/", None).await.unwrap();
+        assert_eq!(page.entries[0].path, "ds/empty/");
+        assert_eq!(page.entries[1].path, "ds/train/");
+        assert_eq!(page.entries.len(), 1000);
+        assert!(store.has_prefix("ds/empty/").await.unwrap());
+        assert!(!store.has_prefix("ds/absent/").await.unwrap());
     }
 
     #[tokio::test]
@@ -958,6 +1009,16 @@ mod tests {
                 .await
                 .unwrap();
             pages += 1;
+            if pages == 1 {
+                assert_eq!(p.entries.len(), 1000);
+                assert_eq!(
+                    s3.requests()
+                        .iter()
+                        .filter(|r| r.contains("list-type=2"))
+                        .count(),
+                    lists_before + 1
+                );
+            }
             all.extend(p.entries.into_iter().map(|e| e.path));
             token = p.next_token;
             if token.is_none() {

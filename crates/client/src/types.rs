@@ -164,6 +164,8 @@ pub enum JobKind {
     Free,
     /// Copy a path's cached blocks to the other workers of their slots.
     Replicate,
+    /// Import metadata only.
+    Import,
 }
 
 impl JobKind {
@@ -172,6 +174,7 @@ impl JobKind {
             Self::Load => master::JobKind::Load,
             Self::Free => master::JobKind::Free,
             Self::Replicate => master::JobKind::Replicate,
+            Self::Import => master::JobKind::Import,
         }
     }
 
@@ -180,6 +183,7 @@ impl JobKind {
             Ok(master::JobKind::Load) => Ok(Self::Load),
             Ok(master::JobKind::Free) => Ok(Self::Free),
             Ok(master::JobKind::Replicate) => Ok(Self::Replicate),
+            Ok(master::JobKind::Import) => Ok(Self::Import),
             Ok(master::JobKind::Unspecified) | Err(_) => {
                 Err(Error::Protocol(format!("unknown job kind {kind}")))
             }
@@ -187,13 +191,14 @@ impl JobKind {
     }
 }
 
-/// The name the command line takes and prints: `load`, `free`, `replicate`.
+/// Job names accepted and printed by the CLI.
 impl fmt::Display for JobKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::Load => "load",
             Self::Free => "free",
             Self::Replicate => "replicate",
+            Self::Import => "import",
         })
     }
 }
@@ -240,7 +245,7 @@ impl fmt::Display for JobState {
     }
 }
 
-/// How far a job got, counted in blocks.
+/// How far a job got, counted in blocks or imported metadata.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct JobProgress {
     /// Blocks the job covers; counted while its paths are being listed.
@@ -248,6 +253,10 @@ pub struct JobProgress {
     pub done_blocks: u64,
     /// Blocks no worker could handle; the job fails on them.
     pub failed_blocks: u64,
+    /// Files traversed by committed Import pages, including already known files.
+    pub imported_files: u64,
+    /// Fully enumerated directories, including the requested directory at EOF.
+    pub completed_dirs: u64,
 }
 
 /// A job to run.
@@ -255,7 +264,7 @@ pub struct JobProgress {
 pub struct JobSpec {
     pub kind: JobKind,
     pub mount_id: MountId,
-    /// Object, or directory, relative to the root of the mount.
+    /// Absolute namespace path for Import with mount_id zero, otherwise mount-relative.
     pub path: String,
     /// Also cover everything below a directory.
     pub recursive: bool,
@@ -272,7 +281,7 @@ pub struct JobInfo {
     pub job_id: JobId,
     pub kind: JobKind,
     pub mount_id: MountId,
-    /// Object, or directory, relative to the root of the mount.
+    /// Path as submitted. Absolute imports include the mount name.
     pub path: String,
     pub recursive: bool,
     pub replicas: u32,
@@ -301,6 +310,8 @@ impl JobInfo {
                     total_blocks: progress.total_blocks,
                     done_blocks: progress.done_blocks,
                     failed_blocks: progress.failed_blocks,
+                    imported_files: progress.imported_files,
+                    completed_dirs: progress.completed_dirs,
                 }),
         })
     }

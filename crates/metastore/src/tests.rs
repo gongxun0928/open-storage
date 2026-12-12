@@ -329,6 +329,7 @@ struct CountedUfs {
     inner: open_ufs::MockUfs,
     stats: AtomicUsize,
     lists: AtomicUsize,
+    fail_next_page: std::sync::atomic::AtomicBool,
 }
 #[tonic::async_trait]
 impl ObjectStore for CountedUfs {
@@ -342,6 +343,9 @@ impl ObjectStore for CountedUfs {
     }
     async fn list_directory(&self, path: &str, token: Option<&str>) -> Result<ListPage> {
         self.lists.fetch_add(1, Relaxed);
+        if token.is_some() && self.fail_next_page.swap(false, Relaxed) {
+            return Err(Error::Io(std::io::Error::other("failed continuation")));
+        }
         self.inner.list_directory(path, token).await
     }
     async fn range_read(
@@ -1051,4 +1055,210 @@ async fn streaming_snapshot_descriptor_size_and_crash_consistency() {
         }
         drop(snap1);
     }
+}
+
+#[tokio::test]
+async fn lazy_pages_stop_at_the_ufs_boundary_and_retry_without_skipping() {
+    let dir = tempfile::tempdir().unwrap();
+    let (master_addr, server) = registry().await;
+    let mut cfg = MetaStoreConfig {
+        data_dir: dir.path().into(),
+        listen_addr: "127.0.0.1:0".parse().unwrap(),
+        backend: MetaBackend::Memory,
+        master_addr,
+        ..Default::default()
+    };
+    cfg.raft.peers.insert(1, cfg.listen_addr);
+    let u = Arc::new(CountedUfs::default());
+    for i in 0..2300 {
+        u.inner.put(&format!("{i:04}"), b"x");
+    }
+    // A direct lookup has already populated a far-away entry.
+    let factory: UfsFactory = {
+        let u = u.clone();
+        Arc::new(move |_| Ok(u.clone()))
+    };
+    let h = start_with_ufs_factory(cfg, factory).await.unwrap();
+    let mut c = MetaServiceClient::connect(format!("http://{}", h.addr()))
+        .await
+        .unwrap();
+    let root = c
+        .lookup(lookup(ROOT_INODE_ID, "models"))
+        .await
+        .unwrap()
+        .into_inner()
+        .inode_id;
+    let last = c.lookup(lookup(root, "2299")).await.unwrap().into_inner();
+    u.fail_next_page.store(true, Relaxed);
+    let mut req = listing(root);
+    let mut other = c.clone();
+    let (a, b) = tokio::join!(c.read_dir(req.clone()), other.read_dir(req.clone()));
+    let first = a.unwrap().into_inner();
+    assert_eq!(first, b.unwrap().into_inner());
+    assert_eq!(first.entries.len(), 1000);
+    assert_eq!(first.next_page_token, "0999");
+    assert_eq!(u.lists.load(Relaxed), 1);
+    req.limit = 7;
+    req.include_attrs = true;
+    req.page_token = "0996".into();
+    let short = c.read_dir(req.clone()).await.unwrap().into_inner();
+    assert_eq!(short.entries.len(), 3);
+    assert_eq!(short.next_page_token, "0999");
+    assert!(short.entries.iter().all(|e| e.attr.is_some()));
+    assert_eq!(u.lists.load(Relaxed), 1);
+    req.page_token = short.next_page_token;
+    assert_eq!(
+        c.read_dir(req.clone()).await.unwrap_err().code(),
+        tonic::Code::Unavailable
+    );
+    let mut all = first.entries;
+    req.limit = 193;
+    loop {
+        let page = c.read_dir(req.clone()).await.unwrap().into_inner();
+        all.extend(page.entries);
+        req.page_token = page.next_page_token;
+        if req.page_token.is_empty() {
+            break;
+        }
+    }
+    assert_eq!(u.lists.load(Relaxed), 4);
+    assert_eq!(all.len(), 2300);
+    assert_eq!(all.last().unwrap().inode_id, last.inode_id);
+    for (i, e) in all.iter().enumerate() {
+        assert_eq!(e.name, format!("{i:04}"));
+    }
+
+    // S3 orders "a/" after "a-0999", while the directory name "a"
+    // sorts ahead of all the files in the SDK.
+    for i in 0..1001 {
+        u.inner.put(&format!("mixed/a-{i:04}"), b"x");
+    }
+    u.inner.put("mixed/a/", b"");
+    let mixed = c
+        .lookup(lookup(root, "mixed"))
+        .await
+        .unwrap()
+        .into_inner()
+        .inode_id;
+    let mut req = listing(mixed);
+    let first = c.read_dir(req.clone()).await.unwrap().into_inner();
+    assert_eq!(first.entries.len(), 1000);
+    assert_eq!(first.entries[0].name, "a");
+    assert_eq!(first.next_page_token, "a-0998");
+    req.page_token = first.next_page_token;
+    let mut rest = Vec::new();
+    loop {
+        let page = c.read_dir(req.clone()).await.unwrap().into_inner();
+        rest.extend(page.entries.into_iter().map(|e| e.name));
+        req.page_token = page.next_page_token;
+        if req.page_token.is_empty() {
+            break;
+        }
+    }
+    assert_eq!(rest, ["a-0999", "a-1000"]);
+    h.shutdown().await.unwrap();
+    server.abort();
+}
+
+#[tokio::test]
+async fn replayed_import_page_does_not_hide_unfinished_children() {
+    let dir = tempfile::tempdir().unwrap();
+    let (master_addr, server) = registry().await;
+    let mut cfg = MetaStoreConfig {
+        data_dir: dir.path().into(),
+        listen_addr: "127.0.0.1:0".parse().unwrap(),
+        backend: MetaBackend::Memory,
+        master_addr,
+        internal_token: open_common::config::InternalToken("test".into()),
+        ..Default::default()
+    };
+    cfg.raft.peers.insert(1, cfg.listen_addr);
+    let u = Arc::new(CountedUfs::default());
+    for i in 0..1100 {
+        u.inner.put(&format!("p/a/{i:04}"), b"x");
+    }
+    u.inner.put("p/z", b"last");
+    let factory: UfsFactory = {
+        let u = u.clone();
+        Arc::new(move |_| Ok(u.clone()))
+    };
+    let h = start_with_ufs_factory(cfg, factory).await.unwrap();
+    let mut c = MetaServiceClient::connect(format!("http://{}", h.addr()))
+        .await
+        .unwrap();
+    let request = |token: &str| ImportPageRequest {
+        target: Some(ImportRequest {
+            mount_id: 7,
+            ufs_rel_path: "p/".into(),
+            recursive: true,
+        }),
+        page_token: token.to_owned(),
+    };
+    assert_eq!(
+        c.import_page(request("")).await.unwrap_err().code(),
+        tonic::Code::Unauthenticated
+    );
+    let internal = |token: &str| {
+        open_proto::rpc::internal_request(
+            request(token),
+            &open_common::config::InternalToken("test".into()),
+        )
+    };
+    let first = c.import_page(internal("")).await.unwrap().into_inner();
+    assert_eq!((first.imported_files, first.completed_dirs), (1000, 0));
+    assert_eq!(first.next_page_token, "p/a/0999");
+    let root = c
+        .lookup(lookup(ROOT_INODE_ID, "models"))
+        .await
+        .unwrap()
+        .into_inner()
+        .inode_id;
+    let p = c
+        .lookup(lookup(root, "p"))
+        .await
+        .unwrap()
+        .into_inner()
+        .inode_id;
+    let a = c
+        .lookup(lookup(p, "a"))
+        .await
+        .unwrap()
+        .into_inner()
+        .inode_id;
+    let mut other = c.clone();
+    let (replay, foreground) =
+        tokio::join!(c.import_page(internal("")), other.read_dir(listing(p)));
+    assert_eq!(replay.unwrap().into_inner(), first);
+    let children = foreground.unwrap().into_inner().entries;
+    assert_eq!(
+        children.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(),
+        ["a", "z"]
+    );
+    let mut req = listing(a);
+    req.page_token = "0999".into();
+    let (completed, tail) = tokio::join!(
+        c.import_page(internal(&first.next_page_token)),
+        other.read_dir(req)
+    );
+    let last = completed.unwrap().into_inner();
+    assert_eq!((last.imported_files, last.completed_dirs), (101, 2));
+    assert!(last.next_page_token.is_empty());
+    assert_eq!(tail.unwrap().into_inner().entries.len(), 100);
+    let before = u.lists.load(Relaxed);
+    assert_eq!(
+        c.read_dir(listing(a))
+            .await
+            .unwrap()
+            .into_inner()
+            .entries
+            .len(),
+        1000
+    );
+    assert_eq!(
+        c.read_dir(listing(p)).await.unwrap().into_inner().entries,
+        children
+    );
+    assert_eq!(u.lists.load(Relaxed), before);
+    h.shutdown().await.unwrap();
+    server.abort();
 }

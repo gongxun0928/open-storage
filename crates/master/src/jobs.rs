@@ -13,12 +13,8 @@ use tonic::{
 impl Service {
     fn scheduler(&self) -> JobScheduler {
         let master = Arc::new(self.clone());
-        JobScheduler::new(
-            master.clone(),
-            master,
-            Arc::new(RpcClients),
-            Arc::new(RpcClients),
-        )
+        let rpc = Arc::new(RpcClients(self.cfg.internal_token.clone()));
+        JobScheduler::new(master.clone(), master, rpc.clone(), rpc)
     }
 }
 pub async fn run(svc: Service) {
@@ -112,7 +108,24 @@ impl ClusterSnapshot for Service {
     }
 }
 
-fn info(j: JobRecord) -> m::JobInfo {
+// Keep counters with the continuation without changing the serialized
+// JobRecord layout for existing block jobs.
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct ImportCursor {
+    token: String,
+    files: u64,
+    dirs: u64,
+}
+impl ImportCursor {
+    fn read(job: &JobRecord) -> Result<Self, Status> {
+        if job.kind != JobKind::Import || job.list_cursor.is_empty() {
+            return Ok(Self::default());
+        }
+        bincode::deserialize(&job.list_cursor).map_err(|e| Status::internal(e.to_string()))
+    }
+}
+fn info(j: JobRecord) -> Result<m::JobInfo, Status> {
+    let import = ImportCursor::read(&j)?;
     let state = match j.state {
         JobState::Pending => m::JobState::Pending,
         JobState::Running => m::JobState::Running,
@@ -120,7 +133,7 @@ fn info(j: JobRecord) -> m::JobInfo {
         JobState::Failed => m::JobState::Failed,
         JobState::Cancelled => m::JobState::Cancelled,
     };
-    m::JobInfo {
+    Ok(m::JobInfo {
         job_id: j.job_id,
         kind: m::JobKind::from(j.kind).into(),
         mount_id: j.mount_id,
@@ -134,25 +147,67 @@ fn info(j: JobRecord) -> m::JobInfo {
             total_blocks: j.progress.total_blocks,
             done_blocks: j.progress.done_blocks,
             failed_blocks: j.progress.failed_blocks,
+            imported_files: import.files,
+            completed_dirs: import.dirs,
         }),
-    }
+    })
 }
+// Keep the full namespace path for status, and pass just its suffix to UFS.
+// A mount root maps to the empty prefix. Preserve a trailing directory slash.
+fn import_target(path: &str) -> Result<(&str, &str), Status> {
+    let path = path
+        .strip_prefix('/')
+        .filter(|p| !p.is_empty())
+        .ok_or_else(|| {
+            Status::invalid_argument("expected an absolute import path such as /ds or /ds/train")
+        })?;
+    Ok(path.split_once('/').unwrap_or((path, "")))
+}
+
 #[tonic::async_trait]
 impl m::job_service_server::JobService for Service {
     async fn submit_job(
         &self,
         r: Request<m::SubmitJobRequest>,
     ) -> Result<Response<m::JobInfo>, Status> {
-        let r = r.into_inner();
+        let mut r = r.into_inner();
+        if r.target_path.contains('\0') || r.target_path.split('/').any(|p| p == "." || p == "..") {
+            return Err(Status::invalid_argument("invalid target path"));
+        }
         let kind = match r.kind() {
             m::JobKind::Load => JobKind::Load,
             m::JobKind::Free => JobKind::Free,
             m::JobKind::Replicate => JobKind::Replicate,
+            m::JobKind::Import => {
+                if r.replicas != 0 || r.bandwidth_limit != 0 {
+                    return Err(Status::invalid_argument(
+                        "import does not transfer data blocks",
+                    ));
+                }
+                if r.target_path.contains("//") {
+                    return Err(Status::invalid_argument("empty import path component"));
+                }
+                if r.mount_id == 0 {
+                    let (name, _) = import_target(&r.target_path)?;
+                    // Resolve only the mount. The subtree may be entirely unknown
+                    // to MetaStore. CreateJob rechecks the immutable ID at commit
+                    // so a concurrent remount cannot redirect this import.
+                    self.read().await?;
+                    r.mount_id = self
+                        .store
+                        .inspect(|_, s| s.mounts.values().find(|m| m.name == name).map(|m| m.id))
+                        .ok_or_else(|| {
+                            Status::not_found(format!("no mount registered at /{name}"))
+                        })?;
+                } else if r.target_path.starts_with('/') {
+                    return Err(Status::invalid_argument(
+                        "omit mount ID for an absolute import path",
+                    ));
+                }
+                JobKind::Import
+            }
             _ => return Err(Status::invalid_argument("invalid job kind")),
         };
-        if r.target_path.contains('\0') || r.target_path.split('/').any(|p| p == "." || p == "..") {
-            return Err(Status::invalid_argument("invalid target path"));
-        }
         let j = self
             .create(JobRecord {
                 job_id: 0,
@@ -168,14 +223,14 @@ impl m::job_service_server::JobService for Service {
                 error: String::new(),
             })
             .await?;
-        Ok(Response::new(info(j)))
+        Ok(Response::new(info(j)?))
     }
     async fn get_job_status(
         &self,
         r: Request<m::GetJobStatusRequest>,
     ) -> Result<Response<m::JobInfo>, Status> {
         self.read().await?;
-        Ok(Response::new(info(self.get(r.into_inner().job_id).await?)))
+        Ok(Response::new(info(self.get(r.into_inner().job_id).await?)?))
     }
     async fn cancel_job(
         &self,
@@ -185,7 +240,7 @@ impl m::job_service_server::JobService for Service {
         Ok(Response::new(m::CancelJobResponse {}))
     }
 }
-struct RpcClients;
+struct RpcClients(open_common::config::InternalToken);
 async fn channel(addr: &str, timeout: Duration) -> Result<Channel, Status> {
     let url = if addr.contains("://") {
         addr.to_owned()
@@ -275,6 +330,51 @@ impl Listing<'_> {
 }
 #[async_trait::async_trait]
 impl MetaLister for RpcClients {
+    async fn import_page(&self, job: &JobRecord, view: &View) -> Result<(Vec<u8>, bool), Status> {
+        let mount = view
+            .mounts
+            .get(&job.mount_id)
+            .ok_or_else(|| Status::not_found("mount removed"))?;
+        let relative = if job.target_path.starts_with('/') {
+            let (name, relative) = import_target(&job.target_path)?;
+            if name != mount {
+                return Err(Status::failed_precondition("import mount changed"));
+            }
+            relative
+        } else {
+            // Existing jobs submitted with an explicit mount ID store a relative key.
+            job.target_path.as_str()
+        };
+        let mut cursor = ImportCursor::read(job)?;
+        let mut listing = Listing {
+            view,
+            channels: Default::default(),
+        };
+        let mut client = listing.client(open_common::ROOT_INODE_ID).await?;
+        let page = client
+            .import_page(open_proto::rpc::internal_request(
+                meta::ImportPageRequest {
+                    target: Some(meta::ImportRequest {
+                        mount_id: job.mount_id,
+                        ufs_rel_path: relative.to_owned(),
+                        recursive: job.recursive,
+                    }),
+                    page_token: cursor.token,
+                },
+                &self.0,
+            ))
+            .await?
+            .into_inner();
+        cursor.files += page.imported_files;
+        cursor.dirs += page.completed_dirs;
+        cursor.token = page.next_page_token;
+        let done = cursor.token.is_empty();
+        Ok((
+            bincode::serialize(&cursor).map_err(|e| Status::internal(e.to_string()))?,
+            done,
+        ))
+    }
+
     async fn page(&self, job: &JobRecord, view: &View) -> Result<Page, Status> {
         let mut listing = Listing {
             view,

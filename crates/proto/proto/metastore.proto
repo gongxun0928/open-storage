@@ -74,6 +74,18 @@ message ImportResponse {
   uint64 imported_dirs = 2;
 }
 
+// One bounded step of a background metadata import.
+message ImportPageRequest {
+  ImportRequest target = 1;
+  string page_token = 2;
+}
+message ImportPageResponse {
+  string next_page_token = 1;
+  uint64 imported_files = 2;
+  // Directories fully traversed, including the requested directory at EOF.
+  uint64 completed_dirs = 3;
+}
+
 message RefreshRequest {
   uint64 inode_id = 1;
   // `file_version` the caller holds.
@@ -97,6 +109,7 @@ service MetaService {
   rpc GetAttr(GetAttrRequest) returns (InodeAttr);
   rpc ReadDir(ReadDirRequest) returns (ReadDirResponse);
   rpc Import(ImportRequest) returns (ImportResponse);
+  rpc ImportPage(ImportPageRequest) returns (ImportPageResponse);
   // Re-stats the object behind a file and raises `file_version` when its ETag
   // changed. Only checks UFS while the stored version equals
   // `expected_version`; otherwise the stored attributes are returned as they are.

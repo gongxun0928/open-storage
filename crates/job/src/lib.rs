@@ -11,6 +11,7 @@ pub enum JobKind {
     Load,
     Free,
     Replicate,
+    Import,
 }
 impl From<JobKind> for m::JobKind {
     fn from(k: JobKind) -> Self {
@@ -18,6 +19,7 @@ impl From<JobKind> for m::JobKind {
             JobKind::Load => Self::Load,
             JobKind::Free => Self::Free,
             JobKind::Replicate => Self::Replicate,
+            JobKind::Import => Self::Import,
         }
     }
 }
@@ -84,6 +86,8 @@ pub struct Page {
 #[async_trait]
 pub trait MetaLister: Send + Sync {
     async fn page(&self, job: &JobRecord, view: &View) -> Result<Page, Status>;
+    /// Return the checkpoint (including progress) and whether the import reached EOF.
+    async fn import_page(&self, job: &JobRecord, view: &View) -> Result<(Vec<u8>, bool), Status>;
 }
 #[async_trait]
 pub trait WorkerDispatcher: Send + Sync {
@@ -121,6 +125,9 @@ impl JobScheduler {
 
     pub async fn cancel(&self, id: u64) -> Result<(), Status> {
         self.store.mark_cancelled(id).await?;
+        if self.store.get(id).await?.kind == JobKind::Import {
+            return Ok(());
+        }
         // All live workers, including owners of earlier slot placements.
         let mut calls = tokio::task::JoinSet::new();
         for w in self.cluster.snapshot().workers.into_values() {
@@ -186,6 +193,14 @@ impl JobScheduler {
     }
     async fn page(&self, term: u64, job: &JobRecord, next: &mut JobRecord) -> Result<(), Status> {
         let view = self.cluster.snapshot();
+        if job.kind == JobKind::Import {
+            let (cursor, done) = self.meta.import_page(job, &view).await?;
+            next.list_cursor = cursor;
+            if done {
+                next.state = JobState::Succeeded;
+            }
+            return Ok(());
+        }
         let page = self.meta.page(job, &view).await?;
         for file in page.files {
             if file.mount_id != job.mount_id || file.block_size == 0 {

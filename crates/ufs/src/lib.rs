@@ -15,10 +15,8 @@ mod opendal_ufs;
 pub use mock::MockUfs;
 pub use opendal_ufs::{OpenDalUfs, S3Config};
 
-/// Objects per page returned by [`ObjectStore::list_prefix`]: one below the
-/// 1,000 keys S3 returns per list request, leaving room for the extra object
-/// that tells whether another page follows.
-pub const LIST_PAGE_SIZE: usize = 999;
+/// Default number of objects or direct children per page.
+pub const LIST_PAGE_SIZE: usize = 1000;
 
 /// Attributes of the current version of one object.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -45,7 +43,8 @@ pub struct ListEntry {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ListPage {
     pub entries: Vec<ListEntry>,
-    /// Pass back to continue the listing; `None` marks the last page.
+    /// Last relative UFS key in this page. Pass back to continue the listing;
+    /// `None` marks the last page.
     pub next_token: Option<String>,
 }
 
@@ -67,6 +66,17 @@ pub trait ObjectStore: Send + Sync {
     /// One page of the objects whose key starts with `prefix`, in key order.
     async fn list_prefix(&self, prefix: &str, page_token: Option<&str>) -> Result<ListPage>;
 
+    /// Recursive listing including explicit empty directory markers.
+    async fn list_import(&self, prefix: &str, page_token: Option<&str>) -> Result<ListPage> {
+        self.list_prefix(prefix, page_token).await
+    }
+
+    /// Whether any object (including a marker) has this prefix.
+    async fn has_prefix(&self, prefix: &str) -> Result<bool> {
+        Ok(!self.list_import(prefix, None).await?.entries.is_empty())
+    }
+
+    /// Start strictly after the supplied key, including when seeking by name.
     /// One page of the direct children below `prefix`: files and immediate
     /// subdirectory prefixes (`<prefix><name>/`), in key order. Defaults to
     /// [`ObjectStore::list_prefix`] for stores that do not override it.

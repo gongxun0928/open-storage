@@ -414,6 +414,80 @@ async fn three_tcp_voters_replicate_membership_changes() {
 }
 
 #[tokio::test]
+async fn import_paths_are_checked_before_a_job_id_is_allocated() {
+    use job_service_client::JobServiceClient;
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = config(dir.path());
+    cfg.metastore_addrs.clear(); // Submission must not call MetaStore or UFS.
+    let h = start(cfg).await.unwrap();
+    let url = format!("http://{}", h.addr());
+    let mut jobs = JobServiceClient::connect(url.clone()).await.unwrap();
+    let mut mounts = MountServiceClient::connect(url).await.unwrap();
+    mounts.create_mount(create("ds2")).await.unwrap();
+    let ds = mounts
+        .create_mount(create("ds"))
+        .await
+        .unwrap()
+        .into_inner();
+    let import = |path: &str| SubmitJobRequest {
+        kind: JobKind::Import.into(),
+        target_path: path.into(),
+        recursive: true,
+        ..Default::default()
+    };
+    for path in [
+        "",
+        "/",
+        "ds/train",
+        "s3://ds/train",
+        "/ds//train",
+        "/ds/../ds2",
+        "/./ds",
+        "/ds/a\0b",
+    ] {
+        assert_eq!(
+            jobs.submit_job(import(path)).await.unwrap_err().code(),
+            tonic::Code::InvalidArgument,
+            "{path}"
+        );
+    }
+    for path in ["/unknown", "/ds-other/train", "/d", "/DS/train"] {
+        let error = jobs.submit_job(import(path)).await.unwrap_err();
+        assert_eq!(error.code(), tonic::Code::NotFound);
+        assert!(error.message().contains("no mount registered"));
+    }
+    let mut ambiguous = import("/ds/train");
+    ambiguous.mount_id = ds.mount_id;
+    assert_eq!(
+        jobs.submit_job(ambiguous).await.unwrap_err().code(),
+        tonic::Code::InvalidArgument
+    );
+    for (index, path) in ["/ds", "/ds/", "/ds/not-yet-listed/"].iter().enumerate() {
+        let job = jobs.submit_job(import(path)).await.unwrap().into_inner();
+        assert_eq!(job.job_id, index as u64 + 1);
+        assert_eq!(job.mount_id, ds.mount_id);
+        assert_eq!(job.target_path, *path);
+        jobs.cancel_job(CancelJobRequest { job_id: job.job_id })
+            .await
+            .unwrap();
+    }
+    mounts
+        .delete_mount(DeleteMountRequest {
+            mount_id: ds.mount_id,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        jobs.submit_job(import("/ds/train"))
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::NotFound
+    );
+    h.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn job_rpc_and_wal_recovery() {
     use job_service_client::JobServiceClient;
     let dir = tempfile::tempdir().unwrap();
@@ -531,6 +605,12 @@ impl meta::meta_service_server::MetaService for JobPeers {
             file_version: 1,
             ..Default::default()
         }))
+    }
+    async fn import_page(
+        &self,
+        _: Request<meta::ImportPageRequest>,
+    ) -> TestRpc<meta::ImportPageResponse> {
+        unreachable!()
     }
     async fn import(&self, _: Request<meta::ImportRequest>) -> TestRpc<meta::ImportResponse> {
         unreachable!()

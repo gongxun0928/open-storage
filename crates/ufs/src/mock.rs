@@ -445,10 +445,10 @@ mod tests {
 
         let pages = list_pages(&ufs, "a/").await;
         let sizes: Vec<usize> = pages.iter().map(|page| page.entries.len()).collect();
-        assert_eq!(sizes, [999, 999, 502]);
+        assert_eq!(sizes, [1000, 1000, 500]);
         assert!(pages[..2].iter().all(|page| page.next_token.is_some()));
-        assert_eq!(pages[0].next_token.as_deref(), Some("a/00998"));
-        assert_eq!(pages[1].next_token.as_deref(), Some("a/01997"));
+        assert_eq!(pages[0].next_token.as_deref(), Some("a/00999"));
+        assert_eq!(pages[1].next_token.as_deref(), Some("a/01999"));
         assert!(pages[2].next_token.is_none());
 
         let paths: Vec<&str> = pages

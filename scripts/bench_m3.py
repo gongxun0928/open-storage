@@ -14,9 +14,8 @@ the blocks, and hot. The report also shows what the worker's metrics and the
 stub's counters say about each pass, so a cold pass that was not cold, or a
 hot pass that went to S3, is seen rather than believed.
 
-The objects go into directories of `--objects-per-dir`, a directory at a
-time into the cluster: one `import` call has to finish in the 3 s the CLI
-waits, and a call starts over with whatever is in already.
+The objects go into directories of `--objects-per-dir`. One recursive
+`job import` prepares the dataset's metadata before the first pass.
 
 The stub takes faults to inject, and runs on its own for a cluster deployed
 elsewhere (docs/operations.md). Its faults come on once the dataset is in.
@@ -695,7 +694,6 @@ class Bench:
             "%s/shard-%04d/part-%05d.bin" % (directory, number // args.objects_per_dir, number)
             for number in range(args.files)
         ]
-        self.shards = sorted({key.rsplit("/", 1)[0] for key in self.keys})
 
     def start(self):
         args = self.args
@@ -823,18 +821,10 @@ class Bench:
             self.expected.update(dict(pool.map(put, self.keys)))
 
     def import_dataset(self):
-        """Brings the dataset into the namespace, a directory at a time.
-
-        One `import` is one RPC, which the CLI waits 3 s for; and a call
-        starts over with the files that are in already. So a tree too big for
-        that never gets in: it takes a directory per call (--objects-per-dir).
-        """
-        master = "http://" + self.args.master_addr
-        files = 0
-        # Importing a shard makes its directory, and the dataset's: a path is
-        # walked from the mount, and what is missing on the way is made.
-        for shard in self.shards:
-            files += int(self.cli_record("import", "--master", master, self.mount, shard, "--recursive")["imported_files"])
+        """Wait for the recursive import before enabling faults or starting reads."""
+        path = "/%s/%s" % (self.args.mount, self.directory)
+        job = self.cli_record("job", "import", path, "--master", "http://" + self.args.master_addr)
+        files = int(self.wait_job(job)["imported_files"])
         if files < len(self.keys):
             raise BenchError("the import found %d files under %s; the dataset has %d" % (files, self.directory, len(self.keys)))
 
@@ -850,15 +840,20 @@ class Bench:
         args = self.args
         master = "http://" + args.master_addr
         job = self.cli_record("free", "--master", master, self.mount, self.directory, "--recursive")
+        self.wait_job(job)
+
+    def wait_job(self, job):
+        args = self.args
+        master = "http://" + args.master_addr
         deadline = time.monotonic() + args.job_timeout
         while True:
             state = self.cli_record("job", "status", "--master", master, job["job_id"])
             if state["state"] == "succeeded":
-                return
+                return state
             if state["state"] not in ("pending", "running"):
-                raise BenchError("the free job %s ended as %s: %s" % (job["job_id"], state["state"], state.get("error", "")))
+                raise BenchError("the %s job %s ended as %s: %s" % (job["kind"], job["job_id"], state["state"], state.get("error", "")))
             if time.monotonic() > deadline:
-                raise BenchError("the free job %s did not finish within %ds" % (job["job_id"], args.job_timeout))
+                raise BenchError("the %s job %s did not finish within %ds" % (job["kind"], job["job_id"], args.job_timeout))
             time.sleep(0.2)
 
     def counters(self):
@@ -1097,7 +1092,7 @@ def build_parser():
     dataset.add_argument("--files", type=positive, default=128, help="objects in the dataset (default: 128)")
     dataset.add_argument(
         "--objects-per-dir", type=positive, default=32,
-        help="objects per directory of the dataset: a directory is what one import call brings in (default: 32)",
+        help="objects per directory of the dataset (default: 32)",
     )
     dataset.add_argument("--file-size", type=parse_size, default=16 * MIB, help="bytes per object (default: 16MiB)")
     dataset.add_argument("--bucket", default="bench", help="bucket of the dataset on S3 (default: bench)")
@@ -1140,7 +1135,7 @@ def build_parser():
     cluster.add_argument("--disk-bytes", type=parse_size, default=64 * 1024 * MIB, help="cache of each worker (default: 64GiB)")
     cluster.add_argument("--backend", choices=("rocksdb", "memory"), default="rocksdb", help="of the MetaStore (default: rocksdb)")
     cluster.add_argument("--work-dir", help="where the run keeps everything (default: a temporary directory)")
-    cluster.add_argument("--job-timeout", type=positive, default=300, help="seconds a free job may take (default: 300)")
+    cluster.add_argument("--job-timeout", type=positive, default=300, help="seconds an import or free job may take (default: 300)")
     output = parser.add_argument_group("output")
     output.add_argument("--out", metavar="FILE", help="also write the Markdown report here")
     output.add_argument("--json", metavar="FILE", help="also write the passes, the counters and the checks as JSON here")

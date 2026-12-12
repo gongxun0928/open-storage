@@ -53,7 +53,7 @@ pub struct Cache {
     mounts: HashMap<u32, Arc<master::MountInfo>>,
     mount_names: HashMap<String, u32>,
     pub(crate) missing: HashMap<(u32, String), std::time::Instant>,
-    pub(crate) listed: HashMap<u64, std::time::Instant>,
+    pub(crate) listed: HashMap<u64, crate::lazy::Coverage>,
     pub(crate) swept: Option<std::time::Instant>,
     stores: HashMap<u32, Arc<dyn ObjectStore>>,
 }
@@ -357,7 +357,7 @@ impl Service {
         rx.await
             .map_err(|_| Status::unavailable("read barrier stopped"))?
     }
-    async fn read(&self) -> Result<(), Status> {
+    pub(crate) async fn read(&self) -> Result<(), Status> {
         let (index, applied) = self.barrier(false).await?;
         if applied < index {
             wait_applied(&self.node, index).await?;
@@ -416,7 +416,7 @@ impl Service {
         }
         Ok(a)
     }
-    async fn write(&self, cmd: Command) -> Result<Reply, Status> {
+    pub(crate) async fn write(&self, cmd: Command) -> Result<Reply, Status> {
         let result = self
             .node
             .client_write(encode(&cmd).map_err(internal)?)
@@ -426,74 +426,6 @@ impl Service {
             .map_err(internal)?
             .map_err(Status::failed_precondition)
     }
-    async fn import_path(
-        &self,
-        m: &master::MountInfo,
-        u: &dyn ObjectStore,
-        path: &str,
-        file: bool,
-    ) -> Result<u64, Status> {
-        let _guard = self.lock(m.mount_id, path).lock().await;
-        self.read().await?;
-        let expected = self.expected(m, path).map_err(internal)?;
-        let object = if file {
-            Some(u.stat(path).await.map_err(status)?.into())
-        } else {
-            None
-        };
-        self.persist(m, path, expected, object).await
-    }
-
-    async fn flush_import(
-        &self,
-        mount: &master::MountInfo,
-        store: &dyn ObjectStore,
-        batch: &mut Vec<ImportEntry>,
-    ) -> Result<u64, Status> {
-        if batch.is_empty() {
-            return Ok(0);
-        }
-        match self.write(Command::ImportBatch(batch.clone())).await {
-            Ok(Reply::Imported(dirs)) => {
-                batch.clear();
-                Ok(dirs)
-            }
-            Ok(_) => unreachable!(),
-            // The state machine rolls back the whole batch on a conflict. Replay
-            // in listing order under the original per-path lock and CAS rules.
-            Err(error) if error.code() == tonic::Code::FailedPrecondition => {
-                let mut dirs = 0;
-                for entry in batch.drain(..) {
-                    dirs += self
-                        .import_path(mount, store, &entry.path, entry.object.is_some())
-                        .await?;
-                }
-                Ok(dirs)
-            }
-            Err(error) => {
-                batch.clear();
-                Err(error)
-            }
-        }
-    }
-    fn expected(&self, m: &master::MountInfo, path: &str) -> std::io::Result<u64> {
-        Ok({
-            let db = self.db.backend.view();
-            let mut id = Some(ROOT_INODE_ID);
-            for name in
-                std::iter::once(m.name.as_str()).chain(path.split('/').filter(|s| !s.is_empty()))
-            {
-                let Some(parent) = id else { break };
-                id = fetch(db.as_ref(), &child_key(parent, name))?;
-            }
-            id.map(|id| fetch::<Inode>(db.as_ref(), &inode_key(id)))
-                .transpose()?
-                .flatten()
-                .filter(|n| n.mount == m.mount_id)
-                .map_or(0, |n| n.version)
-        })
-    }
-
     pub(crate) async fn persist(
         &self,
         m: &master::MountInfo,
@@ -583,10 +515,7 @@ impl meta_service_server::MetaService for Service {
                     }
                     let path = self.child_prefix(&n).map_err(status)? + name;
                     let (_, store) = self.mount(m.mount_id).await?;
-                    Arc::new(
-                        self.discover(&m, store.as_ref(), n.id, name, &path, None)
-                            .await?,
-                    )
+                    Arc::new(self.discover(&m, store.as_ref(), n.id, name, &path).await?)
                 }
             };
         }
@@ -639,7 +568,7 @@ impl meta_service_server::MetaService for Service {
             }
             let path = self.child_prefix(&dir).map_err(status)? + &req.name;
             let (m, u) = self.mount(dir.mount).await?;
-            self.discover(&m, u.as_ref(), dir.id, &req.name, &path, None)
+            self.discover(&m, u.as_ref(), dir.id, &req.name, &path)
                 .await?
         };
         Ok(Response::new(self.attr(n).await?))
@@ -656,7 +585,7 @@ impl meta_service_server::MetaService for Service {
         }
         let max_limit = if req.include_attrs { 256 } else { 4096 };
         let limit = if req.limit == 0 {
-            256
+            open_ufs::LIST_PAGE_SIZE.min(max_limit)
         } else {
             (req.limit as usize).min(max_limit)
         };
@@ -707,13 +636,18 @@ impl meta_service_server::MetaService for Service {
                 next_page_token,
             }));
         }
-        if !self
-            .load_directory(&dir, matches!(target, Target::Leader))
+        let through = match self
+            .load_directory(&dir, &req.page_token, matches!(target, Target::Leader))
             .await?
-            && let Target::Follower(mut client) = target
         {
-            return client.read_dir(r).await;
-        }
+            crate::lazy::Listing::Forward => {
+                let Target::Follower(mut client) = target else {
+                    unreachable!()
+                };
+                return client.read_dir(r).await;
+            }
+            crate::lazy::Listing::Ready(bound) => bound,
+        };
         let mount_rev = if req.include_attrs && dir.mount != 0 {
             self.registry(dir.mount).await?.mounts[&dir.mount].mount_rev
         } else {
@@ -727,9 +661,16 @@ impl meta_service_server::MetaService for Service {
         let rows = db
             .scan(&start, &child_key(req.dir_id, ""), limit + 1)
             .map_err(internal)?;
-        let more = rows.len() > limit;
+        let more = through.is_some() || rows.len() > limit;
         let mut entries = Vec::new();
-        for v in rows.into_values().take(limit) {
+        let base_len = child_key(req.dir_id, "").len();
+        for (key, v) in rows.into_iter().take(limit) {
+            if through
+                .as_ref()
+                .is_some_and(|end| &key[base_len..] > end.as_bytes())
+            {
+                break;
+            }
             let id = decode(&v).map_err(internal)?;
             let n: Inode = fetch(db.as_ref(), &inode_key(id))
                 .map_err(internal)?
@@ -763,130 +704,32 @@ impl meta_service_server::MetaService for Service {
         if let Target::Forward(mut client) = target {
             return client.import(r).await;
         }
-        let r = r.into_inner();
-        let path = r.ufs_rel_path.strip_suffix('/').unwrap_or(&r.ufs_rel_path);
-        if !valid(path) {
-            return Err(Status::invalid_argument("invalid relative path"));
+        let target = r.into_inner();
+        let mut stats = ImportResponse::default();
+        let mut token = String::new();
+        loop {
+            let (page, created) = self.import_step(&target, &token).await?;
+            stats.imported_files += page.imported_files;
+            stats.imported_dirs += created;
+            token = page.next_page_token;
+            if token.is_empty() {
+                return Ok(Response::new(stats));
+            }
         }
+    }
 
-        let (m, u) = self.mount(r.mount_id).await?;
-        if !path.is_empty() && !r.ufs_rel_path.ends_with('/') {
-            match self.import_path(&m, u.as_ref(), path, true).await {
-                Ok(dirs) => {
-                    return Ok(Response::new(ImportResponse {
-                        imported_files: 1,
-                        imported_dirs: dirs,
-                    }));
-                }
-                Err(e) if e.code() == tonic::Code::NotFound => {}
-                Err(e) => return Err(e),
-            }
+    async fn import_page(&self, mut r: Request<ImportPageRequest>) -> Rpc<ImportPageResponse> {
+        open_proto::rpc::authorize_internal(&r, &self.internal_token)?;
+        if let Target::Forward(mut client) = self.target(&mut r, false).await? {
+            return client.import_page(r).await;
         }
-        let prefix = if path.is_empty() {
-            String::new()
-        } else {
-            format!("{path}/")
-        };
-        let mut token = None;
-        let mut listed_dirs = std::collections::BTreeSet::from([path.to_owned()]);
-        let mut files = 0;
-        let mut dirs = 0;
-        loop {
-            let page = if r.recursive {
-                u.list_prefix(&prefix, token.as_deref()).await
-            } else {
-                u.list_directory(&prefix, token.as_deref()).await
-            }
-            .map_err(status)?;
-            if token.is_none() {
-                if page.entries.is_empty() && !path.is_empty() && !r.ufs_rel_path.ends_with('/') {
-                    return Err(Status::not_found("object or prefix missing"));
-                }
-                dirs += self.import_path(&m, u.as_ref(), path, false).await?;
-            }
-            let mut batch = Vec::with_capacity(256);
-            let prepared: Result<(), Status> = async {
-                for entry in page.entries {
-                    let rel = entry
-                        .path
-                        .strip_prefix(&prefix)
-                        .ok_or_else(|| Status::internal("invalid listing prefix"))?;
-                    if rel.is_empty() {
-                        continue;
-                    }
-                    let key = entry.path.trim_end_matches('/');
-                    if !valid(key) {
-                        return Err(Status::failed_precondition("invalid object name"));
-                    }
-                    let (path, file) = match (!r.recursive, rel.split_once('/')) {
-                        (true, Some((first, _))) => (format!("{prefix}{first}"), false),
-                        _ => (key.to_owned(), !entry.path.ends_with('/')),
-                    };
-                    if r.recursive {
-                        let mut parent = if file {
-                            path.rsplit_once('/').map(|(p, _)| p)
-                        } else {
-                            Some(path.as_str())
-                        };
-                        while let Some(dir) = parent {
-                            if !listed_dirs.insert(dir.to_owned()) {
-                                break;
-                            }
-                            parent = dir.rsplit_once('/').map(|(p, _)| p);
-                        }
-                    }
-                    let expected = self.expected(&m, &path).map_err(internal)?;
-                    let object = if !file {
-                        None
-                    } else if expected == 0 && entry.etag.is_some() {
-                        Some(Object {
-                            etag: entry.etag.unwrap(),
-                            size: entry.size,
-                            mtime: entry.mtime_ms.unwrap_or_default(),
-                        })
-                    } else {
-                        Some(u.stat(&path).await.map_err(status)?.into())
-                    };
-                    batch.push(ImportEntry {
-                        mount: m.mount_id,
-                        rev: m.mount_rev,
-                        name: m.name.clone(),
-                        block: m.block_size,
-                        path,
-                        expected,
-                        object,
-                    });
-                    files += u64::from(file);
-                    if batch.len() == 256 {
-                        dirs += self.flush_import(&m, u.as_ref(), &mut batch).await?;
-                    }
-                }
-                Ok(())
-            }
-            .await;
-            dirs += self.flush_import(&m, u.as_ref(), &mut batch).await?;
-            prepared?;
-            token = page.next_token;
-            if token.is_none() {
-                break;
-            }
-        }
-        let mut dirs_iter = listed_dirs.into_iter();
-        loop {
-            let paths: Vec<_> = dirs_iter.by_ref().take(256).collect();
-            if paths.is_empty() {
-                break;
-            }
-            self.write(Command::Listed {
-                mount: m.mount_id,
-                paths,
-            })
-            .await?;
-        }
-        Ok(Response::new(ImportResponse {
-            imported_files: files,
-            imported_dirs: dirs,
-        }))
+        let page = r.into_inner();
+        let request = page
+            .target
+            .ok_or_else(|| Status::invalid_argument("missing import target"))?;
+        Ok(Response::new(
+            self.import_step(&request, &page.page_token).await?.0,
+        ))
     }
     async fn refresh(&self, mut r: Request<RefreshRequest>) -> Rpc<InodeAttr> {
         let target = self.target(&mut r, false).await?;
