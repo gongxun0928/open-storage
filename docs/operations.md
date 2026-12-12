@@ -35,6 +35,7 @@
 | :--- | :--- | :--- | :--- |
 | Master | 9000 | gRPC | Mount、集群视图、Job 服务的入口：Worker、MetaStore、客户端都连它 |
 | Master | 9001 | TCP | Raft 复制（约定为 gRPC 端口 + 1，以 `raft.peers` 里的为准） |
+| Master | 9002（示例） | HTTP | [缓存任务 API](cache-jobs.md)，由 `--http-addr` 或 `master.http_addr` 开启，默认关闭 |
 | MetaStore | 9100 | gRPC | 元数据：`Lookup / GetAttr / ReadDir / Import / Refresh` |
 | MetaStore | 9101 | TCP | Raft 复制 |
 | Worker | 9200 | gRPC | 控制面：Master 下发 `SubmitTask`、取消 Job、查询状态 |
@@ -377,6 +378,8 @@ sum(rate(open_store_cache_misses_total[5m]))
 ## 5. 平滑滚动升级
 
 ### 5.1 前提与顺序
+
+> 缓存任务 HTTP API 引入了新的 Master Raft 命令和第 4 版 Placement 快照。新版本可读取旧日志和快照。旧 Master 无法读取新格式，跨这个版本升级时应在维护窗口统一升级 Master，避免混跑和用旧二进制打开新数据目录。
 
 - 新旧版本在线协议兼容（proto 字段只增不删），新版本读得懂旧版本的持久化状态。
 - 一次只动一个节点；每个节点恢复、验证通过后再动下一个。

@@ -172,6 +172,7 @@ pub fn master_config(args: MasterArgs) -> anyhow::Result<MasterConfig> {
 /// the value `config` has; a repeatable one given replaces the list.
 #[cfg(feature = "role-master")]
 fn with_master_args(mut config: MasterConfig, args: MasterArgs) -> MasterConfig {
+    config.http_addr = args.http_addr.or(config.http_addr);
     if let Some(listen) = args.listen {
         config.listen_addr = listen;
     }
@@ -287,6 +288,7 @@ impl Layout {
         let master_addr = format!("http://{}", args.master_addr);
         Ok(Self {
             master: MasterConfig {
+                http_addr: args.http_addr,
                 listen_addr: args.master_addr,
                 raft: single_voter(args.master_addr)?,
                 data_dir: args.data_dir.join("master"),
@@ -360,6 +362,9 @@ mod tests {
     const FULL: &str = r#"
         [master]
         listen_addr = "10.0.0.1:9000"
+        http_addr = "127.0.0.1:9002"
+        http_mounts = ["ds"]
+        http_token = "test-only"
         data_dir = "/srv/master"
         slot_count = 8192
         replication_factor = 2
@@ -494,6 +499,8 @@ mod tests {
                 "master",
                 "--listen",
                 "127.0.0.1:19000",
+                "--http-addr",
+                "127.0.0.1:19002",
                 "--voter",
                 "1=127.0.0.1:19001",
                 "--metastore-addr",
@@ -501,6 +508,10 @@ mod tests {
             ]),
         );
         assert_eq!(master.listen_addr, addr("127.0.0.1:19000"));
+        assert_eq!(file.master.http_addr, Some(addr("127.0.0.1:9002")));
+        assert_eq!(master.http_addr, Some(addr("127.0.0.1:19002")));
+        assert_eq!(master.http_mounts, ["ds"]);
+        assert!(!format!("{master:?}").contains("test-only"));
         assert_eq!(master.data_dir, PathBuf::from("/srv/master"));
         assert_eq!(master.raft.node_id, 3);
         // A list given on the command line replaces the one in the file.

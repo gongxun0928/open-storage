@@ -278,11 +278,11 @@ mod tests {
 
     #[test]
     fn empty_messages_have_no_payload() {
-        assert_eq!(master::DeleteMountResponse {}.encode_to_vec(), []);
-        assert_eq!(master::ListMountsRequest {}.encode_to_vec(), []);
-        assert_eq!(master::CancelJobResponse {}.encode_to_vec(), []);
-        assert_eq!(worker::SubmitTaskResponse {}.encode_to_vec(), []);
-        assert_eq!(worker::GetWorkerStatsRequest {}.encode_to_vec(), []);
+        assert!(master::DeleteMountResponse {}.encode_to_vec().is_empty());
+        assert!(master::ListMountsRequest {}.encode_to_vec().is_empty());
+        assert!(master::CancelJobResponse {}.encode_to_vec().is_empty());
+        assert!(worker::SubmitTaskResponse {}.encode_to_vec().is_empty());
+        assert!(worker::GetWorkerStatsRequest {}.encode_to_vec().is_empty());
     }
 
     #[test]

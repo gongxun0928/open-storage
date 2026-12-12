@@ -96,6 +96,12 @@ pub enum MetaBackend {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MasterConfig {
+    /// Optional HTTP job management listener, separate from gRPC and Raft.
+    pub http_addr: Option<SocketAddr>,
+    /// Dedicated bearer token, required outside loopback.
+    pub http_token: InternalToken,
+    /// Mount names exposed to the HTTP API. Empty permits all mounts.
+    pub http_mounts: Vec<String>,
     pub internal_token: InternalToken,
     /// Control-plane gRPC address to listen on.
     pub listen_addr: SocketAddr,
@@ -115,6 +121,9 @@ pub struct MasterConfig {
 impl Default for MasterConfig {
     fn default() -> Self {
         Self {
+            http_addr: None,
+            http_token: Default::default(),
+            http_mounts: Vec::new(),
             internal_token: Default::default(),
             listen_addr: SocketAddr::from(([0, 0, 0, 0], 9000)),
             raft: RaftConfig {

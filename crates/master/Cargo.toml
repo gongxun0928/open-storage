@@ -6,6 +6,9 @@ license.workspace = true
 
 [dependencies]
 async-trait.workspace = true
+axum.workspace = true
+serde_json.workspace = true
+subtle.workspace = true
 bincode.workspace = true
 open-common.workspace = true
 open-consensus.workspace = true
@@ -19,5 +22,6 @@ tonic.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+reqwest.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }

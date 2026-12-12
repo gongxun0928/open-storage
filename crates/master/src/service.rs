@@ -52,6 +52,7 @@ impl Service {
             Reply::DiskTooSmall(capacity, block_size) => Err(Status::invalid_argument(format!(
                 "cache capacity {capacity} cannot accommodate {block_size}-byte mount blocks"
             ))),
+            Reply::KeyConflict => Err(Status::already_exists("idempotency key reused")),
             Reply::Conflict => Err(Status::aborted("job state changed")),
             Reply::Duplicate => Err(Status::already_exists("mount name in use")),
             Reply::Exhausted => Err(Status::resource_exhausted("id space exhausted")),

@@ -1,6 +1,6 @@
 use open_common::{MountConfig, SlotTable, UfsCredentials};
 use open_consensus::Application;
-use open_job::{JobRecord, JobState};
+use open_job::{JobFailure, JobKind, JobRecord, JobState, PageResult};
 use open_proto::rpc::pb::master::v1 as p;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -73,6 +73,8 @@ pub enum Command {
     // Keep legacy commands replayable with their original admission rules.
     CreateChecked(String, MountConfig),
     RegisterChecked(String, Worker, u32, usize),
+    CreateCheckedJob(JobRecord, Option<String>),
+    AdvanceJob(JobRecord, JobRecord, PageResult),
 }
 #[derive(Serialize, Deserialize)]
 pub enum Reply {
@@ -82,9 +84,10 @@ pub enum Reply {
     Missing,
     Duplicate,
     Exhausted,
-    Job(JobRecord),
+    Job(StoredJob),
     Conflict,
     DiskTooSmall(u64, u32),
+    KeyConflict,
 }
 #[derive(Default, Serialize, Deserialize)]
 pub struct MasterApp {
@@ -96,20 +99,62 @@ pub struct MasterApp {
     pub slot_version: u64,
     pub mount_rev: u64,
 }
+/// Keep the original JobRecord wire layout for old Raft commands. The mount
+/// name survives unmount. Unknown historical byte counts must not appear as zero.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct StoredJob {
+    pub record: JobRecord,
+    pub mount_name: Option<String>,
+    pub completed_bytes: Option<u64>,
+    pub failure: Option<JobFailure>,
+    request_key: Option<String>,
+}
+
+impl StoredJob {
+    pub(crate) fn legacy(record: JobRecord) -> Self {
+        Self {
+            record,
+            mount_name: None,
+            completed_bytes: None,
+            failure: None,
+            request_key: None,
+        }
+    }
+}
+
+fn overlaps(a: &JobRecord, b: &JobRecord) -> bool {
+    fn covers(parent: &JobRecord, child: &JobRecord) -> bool {
+        let mut suffix = child.target_path.split('/').filter(|s| !s.is_empty());
+        for segment in parent.target_path.split('/').filter(|s| !s.is_empty()) {
+            if suffix.next() != Some(segment) {
+                return false;
+            }
+        }
+        parent.recursive || suffix.nth(1).is_none()
+    }
+    a.mount_id == b.mount_id
+        && matches!(
+            (a.kind, b.kind),
+            (JobKind::Load, JobKind::Free) | (JobKind::Free, JobKind::Load)
+        )
+        && (covers(a, b) || covers(b, a))
+}
+
 // M1 encoded Option<SlotTable> here. Its one-byte tags 0/1 remain readable.
-// Tag 2 adds the job table without changing the surrounding bincode layout.
+// Tag 2 adds jobs, tag 3 worker keys and offline IDs, tag 4 job details.
+// Existing command indices and their JobRecord payloads remain unchanged.
 #[derive(Default)]
 pub struct Placement {
     pub keys: BTreeMap<String, u64>,
     pub offline: std::collections::BTreeSet<u64>,
     pub slots: Option<SlotTable>,
-    pub jobs: BTreeMap<u64, JobRecord>,
+    pub jobs: BTreeMap<u64, StoredJob>,
     // Derived locally. Preserve the snapshot wire format and rebuild on restore.
     pub active_ids: std::collections::BTreeSet<u64>,
 }
 impl Serialize for Placement {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        (3u8, &self.slots, &self.jobs, &self.keys, &self.offline).serialize(s)
+        (4u8, &self.slots, &self.jobs, &self.keys, &self.offline).serialize(s)
     }
 }
 impl<'de> Deserialize<'de> for Placement {
@@ -132,12 +177,25 @@ impl<'de> Deserialize<'de> for Placement {
                         slots: Some(seq.next_element()?.ok_or_else(missing)?),
                         ..Default::default()
                     },
-                    2 => Placement {
-                        slots: seq.next_element()?.ok_or_else(missing)?,
-                        jobs: seq.next_element()?.ok_or_else(missing)?,
-                        ..Default::default()
-                    },
-                    3 => Placement {
+                    version @ (2 | 3) => {
+                        let slots = seq.next_element()?.ok_or_else(missing)?;
+                        let old: BTreeMap<u64, JobRecord> =
+                            seq.next_element()?.ok_or_else(missing)?;
+                        let mut placement = Placement {
+                            slots,
+                            jobs: old
+                                .into_iter()
+                                .map(|(id, job)| (id, StoredJob::legacy(job)))
+                                .collect(),
+                            ..Default::default()
+                        };
+                        if version == 3 {
+                            placement.keys = seq.next_element()?.ok_or_else(missing)?;
+                            placement.offline = seq.next_element()?.ok_or_else(missing)?;
+                        }
+                        placement
+                    }
+                    4 => Placement {
                         slots: seq.next_element()?.ok_or_else(missing)?,
                         jobs: seq.next_element()?.ok_or_else(missing)?,
                         keys: seq.next_element()?.ok_or_else(missing)?,
@@ -149,7 +207,7 @@ impl<'de> Deserialize<'de> for Placement {
                 placement.active_ids = placement
                     .jobs
                     .iter()
-                    .filter_map(|(&id, job)| job.state.active().then_some(id))
+                    .filter_map(|(&id, job)| job.record.state.active().then_some(id))
                     .collect();
                 Ok(placement)
             }
@@ -173,44 +231,101 @@ impl MasterApp {
         }
         self.slot_version += 1
     }
+    fn create_job(
+        &mut self,
+        mut job: JobRecord,
+        checked: bool,
+        request_key: Option<String>,
+    ) -> Reply {
+        let Some(mount) = self.mounts.get(&job.mount_id) else {
+            return Reply::Missing;
+        };
+        let jobs = &mut self.placement.jobs;
+        if let Some(key) = &request_key
+            && let Some(existing) = jobs.values().find(|j| j.request_key.as_ref() == Some(key))
+        {
+            let old = &existing.record;
+            return if old.mount_id == job.mount_id
+                && old.kind == job.kind
+                && old.target_path == job.target_path
+                && old.recursive == job.recursive
+                && old.replicas == job.replicas
+                && old.bandwidth_limit == job.bandwidth_limit
+            {
+                Reply::Job(existing.clone())
+            } else {
+                Reply::KeyConflict
+            };
+        }
+        // Check in the state machine so racing requests cannot both win.
+        if checked
+            && matches!(job.kind, JobKind::Load | JobKind::Free)
+            && jobs
+                .values()
+                .any(|j| j.record.state.active() && overlaps(&j.record, &job))
+        {
+            return Reply::Conflict;
+        }
+        let Some(id) = jobs
+            .last_key_value()
+            .map_or(0, |(&id, _)| id)
+            .checked_add(1)
+        else {
+            return Reply::Exhausted;
+        };
+        job.job_id = id;
+        let saved = StoredJob {
+            request_key,
+            mount_name: Some(mount.name.clone()),
+            completed_bytes: (checked && job.kind == JobKind::Load).then_some(0),
+            failure: None,
+            record: job,
+        };
+        if saved.record.state.active() {
+            self.placement.active_ids.insert(id);
+        }
+        jobs.insert(id, saved.clone());
+        Reply::Job(saved)
+    }
+
+    fn advance_job(
+        &mut self,
+        before: JobRecord,
+        after: JobRecord,
+        result: Option<PageResult>,
+    ) -> Reply {
+        let Some(job) = self.placement.jobs.get_mut(&before.job_id) else {
+            return Reply::Missing;
+        };
+        if job.record != before || !job.record.state.active() {
+            return Reply::Conflict;
+        }
+        if let Some(result) = result {
+            job.completed_bytes = job
+                .completed_bytes
+                .map(|n| n.saturating_add(result.loaded_bytes));
+            job.failure = result.failure;
+        }
+        if !after.state.active() {
+            self.placement.active_ids.remove(&before.job_id);
+        }
+        job.record = after;
+        Reply::Ok
+    }
+
     fn apply_command(&mut self, c: Command) -> Reply {
         match c {
-            Command::CreateJob(mut job) => {
-                if !self.mounts.contains_key(&job.mount_id) {
-                    return Reply::Missing;
-                }
-                let jobs = &mut self.placement.jobs;
-                let Some(id) = jobs
-                    .last_key_value()
-                    .map_or(0, |(&id, _)| id)
-                    .checked_add(1)
-                else {
-                    return Reply::Exhausted;
-                };
-                job.job_id = id;
-                if job.state.active() {
-                    self.placement.active_ids.insert(id);
-                }
-                jobs.insert(id, job.clone());
-                Reply::Job(job)
-            }
-            Command::CheckpointJob(before, after) => {
-                let Some(job) = self.placement.jobs.get_mut(&before.job_id) else {
-                    return Reply::Missing;
-                };
-                if *job != before || !job.state.active() {
-                    return Reply::Conflict;
-                }
-                if !after.state.active() {
-                    self.placement.active_ids.remove(&before.job_id);
-                }
-                *job = after;
-                Reply::Ok
+            Command::CreateJob(job) => self.create_job(job, false, None),
+            Command::CreateCheckedJob(job, key) => self.create_job(job, true, key),
+            Command::CheckpointJob(before, after) => self.advance_job(before, after, None),
+            Command::AdvanceJob(before, after, result) => {
+                self.advance_job(before, after, Some(result))
             }
             Command::CancelJob(id) => {
                 let Some(job) = self.placement.jobs.get_mut(&id) else {
                     return Reply::Missing;
                 };
+                let job = &mut job.record;
                 if job.state.active() {
                     job.state = JobState::Cancelled;
                     self.placement.active_ids.remove(&id);

@@ -1,6 +1,6 @@
 use crate::{
     service::Service,
-    state::{Command, Reply},
+    state::{Command, Reply, StoredJob},
 };
 use open_job::*;
 use open_proto::rpc::pb::{master::v1 as m, metastore::v1 as meta, worker::v1 as w};
@@ -11,6 +11,25 @@ use tonic::{
 };
 
 impl Service {
+    pub(crate) async fn enqueue(
+        &self,
+        job: JobRecord,
+        key: Option<String>,
+    ) -> Result<StoredJob, Status> {
+        let Reply::Job(saved) = self.write(Command::CreateCheckedJob(job, key)).await? else {
+            unreachable!()
+        };
+        self.job_wake.notify_one();
+        Ok(saved)
+    }
+
+    pub(crate) async fn resolve_mount(&self, name: &str) -> Result<u32, Status> {
+        self.read().await?;
+        self.store
+            .inspect(|_, s| s.mounts.values().find(|m| m.name == name).map(|m| m.id))
+            .ok_or_else(|| Status::not_found(format!("no mount registered at /{name}")))
+    }
+
     fn scheduler(&self) -> JobScheduler {
         let master = Arc::new(self.clone());
         let rpc = Arc::new(RpcClients(self.cfg.internal_token.clone()));
@@ -64,15 +83,11 @@ pub async fn run(svc: Service) {
 #[async_trait::async_trait]
 impl JobStore for Service {
     async fn create(&self, job: JobRecord) -> Result<JobRecord, Status> {
-        let Reply::Job(job) = self.write(Command::CreateJob(job)).await? else {
-            unreachable!()
-        };
-        self.job_wake.notify_one();
-        Ok(job)
+        Ok(self.enqueue(job, None).await?.record)
     }
     async fn get(&self, id: u64) -> Result<JobRecord, Status> {
         self.store
-            .inspect(|_, s| s.placement.jobs.get(&id).cloned())
+            .inspect(|_, s| s.placement.jobs.get(&id).map(|j| j.record.clone()))
             .ok_or_else(|| Status::not_found("unknown job"))
     }
     async fn active_jobs(&self) -> Result<Vec<JobRecord>, Status> {
@@ -80,7 +95,7 @@ impl JobStore for Service {
             s.placement
                 .active_ids
                 .iter()
-                .map(|id| s.placement.jobs[id].clone())
+                .map(|id| s.placement.jobs[id].record.clone())
                 .collect()
         });
         if !jobs.is_empty() {
@@ -88,8 +103,13 @@ impl JobStore for Service {
         }
         Ok(jobs)
     }
-    async fn checkpoint(&self, prev: &JobRecord, next: JobRecord) -> Result<(), Status> {
-        self.write(Command::CheckpointJob(prev.clone(), next))
+    async fn checkpoint(
+        &self,
+        prev: &JobRecord,
+        next: JobRecord,
+        result: PageResult,
+    ) -> Result<(), Status> {
+        self.write(Command::AdvanceJob(prev.clone(), next, result))
             .await
             .map(|_| ())
     }
@@ -219,13 +239,7 @@ impl m::job_service_server::JobService for Service {
                     // Resolve only the mount. The subtree may be entirely unknown
                     // to MetaStore. CreateJob rechecks the immutable ID at commit
                     // so a concurrent remount cannot redirect this import.
-                    self.read().await?;
-                    r.mount_id = self
-                        .store
-                        .inspect(|_, s| s.mounts.values().find(|m| m.name == name).map(|m| m.id))
-                        .ok_or_else(|| {
-                            Status::not_found(format!("no mount registered at /{name}"))
-                        })?;
+                    r.mount_id = self.resolve_mount(name).await?;
                 } else if r.target_path.starts_with('/') {
                     return Err(Status::invalid_argument(
                         "omit mount ID for an absolute import path",
@@ -236,19 +250,14 @@ impl m::job_service_server::JobService for Service {
             _ => return Err(Status::invalid_argument("invalid job kind")),
         };
         let j = self
-            .create(JobRecord {
-                job_id: 0,
+            .create(JobRecord::pending(
                 kind,
-                mount_id: r.mount_id,
-                target_path: r.target_path,
-                recursive: r.recursive,
-                replicas: r.replicas,
-                bandwidth_limit: r.bandwidth_limit,
-                state: JobState::Pending,
-                list_cursor: vec![],
-                progress: Progress::default(),
-                error: String::new(),
-            })
+                r.mount_id,
+                r.target_path,
+                r.recursive,
+                r.replicas,
+                r.bandwidth_limit,
+            ))
             .await?;
         Ok(Response::new(info(j)?))
     }

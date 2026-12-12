@@ -49,10 +49,24 @@ async fn first_ctrl_c() {
     });
 }
 
+#[cfg(feature = "role-master")]
+fn http_config(mut cfg: open_common::MasterConfig) -> anyhow::Result<open_common::MasterConfig> {
+    if cfg.http_addr.is_some()
+        && let Some(token) = std::env::var_os("OPEN_STORE_HTTP_TOKEN")
+    {
+        let token = token
+            .into_string()
+            .map_err(|_| anyhow::anyhow!("invalid OPEN_STORE_HTTP_TOKEN"))?;
+        anyhow::ensure!(!token.is_empty(), "empty OPEN_STORE_HTTP_TOKEN");
+        cfg.http_token = open_common::config::InternalToken(token);
+    }
+    Ok(cfg)
+}
+
 /// Run the Master until Ctrl-C.
 #[cfg(feature = "role-master")]
 pub async fn master(args: MasterArgs) -> anyhow::Result<()> {
-    open_master::serve(config::master_config(args)?, first_ctrl_c()).await?;
+    open_master::serve(http_config(config::master_config(args)?)?, first_ctrl_c()).await?;
     Ok(())
 }
 
@@ -162,7 +176,7 @@ pub async fn all_in_one(args: AllInOneArgs) -> anyhow::Result<()> {
     }
     // The Master goes first: the MetaStore syncs the mount table from it, and
     // the workers register with it.
-    let master = open_master::start(layout.master).await?;
+    let master = open_master::start(http_config(layout.master)?).await?;
     let metastore = open_metastore::start(layout.metastore).await?;
     let mut workers = Vec::new();
     for config in layout.workers {
@@ -501,6 +515,164 @@ async fn async_import_checkpoints_nested_metadata_without_workers() -> anyhow::R
     assert_eq!(fs.readdir("/ds/train/a/b").await?.len(), 2100);
     assert!(fs.readdir("/ds/train/empty").await?.is_empty());
     assert_eq!(fs.stat("/ds/train/z").await?.size, 4);
+    meta.shutdown().await?;
+    master.shutdown().await?;
+    Ok(())
+}
+
+#[cfg(all(
+    test,
+    feature = "role-master",
+    feature = "role-metastore",
+    feature = "role-worker",
+    feature = "role-client"
+))]
+#[tokio::test]
+async fn http_load_and_free_nested_cache() -> anyhow::Result<()> {
+    use open_common::{
+        ClientConfig, DiskConfig, MasterConfig, MetaBackend, MetaStoreConfig, MountConfig,
+        WorkerConfig, config::InternalToken,
+    };
+    use serde_json::{Value, json};
+    use std::{
+        sync::{Arc, atomic::Ordering},
+        time::Duration,
+    };
+
+    let dir = tempfile::tempdir()?;
+    let ephemeral = "127.0.0.1:0".parse()?;
+    let reserved = std::net::TcpListener::bind(ephemeral)?;
+    let token = InternalToken("test".into());
+    let mut cfg = MasterConfig {
+        listen_addr: ephemeral,
+        http_addr: Some(ephemeral),
+        data_dir: dir.path().join("master"),
+        internal_token: token.clone(),
+        metastore_addrs: vec![format!("http://{}", reserved.local_addr()?)],
+        ..Default::default()
+    };
+    cfg.raft.peers.insert(1, ephemeral);
+    let master = open_master::start(cfg).await?;
+    let endpoint = format!("http://{}", master.addr());
+    let mut cfg = MetaStoreConfig {
+        listen_addr: reserved.local_addr()?,
+        internal_token: token.clone(),
+        data_dir: dir.path().join("meta"),
+        backend: MetaBackend::Memory,
+        master_addr: endpoint.clone(),
+        ..Default::default()
+    };
+    cfg.raft.peers.insert(1, ephemeral);
+    drop(reserved);
+    let ufs = Arc::new(open_ufs::MockUfs::new());
+    ufs.put("train/a", b"first");
+    ufs.put("train/sub/b", b"second");
+    let store = ufs.clone();
+    let factory: open_worker::UfsFactory = Arc::new(move |_| Ok(store.clone()));
+    let meta = open_metastore::start_with_ufs_factory(cfg, factory.clone()).await?;
+    let worker = open_worker::start_with_ufs_factory(
+        WorkerConfig {
+            internal_token: token,
+            data_addr: ephemeral,
+            control_addr: ephemeral,
+            heartbeat_interval_ms: 20,
+            master_addr: endpoint.clone(),
+            disks: vec![DiskConfig {
+                path: dir.path().join("worker"),
+                capacity_bytes: 32 << 20,
+            }],
+            ..Default::default()
+        },
+        factory,
+    )
+    .await?;
+    let fs = open_client::CacheFileSystem::connect(ClientConfig {
+        master_addr: endpoint,
+        ..Default::default()
+    })
+    .await?;
+    fs.create_mount(
+        "ds",
+        &MountConfig {
+            endpoint: "http://test".into(),
+            bucket: "bucket".into(),
+            region: "r".into(),
+            prefix: String::new(),
+            credentials: open_common::UfsCredentials::Anonymous,
+            block_size: open_common::DEFAULT_BLOCK_SIZE,
+        },
+    )
+    .await?;
+
+    let root = format!("http://{}", master.http_addr().unwrap());
+    let client = reqwest::Client::builder().no_proxy().build()?;
+    let run = async |kind: &str, path: &str| -> anyhow::Result<Value> {
+        let resp = client
+            .post(format!("{root}/api/v1/{kind}"))
+            .json(&json!({"path":path}))
+            .send()
+            .await?;
+        assert_eq!(resp.status(), 202);
+        let url = format!("{root}{}", resp.headers()["location"].to_str()?);
+        let queued: Value = resp.json().await?;
+        assert_eq!(queued["state"], "PENDING");
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let job = client
+                    .get(&url)
+                    .send()
+                    .await?
+                    .error_for_status()?
+                    .json::<Value>()
+                    .await?;
+                assert_eq!(job["job_id"], queued["job_id"]);
+                if job["state"] != "PENDING" && job["state"] != "RUNNING" {
+                    return Ok(job);
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await?
+    };
+    let misses = || {
+        worker
+            .metrics()
+            .snapshot()
+            .cache_misses
+            .load(Ordering::Relaxed)
+    };
+    let load = run("load", "/ds/train").await?;
+    assert_eq!(load["state"], "SUCCEEDED", "{load}");
+    assert_eq!(load["stats"], json!({"completed_bytes":11}));
+    assert!(load.get("progress").is_none());
+    assert_eq!(misses(), 2);
+    assert_eq!(fs.read_all("/ds/train/sub/b").await?, "second");
+    assert_eq!(misses(), 2);
+    let hit = run("load", "/ds/train/a").await?;
+    assert_eq!(hit["stats"]["completed_bytes"], 5);
+    assert_eq!(misses(), 2);
+    let cancel = client
+        .post(format!(
+            "{root}{}/cancel",
+            hit["status_url"].as_str().unwrap()
+        ))
+        .send()
+        .await?;
+    assert_eq!(cancel.status(), 409);
+    let free = run("free", "/ds/train").await?;
+    assert_eq!(free["state"], "SUCCEEDED", "{free}");
+    assert!(free.get("stats").is_none());
+    assert_eq!(fs.read_all("/ds/train/sub/b").await?, "second");
+    assert_eq!(misses(), 3);
+    ufs.inject_read_failures(1);
+    let failed = run("load", "/ds/train/a").await?;
+    assert_eq!(failed["state"], "FAILED", "{failed}");
+    assert_eq!(failed["stats"]["completed_bytes"], 0);
+    assert_eq!(failed["error"]["code"], "CACHE_LOAD_FAILED");
+    let missing = run("load", "/ds/absent").await?;
+    assert_eq!(missing["state"], "FAILED", "{missing}");
+    assert_eq!(missing["error"]["code"], "PATH_NOT_FOUND", "{missing}");
+    worker.shutdown().await?;
     meta.shutdown().await?;
     master.shutdown().await?;
     Ok(())

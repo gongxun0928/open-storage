@@ -1,3 +1,4 @@
+mod http;
 use super::*;
 use open_proto::rpc::pb::master::v1::{
     cluster_service_client::ClusterServiceClient, mount_service_client::MountServiceClient, *,
@@ -662,6 +663,7 @@ async fn elected_successor_finishes_checkpointed_job() {
         );
         let dir = tempfile::tempdir().unwrap();
         let mut cfg = config(dir.path());
+        cfg.http_addr = Some("127.0.0.1:0".parse().unwrap());
         cfg.worker_timeout_ms = 60_000;
         cfg.metastore_addrs = vec![
             addr.clone(),
@@ -764,6 +766,28 @@ async fn elected_successor_finishes_checkpointed_job() {
         {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
+        let http_job = async |h: &MasterHandle| {
+            reqwest::Client::builder()
+                .no_proxy()
+                .build()
+                .unwrap()
+                .get(format!(
+                    "http://{}/api/v1/jobs/{}",
+                    h.http_addr().unwrap(),
+                    j.job_id
+                ))
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json::<serde_json::Value>()
+                .await
+                .unwrap()
+        };
+        let running = http_job(&masters[leader]).await;
+        assert_eq!(running["state"], "RUNNING");
+        assert_eq!(running["stats"]["completed_bytes"], 1);
         masters.swap_remove(leader).shutdown().await.unwrap();
         peers
             .release
@@ -777,6 +801,9 @@ async fn elected_successor_finishes_checkpointed_job() {
                     let info = status.into_inner();
                     assert_ne!(info.state(), JobState::Failed, "{}", info.error);
                     if info.state() == JobState::Succeeded {
+                        let done = http_job(h).await;
+                        assert_eq!(done["state"], "SUCCEEDED");
+                        assert_eq!(done["stats"]["completed_bytes"], 2);
                         let p = info.progress.unwrap();
                         assert_eq!((p.total_blocks, p.done_blocks, p.failed_blocks), (2, 2, 0));
                         let url = format!("http://{}", h.addr());
@@ -826,7 +853,7 @@ fn restored_placement_indexes_only_active_jobs() {
     ] {
         placement.jobs.insert(
             id,
-            open_job::JobRecord {
+            state::StoredJob::legacy(open_job::JobRecord {
                 job_id: id,
                 kind: open_job::JobKind::Import,
                 mount_id: 1,
@@ -838,7 +865,7 @@ fn restored_placement_indexes_only_active_jobs() {
                 list_cursor: vec![],
                 progress: Default::default(),
                 error: String::new(),
-            },
+            }),
         );
     }
     let snapshot = bincode::serialize(&placement).unwrap();
