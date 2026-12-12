@@ -75,9 +75,9 @@ pub struct BlockKey {
 1. **版本一致性（极简 `file_version + etag`）**：
    - Client 打开文件/发起逻辑读时从 `open-metastore` 获取 `(mount_id, mount_rev, ufs_rel_path, inode_id, file_version, etag, size, block_size)`。
    - 后续每块请求直接携带上述字段；UFS 回源强制带 `If-Match: etag`。
-   - **跨块重试边界**：
-     - 尚未向调用方交付任何字节前遇 `StaleVersion`（对应 S3 `412 PreconditionFailed`）→ 调 `open-metastore::refresh(inode_id, expected_version = file_version)`（CAS 防倒退）获取新版本并**整次重试 1 次**；
-     - 已交付 ≥1 字节后后续块遇 `StaleVersion` → **立即报错中止，严禁拼凑两个版本的数据**。
+   - **版本冲突**。全缓存命中可能读到旧版。回源发现版本冲突时，读取立即失败，即使尚未交付字节也不自动刷新。调用方应丢弃失败流的全部内容。
+   - **单文件发布**。业务覆盖 UFS 后显式调用 `refresh(inode_id, expected_version)` 并核对 ETag。MetaStore 按预期版本原子更新文件属性。旧句柄只能读旧版或报错，重新打开才能绑定已发布的新版。
+   - **并行读取**。SDK 对至少 1 MiB 且大于一个块的范围按序交付，最多同时读取 4 块。窗口按 16 MiB 计算，单块更大时仍能读取一块。每个客户端共享 256 MiB 的额外预读预算，预算不足时回退到串行读取。该预算不限制调用方持有的结果或按需读取的首块。
 2. **Worker 回源凭据**：
    - `open-master` 的 Raft 状态机是 Mount 表唯一权威（含 `mount_id, mount_rev, endpoint, bucket, prefix, auth_config`）。
    - Worker 启动与周期心跳时从 `open-master` 同步全量/增量 Mount 表到内存，按 `mount_id` 懒创建并复用 `OpenDAL Operator`；Client 永远不接触 AK/SK。

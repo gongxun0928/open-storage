@@ -471,104 +471,68 @@ fn overwrite(
 }
 
 #[tokio::test]
-async fn a_stale_block_before_any_byte_is_out_starts_the_read_over_on_the_new_version() {
+async fn only_explicit_refresh_publishes_an_overwrite() {
     let cluster = Cluster::start(1, workers(1), 16).await;
     let store = &cluster.meta[0];
     let worker = &cluster.workers[0];
     let ds = store.dir(ROOT_INODE_ID, "ds");
-    // The object grows from two blocks to three while it is being read.
-    let f = overwrite(store, worker, ds, "f.bin", 16, 20, 1);
     let fs = cluster.connect().await;
-    // The handle is pinned to version 1 before anything is read.
-    let file = fs.open("/ds/f.bin").await.unwrap();
-    assert_eq!(
-        (file.attr().file_version, file.attr().size),
-        (1, f.old.len() as u64)
-    );
-
-    // Not a byte is out yet: the read runs again on version 2. All of it.
-    let read = file.read_all().await.unwrap();
-    let whole = std::slice::from_ref(&read);
-    assert_eq!(versions_of(whole, &f.old, &f.new), ["new"]);
-    assert_eq!(mixed(whole, &f.old, &f.new), 0);
-    assert_eq!(read[..], f.new[..]);
-    assert_eq!(asked(worker), [(1, 0), (1, 1), (2, 0), (2, 1), (2, 2)]);
-    assert_eq!(
-        refreshes(store),
-        [format!("refresh {} expected=1", f.inode)]
-    );
-    // The failed answer left its connection at an unknown position: the
-    // retry needed a new one.
-    assert_eq!(worker.connections(), 2);
-    // The handle stays pinned to the version it was opened at.
-    assert_eq!(file.attr().file_version, 1);
-
-    // So a range off the same handle is asked for at version 1 again and
-    // starts over again: the range asked for, on version 2, cut at its end.
-    assert_eq!(file.read_at(8, 16).await.unwrap()[..], f.new[8..20]);
-    assert_eq!(asked(worker)[5..], [(1, 1), (2, 1), (2, 2)]);
-    assert_eq!(
-        refreshes(store),
-        [
-            format!("refresh {} expected=1", f.inode),
-            format!("refresh {} expected=1", f.inode),
-        ]
-    );
-
-    // An object that only shrank: the range ends earlier on the new version.
-    let s = overwrite(store, worker, ds, "shrink", 16, 5, 0);
-    assert_eq!(fs.read_all("/ds/shrink").await.unwrap()[..], s.new[..]);
-    assert_eq!(asked(worker)[8..], [(1, 0), (2, 0)]);
+    for (name, size, stale) in [("grow", 24, 0), ("shrink", 5, 1), ("same", 16, 1)] {
+        let f = overwrite(store, worker, ds, name, 16, size, stale);
+        let path = format!("/ds/{name}");
+        let handle = fs.open(&path).await.unwrap();
+        if name == "same" {
+            worker.cut(f.inode, 1, 1);
+        }
+        let before = refreshes(store);
+        assert!(matches!(
+            handle.read_all().await,
+            Err(Error::StaleVersion(_))
+        ));
+        assert!(matches!(
+            handle.read_at_pinned(stale as u64 * 8, 8).await,
+            Err(Error::StaleVersion(_))
+        ));
+        assert_eq!(refreshes(store), before);
+        assert_eq!(fs.stat(&path).await.unwrap().file_version, 1);
+        fs.refresh(f.inode, 1).await.unwrap();
+        assert_eq!(fs.read_all(&path).await.unwrap()[..], f.new[..]);
+        assert_eq!(handle.attr().file_version, 1);
+        assert!(matches!(
+            handle.read_all().await,
+            Err(Error::StaleVersion(_))
+        ));
+    }
 }
 
 #[tokio::test]
-async fn a_stale_first_block_and_a_broken_off_answer_start_over_as_well() {
+async fn parallel_ranges_are_ordered_and_stop_at_stale() {
     let cluster = Cluster::start(1, workers(1), 16).await;
     let store = &cluster.meta[0];
     let worker = &cluster.workers[0];
-    let ds = store.dir(ROOT_INODE_ID, "ds");
-    let fs = cluster.connect().await;
-
-    // Stale on the very first block.
-    let f = overwrite(store, worker, ds, "f.bin", 16, 16, 0);
-    assert_eq!(
-        fs.read_range("/ds/f.bin", 4, 8).await.unwrap()[..],
-        f.new[4..12]
+    let b = 256 * 1024usize;
+    let data: Vec<u8> = (0..6 * b).map(|i| (i / b) as u8).collect();
+    let id = store.file(
+        ROOT_INODE_ID,
+        "large",
+        MOUNT,
+        "large",
+        data.len() as u64,
+        b as u32,
     );
-    assert_eq!(asked(worker), [(1, 0), (2, 0), (2, 1)]);
-
-    // An answer that begins well and ends `StaleVersion` after one byte: the
-    // byte is dropped with it.
-    let g = overwrite(store, worker, ds, "g.bin", 16, 16, 1);
-    worker.cut(g.inode, 1, 1);
-    let read = fs.read_all("/ds/g.bin").await.unwrap();
+    worker.hold(id, 1, &data);
+    let file = cluster.connect().await.open("/large").await.unwrap();
     assert_eq!(
-        versions_of(std::slice::from_ref(&read), &g.old, &g.new),
-        ["new"]
+        file.read_at(17, (5 * b) as u64).await.unwrap()[..],
+        data[17..17 + 5 * b]
     );
-    assert_eq!(read[..], g.new[..]);
-    assert_eq!(asked(worker)[3..], [(1, 0), (1, 1), (2, 0), (2, 1)]);
-}
-
-#[tokio::test]
-async fn a_second_stale_answer_fails_the_read_after_exactly_one_refresh() {
-    let cluster = Cluster::start(1, workers(1), 16).await;
-    let store = &cluster.meta[0];
-    let worker = &cluster.workers[0];
-    let ds = store.dir(ROOT_INODE_ID, "ds");
-    // The object moves on a second time, between the two versions.
-    let k = overwrite(store, worker, ds, "k.bin", 16, 16, 1);
-    worker.fail(k.inode, 2, 1, FrameStatus::StaleVersion);
-    let fs = cluster.connect().await;
-
-    let error = fs.read_all("/ds/k.bin").await.err().unwrap();
-    assert!(matches!(error, Error::StaleVersion(_)), "{error}");
-    // Version 1 for both blocks, then version 2 for both: never a third try.
-    assert_eq!(asked(worker), [(1, 0), (1, 1), (2, 0), (2, 1)]);
-    assert_eq!(
-        refreshes(store),
-        [format!("refresh {} expected=1", k.inode)]
-    );
+    worker.fail(id, 1, 2, FrameStatus::StaleVersion);
+    let mut stream = file.read_stream(0, u64::MAX);
+    let (pieces, error) = drain(&mut stream).await;
+    assert_eq!(pieces.concat(), data[..2 * b]);
+    assert!(matches!(error, Some(Error::StaleVersion(_))));
+    assert!(stream.next().await.is_none());
+    assert!(refreshes(store).is_empty());
 }
 
 #[tokio::test]
@@ -591,40 +555,11 @@ async fn a_stream_stops_with_stale_once_a_piece_went_out() {
     assert_eq!(asked(worker), [(1, 0), (1, 1)]);
     assert!(refreshes(store).is_empty());
 
-    // The rest of the file through the same handle is a new read: it starts
-    // over on the new version, as nothing of that read went out.
-    assert_eq!(file.read_at(8, 8).await.unwrap()[..], f.new[8..16]);
-    assert_eq!(asked(worker)[2..], [(1, 1), (2, 1)]);
-}
-
-#[tokio::test]
-async fn a_stream_on_a_stale_first_block_starts_over_on_the_new_version() {
-    let cluster = Cluster::start(1, workers(1), 16).await;
-    let store = &cluster.meta[0];
-    let worker = &cluster.workers[0];
-    let ds = store.dir(ROOT_INODE_ID, "ds");
-    let fs = cluster.connect().await;
-
-    // Nothing went out when block 0 is found stale: the stream starts over.
-    let f = overwrite(store, worker, ds, "f.bin", 16, 16, 0);
-    let (pieces, error) = drain(&mut fs.open("/ds/f.bin").await.unwrap().read_stream(0, 16)).await;
-    assert!(error.is_none(), "{error:?}");
-    assert_eq!(versions_of(&pieces, &f.old, &f.new), ["new", "new"]);
-    assert_eq!(mixed(&pieces, &f.old, &f.new), 0);
-    assert_eq!(asked(worker), [(1, 0), (2, 0), (2, 1)]);
-    assert_eq!(
-        refreshes(store),
-        [format!("refresh {} expected=1", f.inode)]
-    );
-
-    // Stale again on the new version, before any piece: the error, after one refresh.
-    let k = overwrite(store, worker, ds, "k.bin", 16, 16, 0);
-    worker.fail(k.inode, 2, 0, FrameStatus::StaleVersion);
-    let (pieces, error) = drain(&mut fs.open("/ds/k.bin").await.unwrap().read_stream(0, 16)).await;
-    assert!(pieces.is_empty());
-    assert!(matches!(error, Some(Error::StaleVersion(_))), "{error:?}");
-    assert_eq!(asked(worker)[3..], [(1, 0), (2, 0)]);
-    assert_eq!(refreshes(store).len(), 2);
+    assert!(matches!(
+        file.read_at(8, 8).await,
+        Err(Error::StaleVersion(_))
+    ));
+    assert_eq!(asked(worker)[2..], [(1, 1)]);
 }
 
 #[tokio::test]
@@ -752,39 +687,10 @@ async fn a_stream_says_which_version_it_settled_on() {
     assert!(matches!(error, Some(Error::StaleVersion(_))), "{error:?}");
     assert!(got.is_empty());
 
-    // A start-over: the refreshed version, from the first piece on.
-    let g = overwrite(store, worker, ds, "g.bin", 16, 24, 0);
-    let (version, first, mut rest) = fs
-        .open("/ds/g.bin")
-        .await
-        .unwrap()
-        .stream(0, 16)
-        .await
-        .unwrap();
-    assert_eq!(
-        (version.file_version, version.size, version.etag.as_str()),
-        (2, 24, format!("etag-{}-2", g.inode).as_str())
-    );
-    assert_eq!(first, Some(Bytes::copy_from_slice(&g.new[..8])));
-    let (got, error) = drain(&mut rest).await;
-    assert!(error.is_none(), "{error:?}");
-    assert_eq!(got, [Bytes::copy_from_slice(&g.new[8..16])]);
-
-    // Nothing left of the range on the new version: an empty stream, still of that version.
-    let s = overwrite(store, worker, ds, "shrink", 16, 5, 1);
-    let (version, first, mut rest) = fs
-        .open("/ds/shrink")
-        .await
-        .unwrap()
-        .stream(8, 8)
-        .await
-        .unwrap();
-    assert_eq!(
-        (version.file_version, version.size),
-        (2, s.new.len() as u64)
-    );
-    assert_eq!(first, None);
-    assert!(drain(&mut rest).await.0.is_empty());
+    overwrite(store, worker, ds, "g.bin", 16, 24, 0);
+    let g = fs.open("/ds/g.bin").await.unwrap();
+    assert!(matches!(g.stream(0, 16).await, Err(Error::StaleVersion(_))));
+    assert!(refreshes(store).is_empty());
 
     // An empty file is asked of nobody, so the attributes are still the pinned ones.
     let e = store.file(ds, "empty", MOUNT, "empty", 0, 8);
@@ -798,7 +704,7 @@ async fn a_stream_says_which_version_it_settled_on() {
     assert_eq!((version.inode_id, version.size), (e, 0));
     assert_eq!(first, None);
     assert!(drain(&mut rest).await.0.is_empty());
-    assert_eq!(asked(worker).len(), 6);
+    assert_eq!(asked(worker).len(), 3);
 }
 
 // ---------------------------------------------------------------------------
@@ -916,13 +822,11 @@ async fn a_reader_keeps_to_the_version_its_first_read_settled_on() {
     let mut reader = fs.open_reader("/ds/f.bin").await.unwrap();
     assert_eq!((reader.attr().file_version, reader.attr().size), (1, 16));
 
-    // Not a byte is out at the first read: it starts over, and the reader is
-    // of the new version from then on.
+    assert!(reader.read(&mut [0; 4]).await.is_err());
+    assert!(refreshes(store).is_empty());
+    fs.refresh(f.inode, 1).await.unwrap();
+    let mut reader = fs.open_reader("/ds/f.bin").await.unwrap();
     assert_eq!(take(&mut reader, 8).await.unwrap(), f.new[..8]);
-    assert_eq!(
-        (reader.attr().file_version, reader.attr().size),
-        (2, f.new.len() as u64)
-    );
     // A seek from the end goes by that version's size.
     assert_eq!(
         reader.seek(SeekFrom::End(0)).await.unwrap(),
@@ -949,20 +853,7 @@ async fn a_reader_keeps_to_the_version_its_first_read_settled_on() {
     );
     assert_eq!(refreshes(store).len(), 1);
 
-    // A reader of the path opened now is pinned to the second version. Its
-    // first block is stale too: not a byte is out, so it starts over, once.
-    worker.fail(f.inode, 2, 0, FrameStatus::StaleVersion);
-    let mut reader = fs.open_reader("/ds/f.bin").await.unwrap();
-    assert_eq!(reader.attr().file_version, 2);
-    let mut data = Vec::new();
-    reader.read_to_end(&mut data).await.unwrap();
-    assert_eq!(data, newest);
-    assert_eq!(reader.attr().file_version, 3);
-    assert_eq!(
-        asked(worker)[3..],
-        [(2, 0), (3, 0), (3, 1), (3, 2), (3, 3)],
-        "the second version's stale block is not tried twice"
-    );
+    assert_eq!(fs.stat("/ds/f.bin").await.unwrap().file_version, 2);
 }
 
 // ---------------------------------------------------------------------------
@@ -1592,7 +1483,7 @@ async fn failed_replica_pair_shares_one_topology_reload() {
 }
 
 #[tokio::test]
-async fn stale_primary_refreshes_version_without_trying_replica() {
+async fn stale_primary_fails_without_trying_replica() {
     let cluster = Cluster::start(1, workers(2), 1).await;
     place_replica_pair(&cluster);
     let fs = cluster.connect().await;
@@ -1607,7 +1498,10 @@ async fn stale_primary_refreshes_version_without_trying_replica() {
         0,
     );
     cluster.workers[1 - primary].hold(f.inode, 1, &f.old);
-    assert_eq!(fs.read_all("/f").await.unwrap()[..], f.new[..]);
+    assert!(matches!(
+        fs.read_all("/f").await,
+        Err(Error::StaleVersion(_))
+    ));
     assert!(cluster.workers[1 - primary].requests().is_empty());
     assert_eq!(cluster.master.topology_calls(), 1);
 }

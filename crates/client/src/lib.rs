@@ -6,22 +6,10 @@
 //!
 //! # One version per read
 //!
-//! Opening a file pins the version its object had at that moment. Every block
-//! request names that version, and a worker whose cached blocks (or whose UFS
-//! object) moved on answers `StaleVersion` instead of serving it.
-//!
-//! * [`OpenFile::read_at`] and [`OpenFile::read_all`] return nothing until the
-//!   whole range is in. A stale answer at any block therefore finds no byte
-//!   delivered yet: the file is refreshed and the range is read once more,
-//!   from its start, on the new version.
-//! * [`OpenFile::read_stream`] hands out one piece per block. Until the first
-//!   piece is out it recovers the same way. After it, a stale answer ends the
-//!   stream with [`open_common::Error::StaleVersion`]: the consumer keeps a
-//!   prefix of one version and an error, never a splice of two.
-//!   [`OpenFile::stream`] does the same, and says which version it settled on:
-//!   that is what a caller needs that describes the bytes it hands out.
-//! * [`OpenFileReader`] reads the way `tokio::io` does, and keeps to the
-//!   version its first read settled on for its whole life.
+//! Opening a file pins the version published in the MetaStore. A cache hit
+//! need not discover a UFS overwrite. A detected mismatch fails the read
+//! without publishing a version. Discard any streamed prefix on failure.
+//! After [`CacheFileSystem::refresh`], reopen to read the published version.
 //!
 //! An empty file, or a range at or past the end of a file, is answered without
 //! contacting any worker.

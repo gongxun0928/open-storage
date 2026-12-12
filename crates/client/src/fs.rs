@@ -4,7 +4,7 @@
 use std::{
     collections::HashMap,
     fmt,
-    sync::{Arc, OnceLock},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -40,6 +40,7 @@ struct Inner {
     master: MasterClient,
     meta: MetaRouter,
     data: DataPlane,
+    read_ahead: Arc<tokio::sync::Semaphore>,
     failed_workers: parking_lot::Mutex<HashMap<String, Instant>>,
     /// The cluster view reads are routed by.
     topology: RwLock<Arc<Topology>>,
@@ -263,6 +264,8 @@ impl CacheFileSystem {
         let inner = Inner {
             master,
             meta: MetaRouter::new(Duration::from_millis(config.rpc_timeout_ms)),
+            // Shared budget for speculative block payloads, in KiB.
+            read_ahead: Arc::new(tokio::sync::Semaphore::new(256 * 1024)),
             failed_workers: Default::default(),
             data: DataPlane::new(
                 Duration::from_millis(config.rpc_timeout_ms),
@@ -632,228 +635,97 @@ impl OpenFile {
     /// The range ends at the end of the file: reading at or past it, and
     /// reading an empty file, returns nothing without contacting any worker.
     ///
-    /// Nothing reaches the caller before the whole range is read. So when a
-    /// worker reports the pinned version stale, meaning the object was
-    /// overwritten meanwhile, the range is read once more, from its start, on
-    /// the refreshed version, cut at that version's end. A second stale answer
-    /// fails the read.
+    /// A version mismatch fails the entire range. Only explicit refresh
+    /// publishes an overwrite to subsequent opens.
     pub async fn read_at(&self, offset: u64, len: u64) -> Result<Bytes> {
-        let mut file = self.attr.clone();
-        let mut refreshed = false;
-        'attempt: loop {
-            let mut data = Vec::with_capacity(len.min(file.size.saturating_sub(offset)) as usize);
-            for span in BlockSpans::new(file.size, file.block_size, offset, len) {
-                match self.fs.inner.read_block(&file, span).await {
-                    Ok(piece) => data.extend_from_slice(&piece),
-                    // The object was overwritten meanwhile. Nothing is out
-                    // yet, so the range can be read again on its new version:
-                    // once.
-                    Err(Error::StaleVersion(_)) if !refreshed => {
-                        file = self
-                            .fs
-                            .inner
-                            .refresh(file.inode_id, file.file_version)
-                            .await?;
-                        refreshed = true;
-                        continue 'attempt;
-                    }
-                    Err(error) => return Err(error),
-                }
-            }
-            return Ok(data.into());
-        }
-    }
-
-    /// Reads up to `len` bytes starting at `offset` strictly from the
-    /// version this handle is pinned to.
-    ///
-    /// When a worker reports [`Error::StaleVersion`], the MetaStore is asked
-    /// to refresh the inode for future opens, while this pinned read fails
-    /// with [`Error::StaleVersion`] instead of switching versions mid-handle.
-    pub async fn read_at_pinned(&self, offset: u64, len: u64) -> Result<Bytes> {
         let file = &self.attr;
-        let mut data = Vec::with_capacity(len.min(file.size.saturating_sub(offset)) as usize);
-        for span in BlockSpans::new(file.size, file.block_size, offset, len) {
-            match self.fs.inner.read_block(file, span).await {
-                Ok(piece) => data.extend_from_slice(&piece),
-                Err(error @ Error::StaleVersion(_)) => {
-                    let _ = self
-                        .fs
-                        .inner
-                        .refresh(file.inode_id, file.file_version)
-                        .await;
-                    return Err(error);
-                }
-                Err(error) => return Err(error),
-            }
+        let size = len.min(file.size.saturating_sub(offset));
+        let mut spans = BlockSpans::new(file.size, file.block_size, offset, size);
+        let Some(first) = spans.next() else {
+            return Ok(Bytes::new());
+        };
+        if u64::from(first.length) == size {
+            return self.fs.inner.read_block(file, first).await;
+        }
+        let mut data = Vec::with_capacity(size as usize);
+        let mut pieces = self.read_stream(offset, size);
+        while let Some(piece) = pieces.next().await {
+            data.extend_from_slice(&piece?);
         }
         Ok(data.into())
     }
 
-    /// Reads the whole file; see [`OpenFile::read_at`]. Should the file have
-    /// been overwritten, that is the whole new version.
+    /// Alias for the version-pinned [`Self::read_at`].
+    pub async fn read_at_pinned(&self, offset: u64, len: u64) -> Result<Bytes> {
+        self.read_at(offset, len).await
+    }
+
+    /// Reads the whole pinned file.
     pub async fn read_all(&self) -> Result<Bytes> {
         self.read_at(0, u64::MAX).await
     }
 
-    /// The file as a reader for `tokio::io`; see [`OpenFileReader`].
+    /// The file as a reader for `tokio::io`.
     pub fn reader(&self) -> OpenFileReader {
         OpenFileReader::new(self.clone())
     }
 
-    /// Streams up to `len` bytes starting at `offset`, one piece per block.
-    /// A block is only read once the consumer asks for its piece.
-    ///
-    /// The first piece follows the rule of [`OpenFile::read_at`]: until it is
-    /// out, a stale answer starts the range over on the refreshed version.
-    /// Once a piece did reach the consumer the version is settled. A later
-    /// block answering stale then ends the stream with [`Error::StaleVersion`]
-    /// right there, and nothing comes after that error, however often the
-    /// consumer asks on: bytes of two versions are never handed out as one
-    /// file.
-    ///
-    /// A start-over moves the stream to a newer version than
-    /// [`OpenFile::attr`] reports, cut at that version's end. A caller that
-    /// describes the bytes it hands out, by size or ETag, cannot take that
-    /// description from the handle's attributes: [`OpenFile::stream`] gives it.
+    /// Yields ordered blocks, ending on the first error. Dropping the
+    /// stream drops outstanding reads, including on a reader seek.
     pub fn read_stream(&self, offset: u64, len: u64) -> BlockStream {
-        self.shared(Cursor::new(self, offset, len)).1
+        let file = Arc::new(self.clone());
+        let block = self.attr.block_size;
+        let size = len.min(self.attr.size.saturating_sub(offset));
+        let spans = BlockSpans::new(self.attr.size, block, offset, size);
+        // Small reads stay demand-driven. Limit large reads to four requests
+        // and 16 MiB per window (one demand block can itself exceed 16 MiB).
+        let window = if size >= 1024 * 1024 && size > u64::from(block) {
+            (16 * 1024 * 1024 / block).clamp(1, 4)
+        } else {
+            1
+        };
+        let permits = (window - 1) * block.div_ceil(1024);
+        // Never queue the demand read behind another consumer's idle stream.
+        let budget = self
+            .fs
+            .inner
+            .read_ahead
+            .clone()
+            .try_acquire_many_owned(permits)
+            .ok();
+        let width = if budget.is_some() { window as usize } else { 1 };
+        let reads = stream::iter(spans)
+            .map(move |span| {
+                let file = file.clone();
+                async move { file.fs.inner.read_block(&file.attr, span).await }
+            })
+            .buffered(width);
+        Box::pin(
+            stream::try_unfold((reads, budget), |(mut reads, budget)| async move {
+                Ok(reads
+                    .next()
+                    .await
+                    .transpose()?
+                    .map(|piece| (piece, (reads, budget))))
+            })
+            .fuse(),
+        )
     }
 
-    /// Streams up to `len` bytes starting at `offset`, one piece per block
-    /// like [`OpenFile::read_stream`], and says which version it settled on.
-    ///
-    /// This returns once the first piece is in, as `None` when the range holds
-    /// nothing; the stream yields the pieces after it. The one start-over a
-    /// stream may make happened by then, if it made one: the attributes
-    /// returned describe the version every piece belongs to. They may be a
-    /// newer version's than [`OpenFile::attr`] reports, with another size.
-    ///
-    /// Nothing of the range is left on that version, an empty file, or a range
-    /// past its end: the first piece is `None` then, and the stream is empty.
-    /// No worker was asked then, so the attributes are still the pinned ones.
+    /// Returns the pinned attributes, first piece and remaining stream.
     pub async fn stream(
         &self,
         offset: u64,
         len: u64,
     ) -> Result<(InodeAttr, Option<Bytes>, BlockStream)> {
-        let (settled, mut rest) = self.shared(Cursor::new(self, offset, len));
-        // The first piece may still start the stream over, so it is read
-        // here: whatever goes wrong with it fails this call.
+        let mut rest = self.read_stream(offset, len);
         let first = rest.next().await.transpose()?;
-        let version = settled.get().cloned().unwrap_or_else(|| self.attr.clone());
-        Ok((version, first, rest))
+        Ok((self.attr.clone(), first, rest))
     }
 
-    /// A stream of a read whose version is settled already, on a later range
-    /// of it: a stale answer fails it, as the stream of the first range would
-    /// fail once a piece is out.
+    /// Alias for [`Self::read_stream`]. All streams pin the opened version.
     pub fn settled_stream(&self, offset: u64, len: u64) -> BlockStream {
-        let mut cursor = Cursor::new(self, offset, len);
-        cursor.refreshed = true;
-        self.shared(cursor).1
-    }
-
-    /// The stream of `cursor`, and the cell the version it settles on lands in.
-    fn shared(&self, cursor: Cursor) -> (Arc<OnceLock<InodeAttr>>, BlockStream) {
-        let settled = cursor.settled.clone();
-        // Fused: asked on after its end, the stream keeps answering that.
-        let pieces = Box::pin(
-            stream::unfold(Some(cursor), |cursor| async move {
-                let mut cursor = cursor?;
-                match cursor.next_piece().await? {
-                    Ok(piece) => Some((Ok(piece), Some(cursor))),
-                    // Nothing follows a failed piece.
-                    Err(error) => Some((Err(error), None)),
-                }
-            })
-            .fuse(),
-        );
-        (settled, pieces)
-    }
-
-    /// This file's handle, pinned to `attr` instead: a handle of the same
-    /// cluster, for another version of the file.
-    pub(crate) fn on_version(&self, attr: InodeAttr) -> Self {
-        Self {
-            fs: self.fs.clone(),
-            attr,
-        }
-    }
-}
-
-/// One streamed read: how far it is, and whether the version can still change.
-struct Cursor {
-    fs: CacheFileSystem,
-    /// The version being read; replaced when the stream starts over.
-    file: InodeAttr,
-    offset: u64,
-    len: u64,
-    spans: BlockSpans,
-    /// Whether a piece already reached the consumer.
-    yielded: bool,
-    /// Whether the stream already started over on a refreshed version.
-    refreshed: bool,
-    /// The version the stream settled on, once it cannot change any more:
-    /// after a start-over, or with the first piece out.
-    settled: Arc<OnceLock<InodeAttr>>,
-}
-
-impl Cursor {
-    fn new(file: &OpenFile, offset: u64, len: u64) -> Self {
-        Self {
-            fs: file.fs.clone(),
-            file: file.attr.clone(),
-            offset,
-            len,
-            spans: BlockSpans::new(file.attr.size, file.attr.block_size, offset, len),
-            yielded: false,
-            refreshed: false,
-            settled: Arc::new(OnceLock::new()),
-        }
-    }
-
-    /// The next piece, `None` once the range is read.
-    async fn next_piece(&mut self) -> Option<Result<Bytes>> {
-        loop {
-            let span = self.spans.next()?;
-            match self.fs.inner.read_block(&self.file, span).await {
-                Ok(piece) => {
-                    if !self.yielded {
-                        let _ = self.settled.set(self.file.clone());
-                    }
-                    self.yielded = true;
-                    return Some(Ok(piece));
-                }
-                // Bytes of the pinned version are out, or the one start-over
-                // is spent: splicing another version on would pass two
-                // versions of the object off as one file.
-                Err(error @ Error::StaleVersion(_)) if self.yielded || self.refreshed => {
-                    return Some(Err(error));
-                }
-                // Not a byte is out yet: read the range again on the new version.
-                Err(Error::StaleVersion(_)) => {
-                    match self
-                        .fs
-                        .inner
-                        .refresh(self.file.inode_id, self.file.file_version)
-                        .await
-                    {
-                        Ok(file) => self.start_over(file),
-                        Err(error) => return Some(Err(error)),
-                    }
-                }
-                Err(error) => return Some(Err(error)),
-            }
-        }
-    }
-
-    fn start_over(&mut self, file: InodeAttr) {
-        self.spans = BlockSpans::new(file.size, file.block_size, self.offset, self.len);
-        self.file = file;
-        self.refreshed = true;
-        // No second start-over follows: this is the version, whatever comes out.
-        let _ = self.settled.set(self.file.clone());
+        self.read_stream(offset, len)
     }
 }
 

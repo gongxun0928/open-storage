@@ -1038,20 +1038,22 @@ async fn an_object_overwritten_while_it_is_sent_is_cut_short() {
 }
 
 #[tokio::test]
-async fn an_object_overwritten_before_the_first_byte_is_answered_as_its_new_version() {
+async fn an_overwrite_requires_explicit_refresh_before_serving_new_ranges() {
     let fronted = Fronted::start().await;
     let store = &fronted.cluster.meta[0];
     let worker = &fronted.cluster.workers[0];
     let addr = fronted.addr();
 
-    // Stale on the very first block: not a byte is out, so the answer is the
-    // new version's, whole, and its headers say so.
+    let fs = fronted.cluster.connect().await;
     let (old, new) = (pattern(1, 16), pattern(2, 24));
     let g = store.file(fronted.ds, "g.bin", MOUNT, "g.bin", 16, 8);
     worker.hold(g, 1, &old);
     worker.hold(g, 2, &new);
     worker.fail(g, 1, 0, FrameStatus::StaleVersion);
     store.overwrite(g, 24);
+    assert_eq!(get(addr, "/ds/g.bin", &[]).await.status, 500);
+    assert_eq!(fs.stat("/ds/g.bin").await.unwrap().file_version, 1);
+    fs.refresh(g, 1).await.unwrap();
     let answer = get(addr, "/ds/g.bin", &[]).await;
     assert_eq!(answer.status, 200);
     assert_eq!(answer.header("content-length"), Some("24"));
@@ -1072,6 +1074,9 @@ async fn an_object_overwritten_before_the_first_byte_is_answered_as_its_new_vers
     worker.fail(s, 1, 0, FrameStatus::StaleVersion);
     worker.fail(s, 1, 1, FrameStatus::StaleVersion);
     store.overwrite(s, 5);
+    assert_eq!(get(addr, "/ds/s.bin", &[]).await.status, 500);
+    assert_eq!(fs.stat("/ds/s.bin").await.unwrap().file_version, 1);
+    fs.refresh(s, 1).await.unwrap();
     let answer = get(addr, "/ds/s.bin", &[("range", "bytes=0-15")]).await;
     assert_eq!(answer.status, 206, "{}", answer.text());
     assert_eq!(answer.header("content-range"), Some("bytes 0-4/5"));
@@ -1097,6 +1102,13 @@ async fn an_object_overwritten_before_the_first_byte_is_answered_as_its_new_vers
             worker.fail(id, 1, block, FrameStatus::StaleVersion);
         }
         store.overwrite(id, size as u64);
+        assert_eq!(
+            get(addr, &format!("/ds/{name}"), &[("range", header)])
+                .await
+                .status,
+            500
+        );
+        fs.refresh(id, 1).await.unwrap();
         let answer = get(addr, &format!("/ds/{name}"), &[("range", header)]).await;
         assert_eq!(answer.status, 206);
         assert_eq!(answer.header("content-range"), Some(expected));
@@ -1111,8 +1123,7 @@ async fn an_object_overwritten_before_the_first_byte_is_answered_as_its_new_vers
         assert_eq!(answer.body, data[start..]);
     }
 
-    // Overwritten twice before a byte is out: the read fails rather than go
-    // for a third version. Asking again is the client's to do.
+    // A conflict before headers returns an error.
     let k = store.file(fronted.ds, "k.bin", MOUNT, "k.bin", 16, 8);
     worker.hold(k, 1, &pattern(1, 16));
     worker.hold(k, 2, &pattern(2, 16));
@@ -1123,7 +1134,7 @@ async fn an_object_overwritten_before_the_first_byte_is_answered_as_its_new_vers
     assert_eq!(answer.status, 500);
     assert_eq!(elements(&answer.text(), "Code"), ["InternalError"]);
     assert!(
-        answer.text().contains("ask for it again"),
+        answer.text().contains("published object version"),
         "{}",
         answer.text()
     );

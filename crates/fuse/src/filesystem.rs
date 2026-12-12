@@ -1084,6 +1084,8 @@ mod tests {
         worker.fail(ino, 2, 0, FrameStatus::StaleVersion);
         assert_eq!(bridge.read_range(ino, fh_v2, 0, 8).await, Err(libc::EIO));
 
+        assert_eq!(fs.stat("/ds/obj.bin").await.unwrap().file_version, 2);
+        fs.refresh(ino, 2).await.unwrap();
         let fh_v3 = bridge.open_handle(ino, libc::O_RDONLY).await.unwrap();
         assert_eq!(
             bridge.read_range(ino, fh_v3, 0, 9).await.unwrap(),
