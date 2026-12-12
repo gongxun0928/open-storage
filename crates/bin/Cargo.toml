@@ -41,6 +41,7 @@ open-fuse = { workspace = true, optional = true }
 open-s3-gateway = { workspace = true, optional = true }
 
 [dev-dependencies]
+reqwest.workspace = true
 open-ufs.workspace = true
 open-proto.workspace = true
 tempfile.workspace = true

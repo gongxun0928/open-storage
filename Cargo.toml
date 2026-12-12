@@ -37,6 +37,8 @@ open-s3-gateway = { path = "crates/s3-gateway" }
 
 anyhow = "1"
 async-trait = "0.1"
+axum = { version = "0.7", default-features = false, features = ["json", "query", "tokio", "http1"] }
+reqwest = { version = "0.12", default-features = false, features = ["json"] }
 bincode = "1"
 bytes = "1"
 clap = { version = "4", features = ["derive"] }
