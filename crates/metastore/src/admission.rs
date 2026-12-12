@@ -50,11 +50,8 @@ impl Sketch {
 
     fn positions(&self, hash: u64) -> [usize; ROWS] {
         let width = self.buckets.len() / ROWS;
-        // Low hash bits already determined the cache shard.
-        [
-            (hash >> 6) as usize % width,
-            width + mix(hash) as usize % width,
-        ]
+        // Sharding uses bits 32..38, leaving low bits for the first row.
+        [hash as usize % width, width + mix(hash) as usize % width]
     }
 
     pub fn observe(&self, hash: u64) {
