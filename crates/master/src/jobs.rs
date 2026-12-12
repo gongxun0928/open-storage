@@ -24,10 +24,10 @@ pub async fn run(svc: Service) {
         if let Some(term) = svc.leader_term() {
             tokio::select! {
                 _ = metrics.wait_for(|m| !m.state.is_leader() || m.current_term != term) => (),
-                result = scheduler.tick() => {
-                    if let Err(e) = result {
-                        tracing::debug!(%e, "job scheduler pass interrupted");
-                    }
+                result = scheduler.tick_with_hint() => match result {
+                    Ok(true) => continue,
+                    Ok(false) => (),
+                    Err(e) => tracing::debug!(%e, "job scheduler pass interrupted"),
                 }
             }
         }

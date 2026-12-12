@@ -147,10 +147,20 @@ impl JobScheduler {
 
     /// A pass retries each active job from the last committed page, taking a fresh placement.
     pub async fn tick(&self) -> Result<(), Status> {
+        self.tick_with_hint().await.map(|_| ())
+    }
+
+    /// Run one pass and report whether the leader can skip its polling delay.
+    /// Only accelerate import-only passes. Keep the usual backoff for idle
+    /// polls, retriable errors and passes that dispatch work to workers.
+    pub async fn tick_with_hint(&self) -> Result<bool, Status> {
         let Some(term) = self.cluster.leader_term() else {
-            return Ok(());
+            return Ok(false);
         };
-        for mut job in self.store.active_jobs().await? {
+        let jobs = self.store.active_jobs().await?;
+        let mut can_continue = jobs.iter().all(|job| job.kind == JobKind::Import);
+        let mut more = false;
+        for mut job in jobs {
             self.guard(term, &job).await?;
             if job.state == JobState::Pending {
                 let before = job.clone();
@@ -170,6 +180,7 @@ impl JobScheduler {
                             | Code::ResourceExhausted
                     ) =>
                 {
+                    can_continue = false;
                     continue;
                 }
                 Err(e) => {
@@ -178,9 +189,13 @@ impl JobScheduler {
                 }
             }
             self.guard(term, &job).await?;
+            if next.state == JobState::Running {
+                more = true;
+                can_continue &= next.list_cursor != job.list_cursor;
+            }
             self.store.checkpoint(&job, next).await?;
         }
-        Ok(())
+        Ok(can_continue && more)
     }
     async fn guard(&self, term: u64, job: &JobRecord) -> Result<(), Status> {
         if self.cluster.leader_term() != Some(term) {

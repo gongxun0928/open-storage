@@ -111,6 +111,9 @@ impl ClusterSnapshot for Lab {
 impl MetaLister for Lab {
     async fn import_page(&self, job: &JobRecord, _: &View) -> Result<(Vec<u8>, bool), Status> {
         self.pages.lock().push(job.list_cursor.clone());
+        if self.fail.load(SeqCst) {
+            return Err(Status::unavailable("retry import"));
+        }
         Ok((vec![1], !job.list_cursor.is_empty()))
     }
     async fn page(&self, job: &JobRecord, _: &View) -> Result<Page, Status> {
@@ -284,4 +287,25 @@ async fn import_resumes_from_checkpoint_and_skips_workers() {
     assert_eq!(lab.job.lock().state, JobState::Cancelled);
     assert_eq!(lab.pages.lock().len(), 1);
     assert!(lab.cancelled.lock().is_empty());
+}
+
+#[tokio::test]
+async fn only_checkpointed_import_progress_skips_poll_delay() {
+    let lab = Lab::new(JobKind::Import);
+    let scheduler = lab.scheduler();
+    lab.term.store(0, SeqCst);
+    assert!(!scheduler.tick_with_hint().await.unwrap());
+    lab.term.store(1, SeqCst);
+    lab.fail.store(true, SeqCst);
+    assert!(!scheduler.tick_with_hint().await.unwrap());
+    assert!(lab.job.lock().list_cursor.is_empty());
+    lab.fail.store(false, SeqCst);
+    assert!(scheduler.tick_with_hint().await.unwrap());
+    assert_eq!(lab.job.lock().list_cursor, [1]);
+    assert!(!scheduler.tick_with_hint().await.unwrap());
+    assert_eq!(lab.job.lock().state, JobState::Succeeded);
+    assert!(!scheduler.tick_with_hint().await.unwrap());
+
+    let load = Lab::new(JobKind::Load);
+    assert!(!load.scheduler().tick_with_hint().await.unwrap());
 }
