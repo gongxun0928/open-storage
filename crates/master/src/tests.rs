@@ -814,3 +814,35 @@ async fn elected_successor_finishes_checkpointed_job() {
     .await
     .unwrap();
 }
+
+#[test]
+fn restored_placement_indexes_only_active_jobs() {
+    let mut placement = state::Placement::default();
+    for (id, state) in [
+        (1, open_job::JobState::Running),
+        (2, open_job::JobState::Cancelled),
+        (3, open_job::JobState::Pending),
+        (4, open_job::JobState::Succeeded),
+    ] {
+        placement.jobs.insert(
+            id,
+            open_job::JobRecord {
+                job_id: id,
+                kind: open_job::JobKind::Import,
+                mount_id: 1,
+                target_path: "/ds".into(),
+                recursive: true,
+                replicas: 0,
+                bandwidth_limit: 0,
+                state,
+                list_cursor: vec![],
+                progress: Default::default(),
+                error: String::new(),
+            },
+        );
+    }
+    let snapshot = bincode::serialize(&placement).unwrap();
+    let restored: state::Placement = bincode::deserialize(&snapshot).unwrap();
+    assert_eq!(restored.active_ids, [1, 3].into());
+    assert_eq!(bincode::serialize(&restored).unwrap(), snapshot);
+}

@@ -225,13 +225,14 @@ async fn cancel_during_primary_stops_fanout() {
     assert_eq!(lab.sent.lock().len(), 1);
     assert_eq!(lab.job.lock().state, JobState::Cancelled);
 }
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn worker_loss_retries_page_at_new_primary() {
     let lab = Lab::new(JobKind::Load);
     lab.fail.store(true, SeqCst);
     let s = lab.scheduler();
     s.tick().await.unwrap();
     assert_eq!(lab.job.lock().progress.done_blocks, 0);
+    tokio::time::advance(Duration::from_millis(20)).await;
     s.tick().await.unwrap();
     let calls = lab.sent.lock();
     assert_ne!(calls[0].0, calls[1].0);
@@ -289,8 +290,8 @@ async fn import_resumes_from_checkpoint_and_skips_workers() {
     assert!(lab.cancelled.lock().is_empty());
 }
 
-#[tokio::test]
-async fn only_checkpointed_import_progress_skips_poll_delay() {
+#[tokio::test(start_paused = true)]
+async fn only_checkpointed_progress_skips_poll_delay() {
     let lab = Lab::new(JobKind::Import);
     let scheduler = lab.scheduler();
     lab.term.store(0, SeqCst);
@@ -300,6 +301,11 @@ async fn only_checkpointed_import_progress_skips_poll_delay() {
     assert!(!scheduler.tick_with_hint().await.unwrap());
     assert!(lab.job.lock().list_cursor.is_empty());
     lab.fail.store(false, SeqCst);
+    for _ in 0..100 {
+        assert!(!scheduler.tick_with_hint().await.unwrap());
+    }
+    assert_eq!(lab.pages.lock().len(), 1);
+    tokio::time::advance(Duration::from_millis(20)).await;
     assert!(scheduler.tick_with_hint().await.unwrap());
     assert_eq!(lab.job.lock().list_cursor, [1]);
     assert!(!scheduler.tick_with_hint().await.unwrap());
@@ -307,5 +313,67 @@ async fn only_checkpointed_import_progress_skips_poll_delay() {
     assert!(!scheduler.tick_with_hint().await.unwrap());
 
     let load = Lab::new(JobKind::Load);
-    assert!(!load.scheduler().tick_with_hint().await.unwrap());
+    assert!(load.scheduler().tick_with_hint().await.unwrap());
+}
+
+#[tokio::test(start_paused = true)]
+async fn retry_deadline_is_per_job_and_resets_on_takeover() {
+    let lab = Lab::new(JobKind::Import);
+    let scheduler = lab.scheduler();
+    lab.fail.store(true, SeqCst);
+    scheduler.tick().await.unwrap();
+    tokio::time::advance(Duration::from_millis(20)).await;
+    scheduler.tick().await.unwrap();
+    tokio::time::advance(Duration::from_millis(39)).await;
+    scheduler.tick().await.unwrap();
+    assert_eq!(lab.pages.lock().len(), 2);
+    // A new leader must resume immediately from the persisted cursor.
+    lab.term.store(2, SeqCst);
+    lab.fail.store(false, SeqCst);
+    assert!(scheduler.tick_with_hint().await.unwrap());
+    assert_eq!(lab.pages.lock().len(), 3);
+    assert!(scheduler.retries.lock().jobs.is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_job_does_not_delay_another_job_in_the_batch() {
+    struct Pair([Arc<Lab>; 2]);
+    #[async_trait]
+    impl JobStore for Pair {
+        async fn active_jobs(&self) -> Result<Vec<JobRecord>, Status> {
+            let mut jobs = self.0[0].active_jobs().await?;
+            jobs.extend(self.0[1].active_jobs().await?);
+            Ok(jobs)
+        }
+        async fn get(&self, id: u64) -> Result<JobRecord, Status> {
+            self.0[id as usize - 1].get(id).await
+        }
+        async fn checkpoint(&self, before: &JobRecord, after: JobRecord) -> Result<(), Status> {
+            self.0[before.job_id as usize - 1]
+                .checkpoint(before, after)
+                .await
+        }
+        async fn create(&self, _: JobRecord) -> Result<JobRecord, Status> {
+            unreachable!()
+        }
+        async fn mark_cancelled(&self, _: u64) -> Result<(), Status> {
+            unreachable!()
+        }
+    }
+    let import = Lab::new(JobKind::Import);
+    let load = Lab::new(JobKind::Load);
+    load.job.lock().job_id = 2;
+    let mut scheduler = import.scheduler();
+    scheduler.workers = load.clone();
+    scheduler.store = Arc::new(Pair([import.clone(), load.clone()]));
+    import.fail.store(true, SeqCst);
+    assert!(scheduler.tick_with_hint().await.unwrap());
+    assert_eq!(import.job.lock().state, JobState::Running);
+    assert_eq!(load.job.lock().list_cursor, [1]);
+    assert!(!scheduler.tick_with_hint().await.unwrap());
+    assert_eq!(load.job.lock().state, JobState::Succeeded);
+    assert_eq!(import.pages.lock().len(), 3);
+    import.job.lock().state = JobState::Cancelled;
+    scheduler.tick().await.unwrap();
+    assert!(scheduler.retries.lock().jobs.is_empty());
 }
