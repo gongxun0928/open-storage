@@ -40,6 +40,12 @@ impl Default for ReadOptions {
 pub struct MetaStoreHandle {
     addr: SocketAddr,
     hot: std::sync::Arc<hot::Hot>,
+    #[cfg(test)]
+    node: open_consensus::RaftNode,
+    #[cfg(test)]
+    transport: tokio::task::AbortHandle,
+    #[cfg(test)]
+    store: backend::Store,
     shutdown_tx: Option<oneshot::Sender<()>>,
     task: JoinHandle<Result<()>>,
 }
@@ -79,6 +85,20 @@ pub async fn start_with_options(
     config: MetaStoreConfig,
     factory: UfsFactory,
     options: ReadOptions,
+) -> Result<MetaStoreHandle> {
+    start_configured(
+        config,
+        factory,
+        options,
+        std::env::var("OPEN_STORE_FOLLOWER_READ").as_deref() != Ok("0"),
+    )
+    .await
+}
+async fn start_configured(
+    config: MetaStoreConfig,
+    factory: UfsFactory,
+    options: ReadOptions,
+    allow_follower: bool,
 ) -> Result<MetaStoreHandle> {
     use open_proto::rpc::pb::metastore::v1::meta_service_server::MetaServiceServer;
     let listener = tokio::net::TcpListener::bind(config.listen_addr).await?;
@@ -133,6 +153,8 @@ pub async fn start_with_options(
     ));
     db.hot = hot.clone();
     let (node, transport) = raft::start(&config.raft, &config.data_dir, db.clone()).await?;
+    #[cfg(test)]
+    let controls = (node.clone(), transport.abort_handle(), db.clone());
     let svc = service::Service {
         node: node.clone(),
         db,
@@ -144,7 +166,7 @@ pub async fn start_with_options(
         negative_ttl: options.negative_ttl,
         listing_ttl: options.listing_ttl,
         listings: std::array::from_fn(|_| Default::default()),
-        allow_follower: std::env::var("OPEN_STORE_FOLLOWER_READ").as_deref() != Ok("0"),
+        allow_follower,
         follower_reads: Default::default(),
         reads: Default::default(),
         cache: Default::default(),
@@ -173,6 +195,12 @@ pub async fn start_with_options(
     Ok(MetaStoreHandle {
         addr,
         hot,
+        #[cfg(test)]
+        node: controls.0,
+        #[cfg(test)]
+        transport: controls.1,
+        #[cfg(test)]
+        store: controls.2,
         shutdown_tx: Some(tx),
         task,
     })

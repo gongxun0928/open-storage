@@ -1262,3 +1262,5 @@ async fn replayed_import_page_does_not_hide_unfinished_children() {
     h.shutdown().await.unwrap();
     server.abort();
 }
+
+pub(crate) mod snapshot;

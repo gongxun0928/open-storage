@@ -398,6 +398,9 @@ sum(rate(open_store_cache_misses_total[5m]))
 
 - **Master**：Worker、MetaStore 与客户端的 `--master` / `master_addr` 均支持逗号分隔的多节点列表（如 `http://10.0.0.1:9000,http://10.0.0.2:9000,http://10.0.0.3:9000`），遇到连接断开或非 Leader 自动切换。如需接入四层 LB，健康检查仍可用 `open-store mount list --master http://127.0.0.1:9000`（仅在 Master Leader 上成功）。
 - **MetaStore**：Master 的 `metastore_addrs` 在单个数组元素内支持逗号分隔副本地址（如 `["http://10.0.0.11:9100,http://10.0.0.12:9100,http://10.0.0.13:9100"]`），客户端对读请求默认在健康副本间轮询（`OPEN_STORE_FOLLOWER_READ=1`，Follower 经合并 `GetReadIndex` 本地完成线性一致读；写请求发往首地址或转发至 Leader）。
+
+  MetaStore 默认在本地请求开始和结束时校验快照安装序号。安装期间或请求跨越快照替换时，服务返回可重试的 `Unavailable`，避免把恢复中的临时缺失报告为文件不存在或空目录。安装失败后，本地读取保持不可用，直到成功重试或重启恢复。普通日志提交和生成快照不会改变安装序号。详见[快照安装隔离选型记录](snapshot-install.md)。
+
   - **注意**：开启 Follower Read 后，`GetAttr` / `StatPath` 在 Follower 上也会正常返回成功，**不能再用 `GetAttr` 判断 MetaStore Leader**；如需定位 Leader，应检查 `GetReadIndex` RPC（仅 Leader 成功）、节点日志，或在排查节点上设置 `OPEN_STORE_FOLLOWER_READ=0`。
 
 调用方对 `Unavailable` 会自动重试与切换，切主后无需重启任何进程。

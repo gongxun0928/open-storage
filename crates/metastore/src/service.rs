@@ -397,6 +397,37 @@ impl Service {
         self.read().await?;
         Ok(Target::Leader)
     }
+    fn local(&self) -> Result<Local<'_>, Status> {
+        let seq = self.db.epoch.begin_read().ok_or_else(installing)?;
+        Ok(Local { service: self, seq })
+    }
+}
+
+fn installing() -> Status {
+    Status::unavailable("metadata snapshot changed, retry request")
+}
+
+pub(crate) struct Local<'a> {
+    service: &'a Service,
+    seq: u64,
+}
+impl std::ops::Deref for Local<'_> {
+    type Target = Service;
+    fn deref(&self) -> &Service {
+        self.service
+    }
+}
+impl Local<'_> {
+    // Always check errors too. A missing inode during replacement must not
+    // escape as NotFound, nor a partial scan as a successful ReadDir.
+    fn finish<T>(&self, result: Rpc<T>) -> Rpc<T> {
+        if self.db.epoch.valid(self.seq) {
+            result
+        } else {
+            Err(installing())
+        }
+    }
+
     pub(crate) fn inode(&self, id: u64) -> open_common::Result<Inode> {
         Ok((*self.shared_inode(id)?).clone())
     }
@@ -417,6 +448,9 @@ impl Service {
         Ok(a)
     }
     pub(crate) async fn write(&self, cmd: Command) -> Result<Reply, Status> {
+        if !self.db.epoch.valid(self.seq) {
+            return Err(installing());
+        }
         let result = self
             .node
             .client_write(encode(&cmd).map_err(internal)?)
@@ -467,6 +501,65 @@ impl meta_service_server::MetaService for Service {
         let target = self.target(&mut r, true).await?;
         if let Target::Forward(mut client) = target {
             return client.stat_path(r).await;
+        }
+        let local = self.local()?;
+        local.finish(local.stat_path(r, target).await)
+    }
+    async fn get_attr(&self, mut r: Request<GetAttrRequest>) -> Rpc<InodeAttr> {
+        let target = self.target(&mut r, true).await?;
+        if let Target::Forward(mut client) = target {
+            return client.get_attr(r).await;
+        }
+        let local = self.local()?;
+        local.finish(local.get_attr(r).await)
+    }
+    async fn lookup(&self, mut r: Request<LookupRequest>) -> Rpc<InodeAttr> {
+        let target = self.target(&mut r, true).await?;
+        if let Target::Forward(mut client) = target {
+            return client.lookup(r).await;
+        }
+        let local = self.local()?;
+        local.finish(local.lookup(r, target).await)
+    }
+    async fn read_dir(&self, mut r: Request<ReadDirRequest>) -> Rpc<ReadDirResponse> {
+        let target = self.target(&mut r, true).await?;
+        if let Target::Forward(mut client) = target {
+            return client.read_dir(r).await;
+        }
+        let local = self.local()?;
+        local.finish(local.read_dir(r, target).await)
+    }
+    async fn import(&self, mut r: Request<ImportRequest>) -> Rpc<ImportResponse> {
+        let target = self.target(&mut r, false).await?;
+        if let Target::Forward(mut client) = target {
+            return client.import(r).await;
+        }
+        let local = self.local()?;
+        local.finish(local.import(r).await)
+    }
+    async fn import_page(&self, mut r: Request<ImportPageRequest>) -> Rpc<ImportPageResponse> {
+        open_proto::rpc::authorize_internal(&r, &self.internal_token)?;
+        if let Target::Forward(mut client) = self.target(&mut r, false).await? {
+            return client.import_page(r).await;
+        }
+        let local = self.local()?;
+        local.finish(local.import_page(r).await)
+    }
+    async fn refresh(&self, mut r: Request<RefreshRequest>) -> Rpc<InodeAttr> {
+        let target = self.target(&mut r, false).await?;
+        if let Target::Forward(mut client) = target {
+            return client.refresh(r).await;
+        }
+        let local = self.local()?;
+        local.finish(local.refresh(r).await)
+    }
+}
+
+impl Local<'_> {
+    async fn stat_path(&self, r: Request<StatPathRequest>, target: Target) -> Rpc<InodeAttr> {
+        #[cfg(test)]
+        if let Some(p) = self.db.probe.get() {
+            p.hold(1).await;
         }
         let request = r.get_ref();
         let mut parts = request.path.split('/').filter(|s| !s.is_empty());
@@ -523,20 +616,20 @@ impl meta_service_server::MetaService for Service {
         attr.mount_rev = m.mount_rev;
         Ok(Response::new(attr))
     }
-    async fn get_attr(&self, mut r: Request<GetAttrRequest>) -> Rpc<InodeAttr> {
-        let target = self.target(&mut r, true).await?;
-        if let Target::Forward(mut client) = target {
-            return client.get_attr(r).await;
+    async fn get_attr(&self, r: Request<GetAttrRequest>) -> Rpc<InodeAttr> {
+        #[cfg(test)]
+        if let Some(p) = self.db.probe.get() {
+            p.hold(0).await;
         }
         Ok(Response::new(
             self.attr(self.inode(r.into_inner().inode_id).map_err(status)?)
                 .await?,
         ))
     }
-    async fn lookup(&self, mut r: Request<LookupRequest>) -> Rpc<InodeAttr> {
-        let target = self.target(&mut r, true).await?;
-        if let Target::Forward(mut client) = target {
-            return client.lookup(r).await;
+    async fn lookup(&self, r: Request<LookupRequest>, target: Target) -> Rpc<InodeAttr> {
+        #[cfg(test)]
+        if let Some(p) = self.db.probe.get() {
+            p.hold(1).await;
         }
         let req = r.get_ref();
         if req.name.is_empty() || req.name.contains('/') || !valid(&req.name) {
@@ -573,11 +666,7 @@ impl meta_service_server::MetaService for Service {
         };
         Ok(Response::new(self.attr(n).await?))
     }
-    async fn read_dir(&self, mut r: Request<ReadDirRequest>) -> Rpc<ReadDirResponse> {
-        let target = self.target(&mut r, true).await?;
-        if let Target::Forward(mut client) = target {
-            return client.read_dir(r).await;
-        }
+    async fn read_dir(&self, r: Request<ReadDirRequest>, target: Target) -> Rpc<ReadDirResponse> {
         let req = r.get_ref();
         let dir = self.inode(req.dir_id).map_err(status)?;
         if dir.version != 0 {
@@ -657,6 +746,10 @@ impl meta_service_server::MetaService for Service {
         if !req.page_token.is_empty() {
             start.push(0)
         }
+        #[cfg(test)]
+        if let Some(p) = self.db.probe.get() {
+            p.hold(0).await;
+        }
         let db = self.db.backend.view();
         let rows = db
             .scan(&start, &child_key(req.dir_id, ""), limit + 1)
@@ -699,11 +792,7 @@ impl meta_service_server::MetaService for Service {
             next_page_token,
         }))
     }
-    async fn import(&self, mut r: Request<ImportRequest>) -> Rpc<ImportResponse> {
-        let target = self.target(&mut r, false).await?;
-        if let Target::Forward(mut client) = target {
-            return client.import(r).await;
-        }
+    async fn import(&self, r: Request<ImportRequest>) -> Rpc<ImportResponse> {
         let target = r.into_inner();
         let mut stats = ImportResponse::default();
         let mut token = String::new();
@@ -718,11 +807,7 @@ impl meta_service_server::MetaService for Service {
         }
     }
 
-    async fn import_page(&self, mut r: Request<ImportPageRequest>) -> Rpc<ImportPageResponse> {
-        open_proto::rpc::authorize_internal(&r, &self.internal_token)?;
-        if let Target::Forward(mut client) = self.target(&mut r, false).await? {
-            return client.import_page(r).await;
-        }
+    async fn import_page(&self, r: Request<ImportPageRequest>) -> Rpc<ImportPageResponse> {
         let page = r.into_inner();
         let request = page
             .target
@@ -731,11 +816,7 @@ impl meta_service_server::MetaService for Service {
             self.import_step(&request, &page.page_token).await?.0,
         ))
     }
-    async fn refresh(&self, mut r: Request<RefreshRequest>) -> Rpc<InodeAttr> {
-        let target = self.target(&mut r, false).await?;
-        if let Target::Forward(mut client) = target {
-            return client.refresh(r).await;
-        }
+    async fn refresh(&self, r: Request<RefreshRequest>) -> Rpc<InodeAttr> {
         let r = r.into_inner();
 
         let n = self.inode(r.inode_id).map_err(status)?;

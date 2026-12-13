@@ -192,11 +192,7 @@ impl RaftStateMachine<Config> for Store {
             checksum: summary.checksum,
         };
         self.faults.check(CrashPoint::BeforePurge).map_err(err)?;
-        self.hot.begin(&Records::new(), true);
-        let apply_res =
-            apply_snapshot_file_to_backend(self.backend.as_ref(), &self.snapshot_dir, &desc);
-        self.hot.end();
-        apply_res.map_err(err)?;
+        self.replace_from_snapshot(&desc).map_err(err)?;
         self.faults.check(CrashPoint::AfterPurge).map_err(err)?;
         cleanup_unreferenced_snapshots(&self.snapshot_dir, Some(&file_name)).map_err(err)?;
         Ok(())
