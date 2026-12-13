@@ -1,6 +1,6 @@
 use crate::{
     backend::{child_key, fetch},
-    service::{Service, internal, status, valid},
+    service::{Local, internal, status, valid},
     tree::Inode,
 };
 use open_common::{Error, ROOT_INODE_ID};
@@ -24,7 +24,7 @@ pub(crate) enum Listing {
     Ready(Option<String>),
 }
 
-impl Service {
+impl Local<'_> {
     pub(crate) fn child(&self, parent: u64, name: &str) -> open_common::Result<Option<Inode>> {
         Ok(self
             .child_buf(parent, name, &mut Vec::new())?

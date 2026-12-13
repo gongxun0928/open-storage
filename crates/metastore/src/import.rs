@@ -1,6 +1,6 @@
 use crate::{
     backend::{child_key, fetch, inode_key},
-    service::{Service, internal, status, valid},
+    service::{Local, internal, status, valid},
     tree::*,
 };
 use open_common::ROOT_INODE_ID;
@@ -19,7 +19,7 @@ pub(crate) enum ImportMode {
     Recursive,
 }
 
-impl Service {
+impl Local<'_> {
     async fn import_path(
         &self,
         m: &master::MountInfo,

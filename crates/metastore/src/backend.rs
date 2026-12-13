@@ -376,6 +376,7 @@ pub(crate) fn apply_snapshot_file_to_backend(
     db: &dyn MetaBackendStore,
     snapshot_dir: &Path,
     desc: &SnapshotDescriptor,
+    #[cfg(test)] probe: Option<&crate::tests::snapshot::Probe>,
 ) -> io::Result<()> {
     let path = snapshot_dir.join(&desc.file_name);
     db.apply_batch(
@@ -399,7 +400,18 @@ pub(crate) fn apply_snapshot_file_to_backend(
             break;
         }
     }
-    stream_snapshot_batches(&path, |batch| db.apply_batch(batch, Vec::new()))?;
+    #[cfg(test)]
+    if let Some(p) = probe {
+        p.between_batches(0);
+    }
+    stream_snapshot_batches(&path, |batch| {
+        db.apply_batch(batch, Vec::new())?;
+        #[cfg(test)]
+        if let Some(p) = probe {
+            p.between_batches(1);
+        }
+        Ok(())
+    })?;
     db.apply_batch(
         Records::from([(b"@snapshot".to_vec(), encode(desc)?)]),
         vec![b"@installing".to_vec()],
@@ -427,8 +439,30 @@ pub(crate) fn cleanup_unreferenced_snapshots(
     Ok(())
 }
 
+// Snapshot installation is separate from the hot cache generation, which
+// also changes during unrelated commits. Raft serializes all installers.
+#[repr(align(64))]
+#[derive(Default)]
+pub(crate) struct SnapshotEpoch(AtomicU64);
+
+impl SnapshotEpoch {
+    pub fn begin_read(&self) -> Option<u64> {
+        let seq = self.0.load(Ordering::Acquire);
+        (seq & 1 == 0).then_some(seq)
+    }
+
+    pub fn valid(&self, seq: u64) -> bool {
+        // Keep all data reads before the trailing sequence check.
+        std::sync::atomic::fence(Ordering::Acquire);
+        self.0.load(Ordering::Relaxed) == seq
+    }
+}
+
 #[derive(Clone)]
 pub struct Store {
+    pub(crate) epoch: Arc<SnapshotEpoch>,
+    #[cfg(test)]
+    pub probe: crate::tests::snapshot::Hook,
     pub backend: Arc<dyn MetaBackendStore>,
     pub(crate) hot: Arc<crate::hot::Hot>,
     pub snapshot: Arc<parking_lot::Mutex<()>>,
@@ -436,6 +470,22 @@ pub struct Store {
     pub faults: Faults,
 }
 impl Store {
+    pub(crate) fn replace_from_snapshot(&self, desc: &SnapshotDescriptor) -> io::Result<()> {
+        // Keep the epoch odd even across a failed install and a later retry.
+        self.epoch.0.fetch_or(1, Ordering::AcqRel);
+        self.hot.begin(&Records::new(), true);
+        let result = apply_snapshot_file_to_backend(
+            self.backend.as_ref(),
+            &self.snapshot_dir,
+            desc,
+            #[cfg(test)]
+            self.probe.get(),
+        );
+        self.hot.end();
+        result?;
+        self.epoch.0.fetch_add(1, Ordering::Release);
+        Ok(())
+    }
     pub(crate) fn commit(&self, rows: Records, replace: bool) -> io::Result<()> {
         self.hot.begin(&rows, replace);
         let result = self.backend.commit(rows, replace);
@@ -488,7 +538,13 @@ impl Store {
             )?;
         }
         if let Some(installing) = fetch::<SnapshotDescriptor>(db.as_ref(), b"@installing")? {
-            apply_snapshot_file_to_backend(db.as_ref(), &snapshot_dir, &installing)?;
+            apply_snapshot_file_to_backend(
+                db.as_ref(),
+                &snapshot_dir,
+                &installing,
+                #[cfg(test)]
+                None,
+            )?;
         } else if let Some(desc) = fetch::<SnapshotDescriptor>(db.as_ref(), b"@snapshot")? {
             let snap_path = snapshot_dir.join(&desc.file_name);
             let summary = stream_snapshot_batches(&snap_path, |batch| {
@@ -521,6 +577,9 @@ impl Store {
             )?;
         }
         Ok(Self {
+            epoch: Default::default(),
+            #[cfg(test)]
+            probe: Default::default(),
             backend: db.into(),
             hot: Default::default(),
             snapshot: Default::default(),

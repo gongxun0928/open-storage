@@ -1,0 +1,444 @@
+//! Three live Raft voters. Stop just the lagging voter's Raft listener,
+//! leaving gRPC and the read-index path intact. Supply the leader's finished
+//! snapshot through OpenRaft to control the installation point.
+use super::*;
+use open_consensus::RaftNode;
+use std::sync::{
+    OnceLock,
+    atomic::{AtomicUsize, Ordering::SeqCst},
+};
+use std::time::Instant;
+use tokio::sync::Semaphore;
+
+pub(crate) type Hook = Arc<OnceLock<Probe>>;
+pub(crate) struct Probe {
+    parked: Semaphore,
+    gates: [Semaphore; 2],
+    next: AtomicUsize,
+    released: AtomicUsize,
+}
+impl Probe {
+    fn new() -> Self {
+        Self {
+            parked: Semaphore::new(0),
+            gates: [Semaphore::new(0), Semaphore::new(0)],
+            next: 0.into(),
+            released: 0.into(),
+        }
+    }
+    pub async fn hold(&self, stage: usize) {
+        if self.released.load(SeqCst) == 2 {
+            return;
+        }
+        self.parked.add_permits(1);
+        self.gates[stage].acquire().await.unwrap().forget();
+    }
+    pub fn between_batches(&self, stage: usize) {
+        if self
+            .next
+            .compare_exchange(stage, stage + 1, SeqCst, SeqCst)
+            .is_err()
+        {
+            return;
+        }
+        tokio::task::block_in_place(|| {
+            self.gates[stage].add_permits(2);
+            let start = Instant::now();
+            while self.released.load(SeqCst) <= stage {
+                assert!(
+                    start.elapsed() < Duration::from_secs(10),
+                    "read did not finish"
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        });
+    }
+}
+type Client = MetaServiceClient<tonic::transport::Channel>;
+struct Cluster {
+    nodes: Vec<MetaStoreHandle>,
+    follower: Client,
+    master: JoinHandle<std::result::Result<(), tonic::transport::Error>>,
+    _dir: tempfile::TempDir,
+}
+fn path(i: usize) -> StatPathRequest {
+    StatPathRequest {
+        path: format!("/models/dir/f{i:06}"),
+        root_shard_end: 0,
+    }
+}
+impl Cluster {
+    async fn start(files: usize, allow: bool) -> Self {
+        let (master_addr, master) = registry().await;
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = MetaStoreConfig {
+            master_addr,
+            backend: MetaBackend::RocksDb,
+            ..Default::default()
+        };
+        let sockets: Vec<_> = (0..6)
+            .map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap())
+            .collect();
+        let mut addrs = BTreeMap::new();
+        for id in 1..=3 {
+            cfg.raft
+                .peers
+                .insert(id, sockets[id as usize - 1].local_addr().unwrap());
+            addrs.insert(id, sockets[id as usize + 2].local_addr().unwrap());
+        }
+        drop(sockets);
+        let u = Arc::new(open_ufs::MockUfs::new());
+        for i in 0..files {
+            u.put(&format!("dir/f{i:06}"), b"always");
+        }
+        let mut nodes = vec![];
+        for id in 1..=3 {
+            cfg.listen_addr = addrs[&id];
+            cfg.raft.node_id = id;
+            cfg.data_dir = dir.path().join(id.to_string());
+            let store = u.clone();
+            nodes.push(
+                start_configured(
+                    cfg.clone(),
+                    Arc::new(move |_| Ok(store.clone())),
+                    ReadOptions {
+                        peer_addrs: addrs.clone(),
+                        ..Default::default()
+                    },
+                    allow,
+                )
+                .await
+                .unwrap(),
+            );
+        }
+        // Wait for a common, quorum-confirmed leader before loading fixtures.
+        let id = tokio::time::timeout(Duration::from_secs(12), async {
+            loop {
+                let candidate = nodes[0].node.metrics().borrow().current_leader;
+                if let Some(id) = candidate
+                    && nodes
+                        .iter()
+                        .all(|h| h.node.metrics().borrow().current_leader == candidate)
+                    && nodes[id as usize - 1].node.get_read_log_id().await.is_ok()
+                {
+                    break id;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        nodes.rotate_left(id as usize - 1);
+        let mut leader = Client::connect(format!("http://{}", nodes[0].addr()))
+            .await
+            .unwrap();
+        let mut follower = Client::connect(format!("http://{}", nodes[1].addr()))
+            .await
+            .unwrap();
+        let imported = leader
+            .import(ImportRequest {
+                mount_id: 7,
+                ufs_rel_path: "dir/".into(),
+                recursive: true,
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(imported.imported_files, files as u64);
+        let idx = nodes[0].node.metrics().borrow().last_applied.unwrap().index;
+        nodes[1]
+            .node
+            .wait(Some(Duration::from_secs(15)))
+            .applied_index_at_least(Some(idx), "ready")
+            .await
+            .unwrap();
+        assert_eq!(
+            follower.stat_path(path(0)).await.unwrap().into_inner().size,
+            6
+        );
+        Self {
+            nodes,
+            follower,
+            master,
+            _dir: dir,
+        }
+    }
+    fn isolate(&self) {
+        self.nodes[1].node.runtime_config().elect(false);
+        self.nodes[1].transport.abort();
+    }
+    async fn snapshot(&mut self) -> open_consensus::openraft::Snapshot<open_consensus::Config> {
+        // Commit one deterministic, unrelated change through the remaining
+        // quorum. Avoid a separate read-index RPC for the fixture write.
+        let leader = &self.nodes[0].node;
+        let marker = tree::Command::Import(tree::ImportEntry {
+            mount: 7,
+            rev: 3,
+            name: "models".into(),
+            block: 65536,
+            path: "other".into(),
+            expected: 0,
+            object: Some(tree::Object {
+                etag: "marker".into(),
+                size: 1,
+                mtime: 1,
+            }),
+        });
+        let committed = leader
+            .client_write(backend::encode(&marker).unwrap())
+            .await
+            .unwrap();
+        assert!(
+            backend::decode::<tree::Outcome>(&committed.data)
+                .unwrap()
+                .is_ok()
+        );
+        let pos = committed.log_id;
+        assert!(
+            self.nodes[1]
+                .node
+                .metrics()
+                .borrow()
+                .last_applied
+                .unwrap()
+                .index
+                < pos.index
+        );
+        leader.trigger().snapshot().await.unwrap();
+        leader
+            .wait(Some(Duration::from_secs(30)))
+            .snapshot(pos, "build")
+            .await
+            .unwrap();
+        leader.get_snapshot().await.unwrap().unwrap()
+    }
+    async fn shutdown(self) {
+        drop(self.follower);
+        for h in self.nodes.into_iter().rev() {
+            h.shutdown().await.unwrap();
+        }
+        self.master.abort();
+    }
+}
+
+async fn install(
+    leader: RaftNode,
+    follower: RaftNode,
+    snap: open_consensus::openraft::Snapshot<open_consensus::Config>,
+) {
+    let vote = leader.metrics().borrow().vote;
+    let pos = snap.meta.last_log_id.unwrap();
+    follower.install_full_snapshot(vote, snap).await.unwrap();
+    follower
+        .wait(Some(Duration::from_secs(30)))
+        .applied_index_at_least(Some(pos.index), "publish")
+        .await
+        .unwrap();
+    assert_eq!(follower.metrics().borrow().snapshot, Some(pos));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn reads_during_snapshot_install() {
+    exercise_inflight_reads(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn former_leader_reads_during_snapshot_install() {
+    exercise_inflight_reads(true).await;
+}
+
+async fn exercise_inflight_reads(change_leader: bool) {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let mut c = Cluster::start(1100, true).await;
+        if change_leader {
+            // Park the four RPCs on the current leader before partitioning it.
+            // Index 1 is always the snapshot recipient.
+            c.nodes.swap(0, 1);
+            c.follower = Client::connect(format!("http://{}", c.nodes[1].addr()))
+                .await
+                .unwrap();
+        }
+        let mut a = c.follower.clone();
+        let mut b = a.clone();
+        let mut d = a.clone();
+        let mut e = a.clone();
+        let parent = a
+            .stat_path(local_only(StatPathRequest {
+                path: "/models/dir".into(),
+                root_shard_end: 0,
+            }))
+            .await
+            .unwrap()
+            .into_inner()
+            .inode_id;
+        let file = a.stat_path(local_only(path(0))).await.unwrap().into_inner();
+        let get = GetAttrRequest {
+            inode_id: file.inode_id,
+        };
+        let list = ReadDirRequest {
+            dir_id: parent,
+            limit: 4096,
+            ..Default::default()
+        };
+        let baseline = a
+            .read_dir(local_only(list.clone()))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(baseline.entries.len(), 1100);
+        let hook = c.nodes[1].store.probe.clone();
+        let p = hook.get_or_init(Probe::new);
+        let list2 = list.clone();
+        let attr = tokio::spawn(async move { a.get_attr(local_only(get)).await });
+        let ls = tokio::spawn(async move { b.read_dir(local_only(list2)).await });
+        let stat = tokio::spawn(async move { d.stat_path(local_only(path(0))).await });
+        let look =
+            tokio::spawn(async move { e.lookup(local_only(lookup(parent, "f000000"))).await });
+        p.parked.acquire_many(4).await.unwrap().forget();
+        c.isolate();
+        if change_leader {
+            // Leave only one candidate among the two connected voters.
+            c.nodes[2].node.runtime_config().elect(false);
+            c.nodes[1].node.runtime_config().heartbeat(false);
+            let candidate = &c.nodes[0].node;
+            let id = candidate.metrics().borrow().id;
+            candidate
+                .wait(Some(Duration::from_secs(10)))
+                .current_leader(id, "elect replacement leader")
+                .await
+                .unwrap();
+        }
+        let snap = c.snapshot().await;
+        let install = tokio::spawn(install(
+            c.nodes[0].node.clone(),
+            c.nodes[1].node.clone(),
+            snap,
+        ));
+        let attr = attr.await.unwrap();
+        let ls = ls.await.unwrap();
+        let blocked = c.nodes[1].store.epoch.begin_read().is_none();
+        p.released.store(1, SeqCst);
+        let stat = stat.await.unwrap();
+        let look = look.await.unwrap();
+        p.released.store(2, SeqCst);
+        install.await.unwrap();
+        assert!(blocked);
+        for err in [
+            attr.unwrap_err(),
+            ls.unwrap_err(),
+            stat.unwrap_err(),
+            look.unwrap_err(),
+        ] {
+            assert_eq!(err.code(), tonic::Code::Unavailable);
+        }
+        assert_eq!(
+            c.follower
+                .get_attr(local_only(get))
+                .await
+                .unwrap()
+                .into_inner(),
+            file
+        );
+        assert_eq!(
+            c.follower
+                .stat_path(local_only(path(0)))
+                .await
+                .unwrap()
+                .into_inner(),
+            file
+        );
+        assert_eq!(
+            c.follower
+                .lookup(local_only(lookup(parent, "f000000")))
+                .await
+                .unwrap()
+                .into_inner(),
+            file
+        );
+        assert_eq!(
+            c.follower
+                .read_dir(local_only(list))
+                .await
+                .unwrap()
+                .into_inner(),
+            baseline
+        );
+        assert_eq!(
+            c.follower
+                .stat_path(local_only(StatPathRequest {
+                    path: "/models/other".into(),
+                    root_shard_end: 0
+                }))
+                .await
+                .unwrap()
+                .into_inner()
+                .size,
+            1
+        );
+        c.shutdown().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn failed_install_keeps_reads_blocked_until_retry() {
+    use open_consensus::openraft::{RaftSnapshotBuilder, storage::RaftStateMachine};
+    let source = tempfile::tempdir().unwrap();
+    let mut leader = backend::Store::open(MetaBackend::RocksDb, source.path()).unwrap();
+    leader
+        .commit(backend::Records::from([(b"new".to_vec(), vec![7])]), false)
+        .unwrap();
+    let snap = leader.build_snapshot().await.unwrap();
+    let desc: backend::SnapshotDescriptor = backend::fetch(leader.backend.as_ref(), b"@snapshot")
+        .unwrap()
+        .unwrap();
+    let dest = tempfile::tempdir().unwrap();
+    let mut db = backend::Store::open(MetaBackend::RocksDb, dest.path()).unwrap();
+    let before = db.epoch.begin_read().unwrap();
+    db.commit(backend::Records::from([(b"old".to_vec(), vec![1])]), false)
+        .unwrap();
+    assert!(db.epoch.valid(before));
+    // The descriptor references a missing file on this replica. Replacement
+    // fails after deleting the old rows, leaving only the recovery marker.
+    assert!(db.replace_from_snapshot(&desc).is_err());
+    assert!(db.epoch.begin_read().is_none());
+    assert!(!db.epoch.valid(before));
+    db.install_snapshot(&snap.meta, snap.snapshot)
+        .await
+        .unwrap();
+    assert!(db.epoch.begin_read().is_some());
+    assert!(!db.epoch.valid(before));
+    drop(db);
+    let db = backend::Store::open(MetaBackend::RocksDb, dest.path()).unwrap();
+    assert_eq!(db.backend.get(b"new").unwrap(), Some(vec![7]));
+    assert_eq!(db.backend.get(b"old").unwrap(), None);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn disabled_follower_reads_forward_while_lagging() {
+    let mut c = Cluster::start(1100, false).await;
+    c.isolate();
+    let snap = c.snapshot().await;
+    let req = StatPathRequest {
+        path: "/models/other".into(),
+        root_shard_end: 0,
+    };
+    // The new object exists only on the up-to-date quorum.
+    assert_eq!(
+        c.follower
+            .stat_path(req.clone())
+            .await
+            .unwrap()
+            .into_inner()
+            .size,
+        1
+    );
+    install(c.nodes[0].node.clone(), c.nodes[1].node.clone(), snap).await;
+    assert_eq!(
+        c.follower.stat_path(req).await.unwrap().into_inner().size,
+        1
+    );
+    c.shutdown().await;
+}
