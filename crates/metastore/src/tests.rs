@@ -11,6 +11,7 @@ use std::sync::Arc;
 use tonic::{Request, Response, Status};
 #[derive(Default)]
 struct Registry {
+    secondary: bool,
     deleted: std::sync::atomic::AtomicBool,
 }
 #[tonic::async_trait]
@@ -34,6 +35,14 @@ impl MountService for Registry {
                 ..Default::default()
             }],
         });
+        if self.secondary {
+            let main = response.get_ref().mounts[0].clone();
+            response.get_mut().mounts.push(MountInfo {
+                mount_id: 8,
+                name: "peer".into(),
+                ..main
+            });
+        }
         if self.deleted.load(std::sync::atomic::Ordering::SeqCst) {
             response.get_mut().mounts.clear();
         }
@@ -398,13 +407,21 @@ async fn registry() -> (
     String,
     JoinHandle<std::result::Result<(), tonic::transport::Error>>,
 ) {
+    registry_with(Registry::default()).await
+}
+async fn registry_with(
+    registry: Registry,
+) -> (
+    String,
+    JoinHandle<std::result::Result<(), tonic::transport::Error>>,
+) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     (
         url,
         tokio::spawn(
             tonic::transport::Server::builder()
-                .add_service(MountServiceServer::new(Registry::default()))
+                .add_service(MountServiceServer::new(registry))
                 .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
         ),
     )
@@ -1310,6 +1327,7 @@ async fn replayed_import_page_does_not_hide_unfinished_children() {
 }
 
 mod durability;
+mod mixed;
 pub(crate) mod snapshot;
 
 #[cfg(target_os = "linux")]
