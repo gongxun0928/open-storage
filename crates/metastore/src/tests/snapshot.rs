@@ -442,3 +442,92 @@ async fn disabled_follower_reads_forward_while_lagging() {
     );
     c.shutdown().await;
 }
+
+// A single runtime thread must be able to deliver shutdown while a snapshot
+// is being scanned. Pause on the second page until the server signals stop.
+#[tokio::test]
+async fn shutdown_discards_only_the_unpublished_snapshot() {
+    use open_consensus::openraft::{RaftSnapshotBuilder, storage::RaftStateMachine};
+    let dir = tempfile::tempdir().unwrap();
+    let (master_addr, master) = registry().await;
+    let mut config = MetaStoreConfig {
+        master_addr,
+        backend: MetaBackend::RocksDb,
+        listen_addr: "127.0.0.1:0".parse().unwrap(),
+        data_dir: dir.path().to_owned(),
+        ..Default::default()
+    };
+    config.raft.peers.insert(1, config.listen_addr);
+    let ufs = Arc::new(open_ufs::MockUfs::new());
+    for i in 0..backend::SNAPSHOT_BATCH_SIZE {
+        ufs.put(&format!("dir/f{i:06}"), b"data");
+    }
+    let server = start_with_ufs_factory(config, Arc::new(move |_| Ok(ufs.clone())))
+        .await
+        .unwrap();
+    let mut store = server.store.clone();
+    let prior = store.build_snapshot().await.unwrap().meta;
+    let mut client = Client::connect(format!("http://{}", server.addr()))
+        .await
+        .unwrap();
+    client
+        .import(ImportRequest {
+            mount_id: 7,
+            ufs_rel_path: "dir/".into(),
+            recursive: true,
+        })
+        .await
+        .unwrap();
+    let file = client.stat_path(path(0)).await.unwrap().into_inner();
+    drop(client);
+    let ack = store.applied_state().await.unwrap().0;
+    assert!(ack > prior.last_log_id);
+
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let signal = entered.clone();
+    let snapshots = Arc::downgrade(&store.snapshot);
+    let limit = Duration::from_secs(10);
+    let pause = move || {
+        let controller = snapshots.upgrade().unwrap();
+        signal.notify_one();
+        let start = Instant::now();
+        while controller.check_running().is_ok() {
+            assert!(start.elapsed() < limit, "shutdown did not stop the builder");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    assert!(store.snapshot.between_pages.set(Box::new(pause)).is_ok());
+    server.node.trigger().snapshot().await.unwrap();
+    tokio::time::timeout(limit, entered.notified())
+        .await
+        .unwrap();
+    tokio::time::timeout(limit, server.shutdown())
+        .await
+        .unwrap()
+        .unwrap();
+    master.abort();
+
+    let desc: backend::SnapshotDescriptor = backend::fetch(store.backend.as_ref(), b"@snapshot")
+        .unwrap()
+        .unwrap();
+    assert_eq!(desc.meta, prior);
+    let files: Vec<_> = std::fs::read_dir(&store.snapshot_dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert_eq!(files, [store.snapshot_dir.join(desc.file_name)]);
+    drop(store);
+    let mut reopened = backend::Store::open(MetaBackend::RocksDb, dir.path()).unwrap();
+    assert_eq!(reopened.applied_state().await.unwrap().0, ack);
+    let inode: tree::Inode = backend::fetch(
+        reopened.backend.as_ref(),
+        &backend::inode_key(file.inode_id),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(InodeAttr::from(inode), file);
+    assert_eq!(
+        reopened.build_snapshot().await.unwrap().meta.last_log_id,
+        ack
+    );
+}
