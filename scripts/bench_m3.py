@@ -49,6 +49,7 @@ import sys
 import tempfile
 import threading
 import time
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
 from email.utils import formatdate
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -201,11 +202,23 @@ class Store:
         temporary = "%s.%d.tmp" % (path, threading.get_ident())
         with open(temporary, "wb") as file:
             file.write(body)
-        os.replace(temporary, path)
         entry = [len(body), hashlib.md5(body).hexdigest(), time.time()]
         with self.lock:
+            os.replace(temporary, path)
             self.index[(bucket, key)] = entry
         return entry[1]
+
+    @contextmanager
+    def version(self, bucket, key, with_body):
+        # Pin the same inode as the ETag. Concurrent PUTs replace the path,
+        # but an open descriptor keeps serving the original bytes.
+        with self.lock:
+            entry = self.index.get((bucket, key))
+            if entry is None:
+                raise NoSuchKey(key)
+            body = open(self.path(bucket, key), "rb") if with_body else nullcontext()
+        with body as file:
+            yield entry, file
 
     def entry(self, bucket, key):
         with self.lock:
@@ -228,7 +241,7 @@ class Faults:
 
     def __init__(self):
         self.lock = threading.Lock()
-        self.counters = dict(puts=0, heads=0, gets=0, get_bytes=0, lists=0, refused=0)
+        self.counters = dict(puts=0, heads=0, gets=0, get_bytes=0, lists=0, refused=0, precondition_failed=0)
         self.configure(0, 0, 0)
 
     def configure(self, latency_ms, error_rate, mbps):
@@ -360,10 +373,11 @@ class StubHandler(BaseHTTPRequestHandler):
         self.reply(200, json.dumps(self.server.faults.snapshot()).encode(), {"Content-Type": "application/json"})
 
     def object(self, bucket, key):
+        with self.server.store.version(bucket, key, self.command == "GET") as (entry, file):
+            self.send_version(entry, file)
+
+    def send_version(self, entry, file):
         faults = self.server.faults
-        entry = self.server.store.entry(bucket, key)
-        if entry is None:
-            raise NoSuchKey(key)
         if faults.before_read():
             faults.counted("refused")
             return self.error(503, "SlowDown", Retry_After="1")
@@ -371,6 +385,7 @@ class StubHandler(BaseHTTPRequestHandler):
         faults.counted("heads" if self.command == "HEAD" else "gets")
         # As S3 does, the condition comes before the range.
         if self.headers.get("If-Match") not in (None, "*", '"%s"' % etag):
+            faults.counted("precondition_failed")
             return self.error(412, "PreconditionFailed")
         start, end = 0, size
         requested = self.headers.get("Range")
@@ -401,14 +416,15 @@ class StubHandler(BaseHTTPRequestHandler):
         self.end_headers()
         if self.command == "HEAD":
             return
-        with open(self.server.store.path(bucket, key), "rb") as file:
-            file.seek(start)
-            remaining = end - start
-            while remaining > 0:
-                chunk = file.read(min(remaining, CHUNK))
-                faults.throttle(len(chunk))
-                self.wfile.write(chunk)
-                remaining -= len(chunk)
+        file.seek(start)
+        remaining = end - start
+        while remaining > 0:
+            chunk = file.read(min(remaining, CHUNK))
+            if not chunk:
+                return self.close()
+            faults.throttle(len(chunk))
+            self.wfile.write(chunk)
+            remaining -= len(chunk)
         faults.counted("get_bytes", end - start)
 
     def list_objects(self, bucket, query):

@@ -530,6 +530,8 @@ open-store refresh --master http://10.0.0.100:9000 /ds/train/part-000.bin
 
 **读取冲突处理**。SDK 在检测到版本冲突时返回 `StaleVersion`，不会自动刷新元数据。FUSE 返回 I/O 错误。S3 GET 在响应开始前返回 `InternalError`，开始后中断传输。客户端重试前应确认业务已经发布目标版本。启用客户端属性缓存或 FUSE 内核缓存时，还需验证发布后的失效行为，仅靠 TTL 无法保证切换后立即可见。
 
+**频繁覆盖同一对象时**，先核对每次 Refresh 返回的 ETag。若能控制发布节奏，可以用返回的属性调用 SDK 的 `open_attr`，完整读取该版本后再覆盖。此举会拉长发布间隔，且缓存仍可能被淘汰。需要让旧读者可靠地读完时，为各版本使用独立的对象路径，并在读者结束前保留旧对象。参见[并发覆盖验证结果与复现步骤](version-consistency.md)。
+
 ### 6.4 凭据轮换与卸载
 
 - 轮换凭据、卸载 Mount 都会让 `mount_rev` 递增；Worker 在下一次心跳同步到新表，之后带着旧 `mount_rev` 的请求一律被拒（`InvalidMount`）。客户端重新打开文件即拿到新的 `mount_rev`。
