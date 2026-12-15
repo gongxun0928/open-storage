@@ -249,7 +249,7 @@ async fn snapshot_install_replaces_tree_allocator_and_applied_position() {
     for kind in [MetaBackend::Memory, MetaBackend::RocksDb] {
         let source = tempfile::tempdir().unwrap();
         let mut db = backend::Store::open(kind, source.path()).unwrap();
-        let entry = |idx, mount, path: &str| Entry::<Config> {
+        let entry = |idx, mount, path: &str, version: Option<u64>| Entry::<Config> {
             log_id: LogId::new(CommittedLeaderId::new(1, 1), idx),
             payload: EntryPayload::Normal(
                 backend::encode(&tree::Command::Import(tree::ImportEntry {
@@ -258,18 +258,25 @@ async fn snapshot_install_replaces_tree_allocator_and_applied_position() {
                     name: "ds".into(),
                     block: 65536,
                     path: path.into(),
-                    expected: 0,
-                    object: None,
+                    expected: version.unwrap_or_default(),
+                    object: version.map(|v| tree::Object {
+                        etag: format!("v{}", v + 1),
+                        size: v + 1,
+                        mtime: 1,
+                    }),
                 }))
                 .unwrap(),
             ),
         };
-        db.apply([entry(1, 1, "dir")]).await.unwrap();
+        db.apply([entry(1, 1, "dir", None)]).await.unwrap();
         let snap = db.build_snapshot().await.unwrap();
         let destination = tempfile::tempdir().unwrap();
         let mut restored = backend::Store::open(kind, destination.path()).unwrap();
         restored
-            .apply([entry(1, 1, "extra"), entry(2, 1, "extra/nested")])
+            .apply([
+                entry(1, 1, "extra", None),
+                entry(2, 1, "extra/nested", Some(0)),
+            ])
             .await
             .unwrap();
         let root = backend::child_key(open_common::ROOT_INODE_ID, "ds");
@@ -281,17 +288,43 @@ async fn snapshot_install_replaces_tree_allocator_and_applied_position() {
                 .unwrap()
         };
         let old = read_root(&restored);
-        let inode = backend::inode_key(old);
+        let child = |id, name: &str| {
+            backend::fetch::<u64>(restored.backend.as_ref(), &backend::child_key(id, name))
+                .unwrap()
+                .unwrap()
+        };
+        let file = backend::inode_key(child(child(old, "extra"), "nested"));
+        let root_inode = backend::inode_key(old);
+        let read_inode = |key: &[u8]| {
+            restored
+                .hot
+                .inode(key, || {
+                    Ok(
+                        backend::fetch::<tree::Inode>(restored.backend.as_ref(), key)?
+                            .map(Arc::new),
+                    )
+                })
+                .unwrap()
+                .unwrap()
+        };
+        let mount = read_inode(&root_inode);
+        assert_eq!(read_inode(&file).version, 1);
+        // Import invalidates the updated file while preserving unchanged ancestors.
         restored
+            .apply([entry(3, 1, "extra/nested", Some(1))])
+            .await
+            .unwrap();
+        assert!(restored.hot.inode(&file, || Ok(None)).unwrap().is_none());
+        let cached = restored
             .hot
-            .inode(&inode, || {
-                Ok(backend::fetch::<tree::Inode>(restored.backend.as_ref(), &inode)?.map(Arc::new))
-            })
+            .inode(&root_inode, || panic!("lost unchanged mount inode"))
             .unwrap()
             .unwrap();
-        // Reimport overwrites the existing inode, preserving the dentry.
-        restored.apply([entry(3, 1, "extra")]).await.unwrap();
-        assert!(restored.hot.inode(&inode, || Ok(None)).unwrap().is_none());
+        assert!(Arc::ptr_eq(&mount, &cached));
+        let attr: tree::Inode = backend::fetch(restored.backend.as_ref(), &file)
+            .unwrap()
+            .unwrap();
+        assert_eq!((attr.version, attr.etag.as_str()), (2, "v2"));
         assert_eq!(
             restored
                 .hot
@@ -299,7 +332,7 @@ async fn snapshot_install_replaces_tree_allocator_and_applied_position() {
                 .unwrap(),
             Some(old)
         );
-        restored.apply([entry(4, 2, "new")]).await.unwrap();
+        restored.apply([entry(4, 2, "new", None)]).await.unwrap();
         assert_ne!(read_root(&restored), old);
         restored
             .install_snapshot(&snap.meta, snap.snapshot)
