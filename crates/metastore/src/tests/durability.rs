@@ -1,0 +1,305 @@
+//! Check the boundary between the Raft WAL and the RocksDB state machine.
+use super::*;
+use crate::{
+    backend::{
+        MetaBackendStore, ReadView, Records, Store, child_key, decode, encode, fetch, inode_key,
+    },
+    tree::{Command, ImportEntry, Inode, Object, Outcome, Reply},
+};
+use open_consensus::{
+    Config, Faults, LogStore, MemoryNetwork, RaftNode,
+    openraft::{
+        self, BasicNode, CommittedLeaderId, Entry, EntryPayload, LogId, RaftLogReader,
+        storage::{RaftLogStorage, RaftStateMachine},
+    },
+};
+use std::{fs, io, path::Path, process, time::Instant};
+
+fn object(n: u64) -> Object {
+    Object {
+        etag: format!("etag-{n}"),
+        size: 100 * n,
+        mtime: n as i64,
+    }
+}
+
+fn import(path: &str, expected: u64) -> ImportEntry {
+    ImportEntry {
+        mount: 7,
+        rev: 3,
+        name: "models".into(),
+        block: 65536,
+        path: path.into(),
+        expected,
+        object: Some(object(expected + 1)),
+    }
+}
+
+fn entry(index: u64, cmd: Command) -> Entry<Config> {
+    Entry {
+        log_id: LogId::new(CommittedLeaderId::new(1, 1), index),
+        payload: EntryPayload::Normal(encode(&cmd).unwrap()),
+    }
+}
+
+fn file(store: &Store) -> Inode {
+    let db = store.backend.view();
+    let root = fetch(db.as_ref(), &child_key(ROOT_INODE_ID, "models"))
+        .unwrap()
+        .unwrap();
+    let id = fetch(db.as_ref(), &child_key(root, "file"))
+        .unwrap()
+        .unwrap();
+    fetch(db.as_ref(), &inode_key(id)).unwrap().unwrap()
+}
+
+fn rows(store: &Store) -> Records {
+    store.backend.scan(b"", b"", usize::MAX).unwrap()
+}
+
+#[tokio::test]
+async fn late_batch_conflict_advances_only_applied_position() {
+    let dir = tempfile::tempdir().unwrap();
+    let open = || Store::open(MetaBackend::RocksDb, dir.path()).unwrap();
+    let mut db = open();
+    db.apply([entry(1, Command::Import(import("file", 0)))])
+        .await
+        .unwrap();
+    let mut expected = rows(&db);
+    // Stage both an overwrite and new ancestors before a stale CAS at the end.
+    let batch = entry(
+        2,
+        Command::ImportBatch(vec![
+            import("file", 1),
+            import("new/sub/file", 0),
+            import("file", 1),
+        ]),
+    );
+    expected.insert(b"last".to_vec(), encode(&batch.log_id).unwrap());
+    let replies = db.apply([batch]).await.unwrap();
+    let reply = decode::<Outcome>(&replies[0]).unwrap();
+    assert!(matches!(reply, Err(ref e) if e == "concurrent import"));
+    assert_eq!(rows(&db), expected);
+    drop(db);
+    let mut db = open();
+    assert_eq!(rows(&db), expected);
+    let next = entry(
+        3,
+        Command::ImportBatch(vec![import("file", 1), import("new/sub/file", 0)]),
+    );
+    let last = next.log_id;
+    let replies = db.apply([next]).await.unwrap();
+    assert!(matches!(
+        decode::<Outcome>(&replies[0]).unwrap(),
+        Ok(Reply::Imported(2))
+    ));
+    drop(db);
+    let mut db = open();
+    assert_eq!(db.applied_state().await.unwrap().0, Some(last));
+    assert_eq!(file(&db).version, 2);
+}
+
+// Fail just before handing the complete write batch to RocksDB.
+struct FailCommit(Arc<dyn MetaBackendStore>);
+impl ReadView for FailCommit {
+    fn get(&self, key: &[u8]) -> io::Result<Option<Vec<u8>>> {
+        self.0.get(key)
+    }
+    fn scan(&self, start: &[u8], prefix: &[u8], limit: usize) -> io::Result<Records> {
+        self.0.scan(start, prefix, limit)
+    }
+}
+impl MetaBackendStore for FailCommit {
+    fn view(&self) -> Box<dyn ReadView + '_> {
+        self.0.view()
+    }
+    fn commit(&self, batch: Records, _: bool) -> io::Result<()> {
+        assert!(batch.contains_key(b"last".as_slice()) && batch.contains_key(b"next".as_slice()));
+        Err(io::Error::other("injected commit failure"))
+    }
+    fn apply_batch(&self, _: Records, _: Vec<Vec<u8>>) -> io::Result<()> {
+        unreachable!()
+    }
+}
+
+#[tokio::test]
+async fn backend_failure_does_not_advance_applied_position() {
+    let dir = tempfile::tempdir().unwrap();
+    let open = || Store::open(MetaBackend::RocksDb, dir.path()).unwrap();
+    let mut db = open();
+    db.apply([entry(1, Command::Import(import("file", 0)))])
+        .await
+        .unwrap();
+    let before = rows(&db);
+    db.backend = Arc::new(FailCommit(db.backend.clone()));
+    let failed = entry(
+        2,
+        Command::ImportBatch(vec![import("file", 1), import("new/file", 0)]),
+    );
+    let err = db
+        .apply([
+            failed.clone(),
+            entry(3, Command::Import(import("later", 0))),
+        ])
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("injected commit failure"));
+    assert_eq!(rows(&db), before);
+    drop(db);
+    let mut db = open();
+    assert_eq!(rows(&db), before);
+    let pos = failed.log_id;
+    let replies = db.apply([failed]).await.unwrap();
+    assert!(decode::<Outcome>(&replies[0]).unwrap().is_ok());
+    assert_eq!(db.applied_state().await.unwrap().0, Some(pos));
+    assert_eq!(file(&db).version, 2);
+}
+
+const CHILD_DIR: &str = "OPEN_METASTORE_DURABILITY_CHILD_DIR";
+const WAIT: Duration = Duration::from_secs(15);
+
+async fn write_until_killed(dir: &Path) {
+    let store = Store::open(MetaBackend::RocksDb, dir).unwrap();
+    let config = openraft::Config {
+        max_in_snapshot_log_to_keep: 0,
+        purge_batch_size: 1,
+        ..Default::default()
+    };
+    let node = RaftNode::new(
+        1,
+        Arc::new(config),
+        MemoryNetwork::default(),
+        LogStore::open(dir, 1024, Faults::default()).unwrap(),
+        store.clone(),
+    )
+    .await
+    .unwrap();
+    node.initialize(BTreeMap::from([(1, BasicNode::new("local"))]))
+        .await
+        .unwrap();
+    node.wait(Some(WAIT))
+        .current_leader(1, "ready")
+        .await
+        .unwrap();
+
+    let import = Command::Import(import("file", 0));
+    let v1 = node.client_write(encode(&import).unwrap()).await.unwrap();
+    assert!(decode::<Outcome>(&v1.data).unwrap().is_ok());
+    node.trigger().snapshot().await.unwrap();
+    node.wait(Some(WAIT))
+        .metrics(|m| m.purged == Some(v1.log_id), "purged through v1")
+        .await
+        .unwrap();
+
+    let refresh = Command::Refresh {
+        id: file(&store).id,
+        expected: 1,
+        rev: 3,
+        object: object(2),
+    };
+    let v2 = node.client_write(encode(&refresh).unwrap()).await.unwrap();
+    let Ok(Reply::Attr(attr)) = decode::<Outcome>(&v2.data).unwrap() else {
+        panic!("refresh not acknowledged");
+    };
+    assert_eq!(
+        (attr.version, attr.etag.as_str(), attr.size),
+        (2, "etag-2", 200)
+    );
+    // Signal only after the successful client response. Keep both stores open.
+    fs::write(
+        dir.join("pending"),
+        encode(&(v1.log_id, v2.log_id)).unwrap(),
+    )
+    .unwrap();
+    fs::rename(dir.join("pending"), dir.join("ack")).unwrap();
+    std::thread::sleep(WAIT);
+    panic!("parent did not kill the writer");
+}
+
+#[tokio::test]
+async fn acknowledged_refresh_survives_kill_and_snapshot_replay() {
+    if let Some(dir) = std::env::var_os(CHILD_DIR) {
+        return write_until_killed(Path::new(&dir)).await;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let ack = dir.path().join("ack");
+    let mut child = process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "tests::durability::acknowledged_refresh_survives_kill_and_snapshot_replay",
+        ])
+        .env(CHILD_DIR, dir.path())
+        .spawn()
+        .unwrap();
+    let start = Instant::now();
+    while !ack.exists() {
+        if let Some(status) = child.try_wait().unwrap() {
+            panic!("writer exited before acknowledgement: {status}");
+        }
+        if start.elapsed() > WAIT {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("timed out waiting for writer");
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    child.kill().unwrap();
+    let status = child.wait().unwrap();
+    #[cfg(unix)]
+    assert_eq!(
+        std::os::unix::process::ExitStatusExt::signal(&status),
+        Some(9)
+    );
+    assert!(!status.success());
+
+    // Check the two durable stores independently before any new election or replay.
+    let (v1, v2): (LogId<u64>, LogId<u64>) = decode(&fs::read(ack).unwrap()).unwrap();
+    let mut db = Store::open(MetaBackend::RocksDb, dir.path()).unwrap();
+    assert_eq!(db.applied_state().await.unwrap().0, Some(v2));
+    let attr = file(&db);
+    assert_eq!(
+        (attr.version, attr.etag.as_str(), attr.size),
+        (2, "etag-2", 200)
+    );
+    let mut logs = LogStore::open(dir.path(), 1024, Faults::default()).unwrap();
+    let state = logs.get_log_state().await.unwrap();
+    assert_eq!(state.last_purged_log_id, Some(v1));
+    assert_eq!(state.last_log_id, Some(v2));
+    assert_eq!(logs.read_committed().await.unwrap(), Some(v2));
+    let tail = logs.try_get_log_entries(..).await.unwrap();
+    assert_eq!(tail.len(), 1);
+    assert_eq!(tail[0].log_id, v2);
+
+    // Independently recover v2 from just the v1 snapshot and the committed WAL suffix.
+    let snap = db.get_current_snapshot().await.unwrap().unwrap();
+    assert_eq!(snap.meta.last_log_id, Some(v1));
+    let dest = tempfile::tempdir().unwrap();
+    let mut rebuilt = Store::open(MetaBackend::RocksDb, dest.path()).unwrap();
+    rebuilt
+        .install_snapshot(&snap.meta, snap.snapshot)
+        .await
+        .unwrap();
+    assert_eq!(file(&rebuilt).version, 1);
+    let cfg = openraft::Config {
+        enable_elect: false,
+        ..Default::default()
+    };
+    let node = RaftNode::new(
+        1,
+        Arc::new(cfg),
+        MemoryNetwork::default(),
+        logs,
+        rebuilt.clone(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(rebuilt.applied_state().await.unwrap().0, Some(v2));
+    // Snapshot descriptors have local file names. Compare the entire replicated keyspace.
+    let replicated = |s: &Store| {
+        let mut data = rows(s);
+        data.remove(b"@snapshot".as_slice()).unwrap();
+        data
+    };
+    assert_eq!(replicated(&rebuilt), replicated(&db));
+    node.shutdown().await.unwrap();
+}
