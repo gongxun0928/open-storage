@@ -127,17 +127,8 @@ pub fn apply(db: &dyn MetaBackendStore, batch: &mut Records, cmd: Command) -> io
             }
             Ok(Ok(Reply::Imported(0)))
         }
-        Command::ImportBatch(commands) => {
-            let mut dirs = 0;
-            for command in commands {
-                match apply(db, batch, Command::Import(command))? {
-                    Ok(Reply::Imported(n)) => dirs += n,
-                    Ok(_) => return Ok(Err("invalid import batch".into())),
-                    Err(e) => return Ok(Err(e)),
-                }
-            }
-            Ok(Ok(Reply::Imported(dirs)))
-        }
+        Command::ImportBatch(mut entries) => import(db, batch, &mut entries),
+        Command::Import(mut entry) => import(db, batch, std::slice::from_mut(&mut entry)),
         Command::Refresh {
             id,
             expected,
@@ -153,24 +144,50 @@ pub fn apply(db: &dyn MetaBackendStore, batch: &mut Records, cmd: Command) -> io
             }
             Ok(Ok(Reply::Attr(n)))
         }
-        Command::Import(ImportEntry {
-            mount,
-            rev,
-            name,
-            block,
-            path,
-            expected,
-            mut object,
-        }) => {
-            let mut parent = ROOT_INODE_ID;
-            let mut next = staged::<u64>(db, batch, b"next")?
-                .ok_or_else(|| io::Error::other("missing allocator"))?;
-            let mut dirs = 0;
-            let mut components = std::iter::once(name.as_str())
-                .chain(path.split('/').filter(|v| !v.is_empty()))
+    }
+}
+
+// Only adjacent siblings in one atomic command share a resolved parent. A
+// different mount (including a rebound name) always starts at the root.
+fn import(
+    db: &dyn MetaBackendStore,
+    batch: &mut Records,
+    entries: &mut [ImportEntry],
+) -> io::Result<Outcome> {
+    let mut next =
+        staged::<u64>(db, batch, b"next")?.ok_or_else(|| io::Error::other("missing allocator"))?;
+    let first = next;
+    let mut dirs = 0;
+    for siblings in entries.chunk_by_mut(|a, b| {
+        !a.path.is_empty()
+            && !b.path.is_empty()
+            && a.mount == b.mount
+            && a.name == b.name
+            && a.path.rsplit_once('/').map(|(p, _)| p) == b.path.rsplit_once('/').map(|(p, _)| p)
+    }) {
+        let mut directory = ROOT_INODE_ID;
+        for entry in siblings {
+            let mount = entry.mount;
+            let path = &entry.path;
+            let mut parent = directory;
+            let tail = if parent == ROOT_INODE_ID {
+                path.as_str()
+            } else {
+                path.rsplit('/').next().unwrap()
+            };
+            let mut components = (parent == ROOT_INODE_ID)
+                .then_some(entry.name.as_str())
+                .into_iter()
+                .chain(tail.split('/').filter(|v| !v.is_empty()))
                 .peekable();
             while let Some(component) = components.next() {
-                let file = components.peek().is_none() && object.is_some();
+                let object = if components.peek().is_none() {
+                    directory = parent;
+                    entry.object.take()
+                } else {
+                    None
+                };
+                let file = object.is_some();
                 let key = child_key(parent, component);
                 let existing = if let Some(id) = staged::<u64>(db, batch, &key)? {
                     let n = staged::<Inode>(db, batch, &inode_key(id))?
@@ -189,6 +206,11 @@ pub fn apply(db: &dyn MetaBackendStore, batch: &mut Records, cmd: Command) -> io
                     if n.mount != mount || (n.version != 0) != file {
                         return Ok(Err("namespace conflict".into()));
                     }
+                    // Existing directories carry no changes on import.
+                    if !file {
+                        parent = n.id;
+                        continue;
+                    }
                     n
                 } else {
                     let id = next;
@@ -204,25 +226,81 @@ pub fn apply(db: &dyn MetaBackendStore, batch: &mut Records, cmd: Command) -> io
                         parent,
                         name: component.into(),
                         mount,
-                        rev,
+                        rev: entry.rev,
                         ..Inode::default()
                     }
                 };
-                if file {
-                    if inode.version != expected {
+                if let Some(object) = object {
+                    if inode.version != entry.expected {
                         return Ok(Err("concurrent import".into()));
                     }
                     if inode.version == 0 {
-                        inode.block = block;
+                        inode.block = entry.block;
                         inode.path = path.clone();
                     }
-                    update(&mut inode, object.take().unwrap(), rev);
+                    update(&mut inode, object, entry.rev);
                 }
                 parent = inode.id;
                 batch.insert(inode_key(parent).to_vec(), encode(&inode)?);
             }
-            batch.insert(b"next".to_vec(), encode(&next)?);
-            Ok(Ok(Reply::Imported(dirs)))
         }
+    }
+    if next != first {
+        batch.insert(b"next".to_vec(), encode(&next)?);
+    }
+    Ok(Ok(Reply::Imported(dirs)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use open_common::MetaBackend;
+
+    fn file(mount: u32, path: &str) -> ImportEntry {
+        ImportEntry {
+            mount,
+            rev: 1,
+            name: "ds".into(),
+            block: 65536,
+            path: path.into(),
+            expected: 0,
+            object: Some(Object {
+                etag: path.into(),
+                size: 42,
+                mtime: 1,
+            }),
+        }
+    }
+
+    #[test]
+    fn siblings_cannot_cross_parent_or_mount_boundaries() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(MetaBackend::Memory, dir.path()).unwrap();
+        let db = store.backend.as_ref();
+        let mut rows = Records::new();
+        let import = Command::ImportBatch(vec![
+            file(1, "a/old"),
+            file(2, "a/one"),
+            file(2, "a/two"),
+            file(2, "b/one"),
+            file(2, "a/three"),
+        ]);
+        assert!(matches!(
+            apply(db, &mut rows, import).unwrap(),
+            Ok(Reply::Imported(5))
+        ));
+        let child = |id, name: &str| staged::<u64>(db, &rows, &child_key(id, name)).unwrap();
+        let mount = child(ROOT_INODE_ID, "ds").unwrap();
+        let a = child(mount, "a").unwrap();
+        let b = child(mount, "b").unwrap();
+        assert!(child(a, "old").is_none());
+        for (parent, name) in [(a, "one"), (a, "two"), (a, "three"), (b, "one")] {
+            let id = child(parent, name).unwrap();
+            let inode = staged::<Inode>(db, &rows, &inode_key(id)).unwrap().unwrap();
+            assert_eq!((inode.parent, inode.mount, inode.version), (parent, 2, 1));
+        }
+        assert!(child(b, "three").is_none());
+        let stale = Command::Import(file(1, "a/stale"));
+        assert!(matches!(apply(db,&mut rows,stale).unwrap(),Err(e) if e=="namespace conflict"));
     }
 }

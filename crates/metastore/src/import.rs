@@ -1,5 +1,5 @@
 use crate::{
-    backend::{child_key, fetch, inode_key},
+    backend::{ReadView, child_key, fetch, inode_key},
     service::{Local, internal, status, valid},
     tree::*,
 };
@@ -12,11 +12,118 @@ use open_ufs::{ListEntry, ObjectStore};
 use std::collections::BTreeSet;
 use tonic::Status;
 
+const IMPORT_BATCH: usize = 256;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ImportMode {
     Lazy,
     Direct,
     Recursive,
+}
+
+// A single batch view bounds the lifetime of resolved parent IDs. Never
+// retain a database guard across a network call, a flush or a CAS retry.
+struct ImportView<'a> {
+    db: Box<dyn ReadView + 'a>,
+    mount: &'a master::MountInfo,
+    parent: Option<(String, Option<u64>)>,
+}
+impl ImportView<'_> {
+    fn existing(&mut self, path: &str) -> std::io::Result<Option<Inode>> {
+        let (dir, leaf) = path.rsplit_once('/').unwrap_or(("", path));
+        let db = self.db.as_ref();
+        let parent = match &self.parent {
+            Some((cached, id)) if cached == dir => *id,
+            _ => {
+                let mut id = fetch(db, &child_key(ROOT_INODE_ID, &self.mount.name))?;
+                for name in dir.split('/').filter(|s| !s.is_empty()) {
+                    let Some(parent) = id else { break };
+                    id = fetch(db, &child_key(parent, name))?;
+                }
+                self.parent = Some((dir.into(), id));
+                id
+            }
+        };
+        let Some(mut id) = parent else {
+            return Ok(None);
+        };
+        if !leaf.is_empty() {
+            let Some(child) = fetch(db, &child_key(id, leaf))? else {
+                return Ok(None);
+            };
+            id = child;
+        }
+        Ok(fetch::<Inode>(db, &inode_key(id))?.filter(|n| n.mount == self.mount.mount_id))
+    }
+    // Prepare one atomic command. An index in heads marks a file whose
+    // metadata must be fetched after this view is released.
+    fn prepare(
+        mut self,
+        prefix: &str,
+        mode: ImportMode,
+        entries: &mut impl Iterator<Item = ListEntry>,
+        batch: &mut Vec<ImportEntry>,
+    ) -> Result<(u64, Vec<usize>), Status> {
+        let m = self.mount;
+        let mut heads = Vec::new();
+        let mut files = 0;
+        for entry in entries {
+            let rel = entry
+                .path
+                .strip_prefix(prefix)
+                .ok_or_else(|| Status::internal("invalid listing prefix"))?;
+            if rel.is_empty() {
+                continue;
+            }
+            let (path, file) = match (mode != ImportMode::Recursive, rel.split_once('/')) {
+                (true, Some((first, _))) => (format!("{prefix}{first}"), false),
+                _ if entry.path.ends_with('/') => {
+                    (entry.path.trim_end_matches('/').to_owned(), false)
+                }
+                _ => (entry.path, true),
+            };
+            if path.is_empty() || !valid(&path) {
+                return Err(Status::failed_precondition("invalid object name"));
+            }
+            files += u64::from(file);
+            let existing = self.existing(&path).map_err(internal)?;
+            if let Some(n) = &existing {
+                if file != (n.version != 0) {
+                    return Err(Status::failed_precondition("namespace conflict"));
+                }
+                if mode == ImportMode::Lazy || !file || entry.etag.as_ref() == Some(&n.etag) {
+                    continue;
+                }
+            }
+            let expected = existing.map_or(0, |n| n.version);
+            let object = match (file, expected, entry.etag) {
+                (false, _, _) => None,
+                (true, 0, Some(etag)) => Some(Object {
+                    etag,
+                    size: entry.size,
+                    mtime: entry.mtime_ms.unwrap_or_default(),
+                }),
+                _ => {
+                    heads.push(batch.len());
+                    None
+                }
+            };
+            batch.push(ImportEntry {
+                mount: m.mount_id,
+                rev: m.mount_rev,
+                name: m.name.clone(),
+                block: m.block_size,
+                path,
+                expected,
+                object,
+            });
+            if batch.len() == IMPORT_BATCH {
+                break;
+            }
+        }
+
+        Ok((files, heads))
+    }
 }
 
 impl Local<'_> {
@@ -30,7 +137,8 @@ impl Local<'_> {
         let _guard = self.lock(m.mount_id, path).lock().await;
         self.read().await?;
         let expected = self
-            .existing(m, path)
+            .import_view(m)
+            .existing(path)
             .map_err(internal)?
             .map_or(0, |n| n.version);
         let object = if file {
@@ -65,7 +173,11 @@ impl Local<'_> {
             let before = batch.len();
             let mut remaining = Vec::with_capacity(before);
             for entry in batch.drain(..) {
-                let Some(n) = self.existing(mount, &entry.path).map_err(internal)? else {
+                let Some(n) = self
+                    .import_view(mount)
+                    .existing(&entry.path)
+                    .map_err(internal)?
+                else {
                     remaining.push(entry);
                     continue;
                 };
@@ -87,21 +199,12 @@ impl Local<'_> {
         }
         Ok(dirs)
     }
-    fn existing(&self, m: &master::MountInfo, path: &str) -> std::io::Result<Option<Inode>> {
-        Ok({
-            let db = self.db.backend.view();
-            let mut id = Some(ROOT_INODE_ID);
-            for name in
-                std::iter::once(m.name.as_str()).chain(path.split('/').filter(|s| !s.is_empty()))
-            {
-                let Some(parent) = id else { break };
-                id = fetch(db.as_ref(), &child_key(parent, name))?;
-            }
-            id.map(|id| fetch::<Inode>(db.as_ref(), &inode_key(id)))
-                .transpose()?
-                .flatten()
-                .filter(|n| n.mount == m.mount_id)
-        })
+    fn import_view<'a>(&'a self, mount: &'a master::MountInfo) -> ImportView<'a> {
+        ImportView {
+            db: self.db.backend.view(),
+            mount,
+            parent: None,
+        }
     }
 
     // Both lazy discovery and explicit imports use the same batch/CAS write path.
@@ -114,60 +217,24 @@ impl Local<'_> {
         entries: Vec<ListEntry>,
         mode: ImportMode,
     ) -> Result<(u64, u64), Status> {
-        let mut batch = Vec::with_capacity(256);
+        let mut entries = entries.into_iter();
+        let mut batch = Vec::with_capacity(IMPORT_BATCH);
         let (mut files, mut dirs) = (0, 0);
-        for entry in entries {
-            let rel = entry
-                .path
-                .strip_prefix(prefix)
-                .ok_or_else(|| Status::internal("invalid listing prefix"))?;
-            if rel.is_empty() {
-                continue;
+        loop {
+            let (seen, heads) =
+                self.import_view(m)
+                    .prepare(prefix, mode, &mut entries, &mut batch)?;
+            files += seen;
+            if batch.is_empty() {
+                break;
             }
-            let (path, file) = match (mode != ImportMode::Recursive, rel.split_once('/')) {
-                (true, Some((first, _))) => (format!("{prefix}{first}"), false),
-                _ => (
-                    entry.path.trim_end_matches('/').to_owned(),
-                    !entry.path.ends_with('/'),
-                ),
-            };
-            if path.is_empty() || !valid(&path) {
-                return Err(Status::failed_precondition("invalid object name"));
+            // HEAD may yield. The state machine rechecks expected versions.
+            for i in heads {
+                let item = &mut batch[i];
+                item.object = Some(u.stat(&item.path).await.map_err(status)?.into());
             }
-            files += u64::from(file);
-            let existing = self.existing(m, &path).map_err(internal)?;
-            if let Some(n) = &existing {
-                if file != (n.version != 0) {
-                    return Err(Status::failed_precondition("namespace conflict"));
-                }
-                if mode == ImportMode::Lazy || !file || entry.etag.as_ref() == Some(&n.etag) {
-                    continue;
-                }
-            }
-            let expected = existing.map_or(0, |n| n.version);
-            let object = match (file, expected, entry.etag) {
-                (false, _, _) => None,
-                (true, 0, Some(etag)) => Some(Object {
-                    etag,
-                    size: entry.size,
-                    mtime: entry.mtime_ms.unwrap_or_default(),
-                }),
-                _ => Some(u.stat(&path).await.map_err(status)?.into()),
-            };
-            batch.push(ImportEntry {
-                mount: m.mount_id,
-                rev: m.mount_rev,
-                name: m.name.clone(),
-                block: m.block_size,
-                path,
-                expected,
-                object,
-            });
-            if batch.len() == 256 {
-                dirs += self.flush_import(m, u, &mut batch, mode).await?;
-            }
+            dirs += self.flush_import(m, u, &mut batch, mode).await?;
         }
-        dirs += self.flush_import(m, u, &mut batch, mode).await?;
         Ok((files, dirs))
     }
 
