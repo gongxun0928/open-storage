@@ -51,6 +51,8 @@
 
 ### 2.1 目录与磁盘
 
+**开发版格式变更。** Master 和 MetaStore 现在只读取带 `OSW1` 标记的[二进制 Raft WAL](write-path.md)。旧 JSON 日志不能原地升级。请保留旧集群的完整目录，用新目录部署新集群。不要单独移除 WAL 或混用新旧数据目录。
+
 | 内容 | 位置 | 要求 |
 | :--- | :--- | :--- |
 | Master 的 WAL 与快照 | `/data/open-store/master` | 本地 SSD，持久化目录；不要放 `/tmp`、tmpfs |
