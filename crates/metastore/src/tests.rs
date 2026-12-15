@@ -583,7 +583,8 @@ async fn exercise_followers(delete: bool) {
             .unwrap();
         nodes.push((client, kill, thread));
     }
-    for round in 0..2 {
+    // Initial import, confirmed Refresh immediately before the crash, then a new import.
+    for expected_version in [1, 3] {
         let write = ImportRequest {
             mount_id: 7,
             ufs_rel_path: "f".into(),
@@ -615,7 +616,7 @@ async fn exercise_followers(delete: bool) {
                     .unwrap()
                     .into_inner()
                     .file_version,
-                round + 1
+                expected_version
             );
         }
         if delete {
@@ -638,7 +639,7 @@ async fn exercise_followers(delete: bool) {
             break;
         }
         let c = &mut nodes[follower].0;
-        if round == 0 {
+        if expected_version == 1 {
             u.put("zz-cold", b"cold");
             let req = StatPathRequest {
                 path: "/models/zz-cold".into(),
@@ -667,7 +668,7 @@ async fn exercise_followers(delete: bool) {
             .await
             .unwrap()
             .into_inner();
-        assert_eq!(file.file_version, round + 1);
+        assert_eq!(file.file_version, expected_version);
         assert_eq!(
             c.get_attr(local_only(GetAttrRequest {
                 inode_id: file.inode_id
@@ -686,7 +687,19 @@ async fn exercise_followers(delete: bool) {
                 .inode_id,
             file.inode_id
         );
-        if round == 0 {
+        if expected_version == 1 {
+            let etag = u.put("f", b"before failover");
+            let published = nodes[leader]
+                .0
+                .refresh(RefreshRequest {
+                    inode_id: file.inode_id,
+                    expected_version: file.file_version,
+                })
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(published.file_version, 2);
+            assert_eq!(published.etag, etag);
             let (_, kill, thread) = nodes.remove(leader);
             kill.send(()).unwrap();
             thread.join().unwrap();
@@ -711,7 +724,7 @@ async fn exercise_followers(delete: bool) {
             })
             .await
             .unwrap();
-            assert_eq!(recovered, file);
+            assert_eq!(recovered, published);
             u.put("f", b"next version");
         }
     }
