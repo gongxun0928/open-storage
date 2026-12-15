@@ -4,7 +4,7 @@ use crate::{
 };
 use open_job::*;
 use open_proto::rpc::pb::{master::v1 as m, metastore::v1 as meta, worker::v1 as w};
-use std::{sync::Arc, time::Duration};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use tonic::{
     Request, Response, Status,
     transport::{Channel, Endpoint},
@@ -32,7 +32,10 @@ impl Service {
 
     fn scheduler(&self) -> JobScheduler {
         let master = Arc::new(self.clone());
-        let rpc = Arc::new(RpcClients(self.cfg.internal_token.clone()));
+        let rpc = Arc::new(RpcClients {
+            token: self.cfg.internal_token.clone(),
+            workers: Default::default(),
+        });
         JobScheduler::new(master.clone(), master, rpc.clone(), rpc)
     }
 }
@@ -276,7 +279,28 @@ impl m::job_service_server::JobService for Service {
         Ok(Response::new(m::CancelJobResponse {}))
     }
 }
-struct RpcClients(open_common::config::InternalToken);
+struct RpcClients {
+    token: open_common::config::InternalToken,
+    workers: parking_lot::Mutex<BTreeMap<String, (Duration, Channel)>>,
+}
+
+impl RpcClients {
+    async fn worker_channel(&self, addr: &str, timeout: Duration) -> Result<Channel, Status> {
+        // Endpoint timeouts apply to every RPC on the channel. A throttled
+        // transfer can need a different deadline even for the same worker.
+        if let Some((deadline, channel)) = self.workers.lock().get(addr)
+            && *deadline == timeout
+        {
+            return Ok(channel.clone());
+        }
+        let channel = channel(addr, timeout).await?;
+        self.workers
+            .lock()
+            .insert(addr.to_owned(), (timeout, channel.clone()));
+        Ok(channel)
+    }
+}
+
 async fn channel(addr: &str, timeout: Duration) -> Result<Channel, Status> {
     let url = if addr.contains("://") {
         addr.to_owned()
@@ -321,7 +345,7 @@ impl WorkerDispatcher for RpcClients {
             .insert("x-open-bandwidth-limit", limit.into());
         req.metadata_mut().insert("x-open-file-size", size.into());
         w::worker_control_service_client::WorkerControlServiceClient::new(
-            channel(addr, timeout).await?,
+            self.worker_channel(addr, timeout).await?,
         )
         .submit_task(req)
         .await?;
@@ -341,7 +365,7 @@ impl WorkerDispatcher for RpcClients {
 
 struct Listing<'a> {
     view: &'a View,
-    channels: std::collections::BTreeMap<String, Channel>,
+    channels: BTreeMap<String, Channel>,
 }
 impl Listing<'_> {
     async fn client(
@@ -397,7 +421,7 @@ impl MetaLister for RpcClients {
                     }),
                     page_token: cursor.token,
                 },
-                &self.0,
+                &self.token,
             ))
             .await?
             .into_inner();
@@ -412,6 +436,9 @@ impl MetaLister for RpcClients {
     }
 
     async fn page(&self, job: &JobRecord, view: &View) -> Result<Page, Status> {
+        // All tasks on this page use a single placement snapshot. Limit
+        // the connections to one page so stale workers cannot accumulate.
+        self.workers.lock().clear();
         let mut listing = Listing {
             view,
             channels: Default::default(),
@@ -461,7 +488,7 @@ impl MetaLister for RpcClients {
                 dir_id: dir,
                 page_token: token,
                 limit: 32,
-                include_attrs: false,
+                include_attrs: true,
             })
             .await?
             .into_inner();
@@ -471,16 +498,13 @@ impl MetaLister for RpcClients {
         let mut files = vec![];
         for e in page.entries {
             if e.kind() == meta::InodeType::File {
-                files.push(
-                    listing
-                        .client(e.inode_id)
-                        .await?
-                        .get_attr(meta::GetAttrRequest {
-                            inode_id: e.inode_id,
-                        })
-                        .await?
-                        .into_inner(),
-                );
+                // ReadDir already resolves the inode in the directory's read
+                // view. Keep the version, length and ETag from that same view.
+                let attr = e
+                    .attr
+                    .filter(|a| a.inode_id == e.inode_id && a.kind == e.kind)
+                    .ok_or_else(|| Status::data_loss("missing or inconsistent file attributes"))?;
+                files.push(attr);
             } else if job.recursive {
                 stack.push((e.inode_id, String::new()));
             }

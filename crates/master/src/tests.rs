@@ -552,7 +552,7 @@ fn reads_m1_snapshot_placement() {
 #[derive(Clone, Default)]
 struct JobPeers {
     release: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    loaded: std::sync::Arc<parking_lot::Mutex<Vec<u64>>>,
+    loaded: std::sync::Arc<parking_lot::Mutex<Vec<(u64, std::net::SocketAddr)>>>,
 }
 use open_proto::rpc::pb::{metastore::v1 as meta, worker::v1 as worker};
 use tonic::{Request, Response, Status};
@@ -586,26 +586,32 @@ impl meta::meta_service_server::MetaService for JobPeers {
         if !first && !self.release.load(std::sync::atomic::Ordering::SeqCst) {
             return Err(Status::unavailable("paused"));
         }
+        assert!(r.get_ref().include_attrs);
+        let entries = if first { 3..=3 } else { 4..=5 };
         Ok(Response::new(meta::ReadDirResponse {
-            entries: vec![meta::DirEntry {
-                inode_id: if first { 3 } else { 4 },
-                kind: meta::InodeType::File.into(),
-                ..Default::default()
-            }],
+            entries: entries
+                .map(|inode_id| meta::DirEntry {
+                    inode_id,
+                    kind: meta::InodeType::File.into(),
+                    attr: Some(meta::InodeAttr {
+                        inode_id,
+                        mount_id: 1,
+                        mount_rev: 1,
+                        kind: meta::InodeType::File.into(),
+                        size: 1,
+                        block_size: 1,
+                        file_version: inode_id,
+                        etag: format!("etag-{inode_id}"),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                })
+                .collect(),
             next_page_token: if first { "first".into() } else { String::new() },
         }))
     }
-    async fn get_attr(&self, r: Request<meta::GetAttrRequest>) -> TestRpc<meta::InodeAttr> {
-        Ok(Response::new(meta::InodeAttr {
-            inode_id: r.get_ref().inode_id,
-            mount_id: 1,
-            mount_rev: 1,
-            kind: meta::InodeType::File.into(),
-            size: 1,
-            block_size: 1,
-            file_version: 1,
-            ..Default::default()
-        }))
+    async fn get_attr(&self, _: Request<meta::GetAttrRequest>) -> TestRpc<meta::InodeAttr> {
+        unreachable!("job must use the attributes supplied with the directory page")
     }
     async fn import_page(
         &self,
@@ -626,7 +632,12 @@ impl worker::worker_control_service_server::WorkerControlService for JobPeers {
         &self,
         r: Request<worker::SubmitTaskRequest>,
     ) -> TestRpc<worker::SubmitTaskResponse> {
-        self.loaded.lock().push(r.get_ref().blocks[0].inode_id);
+        let block = &r.get_ref().blocks[0];
+        assert_eq!(block.file_version, block.inode_id);
+        assert_eq!(block.etag, format!("etag-{}", block.inode_id));
+        self.loaded
+            .lock()
+            .push((block.inode_id, r.remote_addr().unwrap()));
         Ok(Response::new(worker::SubmitTaskResponse {}))
     }
     async fn cancel_job(
@@ -803,9 +814,9 @@ async fn elected_successor_finishes_checkpointed_job() {
                     if info.state() == JobState::Succeeded {
                         let done = http_job(h).await;
                         assert_eq!(done["state"], "SUCCEEDED");
-                        assert_eq!(done["stats"]["completed_bytes"], 2);
+                        assert_eq!(done["stats"]["completed_bytes"], 3);
                         let p = info.progress.unwrap();
-                        assert_eq!((p.total_blocks, p.done_blocks, p.failed_blocks), (2, 2, 0));
+                        assert_eq!((p.total_blocks, p.done_blocks, p.failed_blocks), (3, 3, 0));
                         let url = format!("http://{}", h.addr());
                         let after = ClusterServiceClient::connect(url.clone())
                             .await
@@ -832,7 +843,15 @@ async fn elected_successor_finishes_checkpointed_job() {
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
-        assert_eq!(*peers.loaded.lock(), [3, 4]);
+        let loaded = peers.loaded.lock().clone();
+        assert_eq!(
+            loaded.iter().map(|&(id, _)| id).collect::<Vec<_>>(),
+            [3, 4, 5]
+        );
+        assert_eq!(
+            loaded[1].1, loaded[2].1,
+            "second page must reuse one connection"
+        );
         for h in masters {
             h.shutdown().await.unwrap();
         }
