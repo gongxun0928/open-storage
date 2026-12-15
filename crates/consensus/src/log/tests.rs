@@ -92,3 +92,32 @@ fn corrupt_record_before_wal_tail_fails_without_truncating() {
         assert_eq!(fs::read(first).unwrap(), damaged);
     }
 }
+
+#[test]
+fn wrong_format_is_rejected_without_truncation() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut wal = disk::Wal::open(dir.path(), 1024, Faults::default(), |_| Ok(())).unwrap();
+    let vote = Record::Vote(Vote::new_committed(2, 1));
+    wal.append(&serde_json::to_vec(&vote).unwrap(), false)
+        .unwrap();
+    drop(wal);
+    let path = &disk::numbered(dir.path(), "wal-").unwrap()[0].1;
+    let before = fs::read(path).unwrap();
+    let result = LogStore::open(dir.path(), 1024, Faults::default());
+    assert!(
+        matches!(result, Err(e) if e.kind()==io::ErrorKind::InvalidData && e.to_string().contains("OSW1"))
+    );
+    assert_eq!(fs::read(path).unwrap(), before);
+}
+
+#[test]
+fn replay_requires_exactly_one_complete_record() {
+    let mut bytes = Record::Truncate(7).encode().unwrap();
+    assert!(matches!(
+        Record::decode(&bytes).unwrap(),
+        Record::Truncate(7)
+    ));
+    assert!(Record::decode(&bytes[..bytes.len() - 1]).is_err());
+    bytes.push(0);
+    assert!(Record::decode(&bytes).is_err());
+}

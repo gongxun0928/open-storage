@@ -1,4 +1,5 @@
 use super::*;
+use bincode::Options;
 use openraft::{
     RaftLogReader, Vote,
     storage::{LogFlushed, LogState, RaftLogStorage},
@@ -27,6 +28,29 @@ enum Record {
     Truncate(u64),
     Checkpoint(Logs),
 }
+
+// A CRC-valid record from another format must stop recovery even at the tail.
+const WAL_FORMAT: &[u8; 4] = b"OSW1";
+
+impl Record {
+    fn encode(&self) -> io::Result<Vec<u8>> {
+        bincode::serialize(&(WAL_FORMAT, self)).map_err(io::Error::other)
+    }
+    fn decode(bytes: &[u8]) -> io::Result<Self> {
+        let payload = bytes.strip_prefix(WAL_FORMAT).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unsupported Raft WAL format, expected OSW1",
+            )
+        })?;
+        bincode::options()
+            .with_fixint_encoding()
+            .reject_trailing_bytes()
+            .deserialize(payload)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+    }
+}
+
 impl Logs {
     fn apply(&mut self, record: Record) {
         match record {
@@ -52,13 +76,13 @@ impl LogStore {
     pub fn open(dir: impl AsRef<Path>, segment_bytes: u64, faults: Faults) -> io::Result<Self> {
         let mut logs = Logs::default();
         let wal = disk::Wal::open(dir.as_ref(), segment_bytes, faults, |bytes| {
-            logs.apply(serde_json::from_slice(bytes)?);
+            logs.apply(Record::decode(bytes)?);
             Ok(())
         })?;
         Ok(Self(Arc::new(Mutex::new(Inner { wal, logs }))))
     }
     fn save(&self, record: Record) -> io::Result<()> {
-        let bytes = serde_json::to_vec(&record)?;
+        let bytes = record.encode()?;
         let mut inner = self.0.lock().unwrap();
         inner.wal.append(&bytes, false)?;
         inner.logs.apply(record);
@@ -155,7 +179,7 @@ impl RaftLogStorage<Config> for LogStore {
         });
         inner
             .wal
-            .append(&serde_json::to_vec(&record).map_err(storage_err)?, true)
+            .append(&record.encode().map_err(storage_err)?, true)
             .map_err(storage_err)?;
         inner.logs.apply(record);
         inner
