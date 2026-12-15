@@ -152,6 +152,7 @@ async fn start_configured(
         config.heavykeeper,
     ));
     db.hot = hot.clone();
+    let snapshots = db.snapshot.clone();
     let (node, transport) = raft::start(&config.raft, &config.data_dir, db.clone()).await?;
     #[cfg(test)]
     let controls = (node.clone(), transport.abort_handle(), db.clone());
@@ -187,9 +188,9 @@ async fn start_configured(
             .await;
         transport.abort();
         let _ = transport.await;
-        node.shutdown()
-            .await
-            .map_err(|e| Error::Consensus(e.to_string()))?;
+        let stopped = node.shutdown().await;
+        snapshots.stop().await;
+        stopped.map_err(|e| Error::Consensus(e.to_string()))?;
         res.map_err(|e| Error::Internal(e.to_string()))
     });
     Ok(MetaStoreHandle {

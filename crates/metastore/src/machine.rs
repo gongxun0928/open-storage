@@ -45,7 +45,17 @@ fn open_snapshot(meta: Meta, path: &std::path::Path) -> io::Result<Snapshot<Conf
 }
 impl RaftSnapshotBuilder<Config> for Store {
     async fn build_snapshot(&mut self) -> Result<Snapshot<Config>, Err> {
-        let _snapshot = self.snapshot.lock();
+        let store = self.clone();
+        tokio::task::spawn_blocking(move || store.build_local_snapshot())
+            .await
+            .map_err(|e| err(io::Error::other(e)))?
+    }
+}
+
+impl Store {
+    fn build_local_snapshot(&self) -> Result<Snapshot<Config>, Err> {
+        let _snapshot = self.snapshot.publish.blocking_lock();
+        self.snapshot.check_running().map_err(err)?;
         let db = &self.backend;
 
         let (meta, file_name, total_len, checksum) = {
@@ -61,7 +71,22 @@ impl RaftSnapshotBuilder<Config> for Store {
             let final_path = self.snapshot_dir.join(&file_name);
             let (tmp_path, total_len, checksum) =
                 write_snapshot_records(&self.snapshot_dir, &file_name, |start| {
+                    #[cfg(test)]
+                    if start != b"d"
+                        && let Some(probe) = self.snapshot.between_pages.get()
+                    {
+                        probe();
+                    }
+                    self.snapshot.check_running()?;
                     view.scan(start, b"", SNAPSHOT_BATCH_SIZE)
+                })
+                .and_then(|output| {
+                    // Once renamed, finish publishing the descriptor atomically.
+                    self.snapshot.check_running()?;
+                    Ok(output)
+                })
+                .inspect_err(|_| {
+                    let _ = std::fs::remove_file(final_path.with_extension("tmp"));
                 })
                 .map_err(err)?;
             self.faults.check(CrashPoint::BeforeRename).map_err(err)?;
@@ -175,7 +200,7 @@ impl RaftStateMachine<Config> for Store {
             return Err(err(io::Error::other("snapshot position mismatch")));
         }
 
-        let _install = self.snapshot.lock();
+        let _install = self.snapshot.publish.lock().await;
         self.faults.check(CrashPoint::BeforeRename).map_err(err)?;
         std::fs::rename(&tmp_path, &final_path).map_err(err)?;
         self.faults.check(CrashPoint::AfterRename).map_err(err)?;

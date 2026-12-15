@@ -15,7 +15,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 
@@ -458,6 +458,35 @@ impl SnapshotEpoch {
     }
 }
 
+// OpenRaft launches snapshot builders independently of its core task.
+// Only stop local builds after that core has exited. Installations still
+// finish under the same publication lock.
+#[derive(Default)]
+pub(crate) struct Snapshots {
+    pub publish: tokio::sync::Mutex<()>,
+    #[cfg(test)]
+    pub between_pages: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
+    stopping: AtomicBool,
+}
+
+impl Snapshots {
+    pub async fn stop(&self) {
+        self.stopping.store(true, Ordering::Release);
+        // Wait for an active builder to drop its view and temporary file.
+        drop(self.publish.lock().await);
+    }
+
+    pub fn check_running(&self) -> io::Result<()> {
+        if self.stopping.load(Ordering::Acquire) {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "snapshot stopped",
+            ));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone)]
 pub struct Store {
     pub(crate) epoch: Arc<SnapshotEpoch>,
@@ -465,7 +494,7 @@ pub struct Store {
     pub probe: crate::tests::snapshot::Hook,
     pub backend: Arc<dyn MetaBackendStore>,
     pub(crate) hot: Arc<crate::hot::Hot>,
-    pub snapshot: Arc<parking_lot::Mutex<()>>,
+    pub snapshot: Arc<Snapshots>,
     pub(crate) snapshot_dir: PathBuf,
     pub faults: Faults,
 }
