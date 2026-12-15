@@ -1311,3 +1311,6 @@ async fn replayed_import_page_does_not_hide_unfinished_children() {
 
 mod durability;
 pub(crate) mod snapshot;
+
+#[cfg(target_os = "linux")]
+mod capacity;
