@@ -165,3 +165,6 @@ impl RaftLogStorage<Config> for LogStore {
             .map_err(storage_err)
     }
 }
+
+#[cfg(test)]
+mod tests;
