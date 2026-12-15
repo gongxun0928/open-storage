@@ -93,6 +93,14 @@ async fn exchange(
     frame::read_block(stream, request_id, request.length).await
 }
 
+fn disconnected(kind: io::ErrorKind) -> bool {
+    use io::ErrorKind::*;
+    matches!(
+        kind,
+        UnexpectedEof | BrokenPipe | ConnectionReset | ConnectionAborted | NotConnected
+    )
+}
+
 /// The workers the client reads from, each with a pool of its own.
 pub(crate) struct DataPlane {
     connect_limit: Duration,
@@ -123,12 +131,8 @@ impl DataPlane {
     /// for the read timeout. The cached topology may name a worker that does.
     pub async fn read_block(&self, data_addr: &str, request: &ReadBlockReq) -> Result<Bytes> {
         let request_id = self.request_ids.fetch_add(1, Ordering::Relaxed) + 1;
-        let answer = match timeout(
-            self.read_limit,
-            self.pool(data_addr).exchange(request_id, request),
-        )
-        .await
-        {
+        let pool = self.pool(data_addr);
+        let answer = match timeout(self.read_limit, pool.exchange(request_id, request)).await {
             Ok(answer) => answer,
             Err(_) => {
                 return Err(rpc::unreachable(format!(
@@ -146,6 +150,16 @@ impl DataPlane {
             // again would end the same way.
             Err(io) if io.kind() == io::ErrorKind::InvalidData => {
                 Err(Error::Protocol(io.to_string()))
+            }
+            Err(io) if disconnected(io.kind()) => {
+                // A worker may restart at the same address. Give topology
+                // retry a fresh pool instead of a second closed idle socket.
+                // A late failure from the old pool must spare its replacement.
+                let mut pools = self.pools.lock();
+                if pools.get(data_addr).is_some_and(|p| Arc::ptr_eq(p, &pool)) {
+                    pools.remove(data_addr);
+                }
+                Err(io.into())
             }
             Err(io) => Err(io.into()),
         }
@@ -168,5 +182,58 @@ impl DataPlane {
                 })
             })
             .clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mock::MockWorker;
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn a_late_disconnect_spares_the_replacement_pool() {
+        let plane = DataPlane::new(Duration::from_secs(1), Duration::from_secs(1));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let request = ReadBlockReq::default();
+        let (result, replacement) = tokio::join!(plane.read_block(&addr, &request), async {
+            let (mut stream, _) = timeout(Duration::from_secs(1), listener.accept())
+                .await
+                .unwrap()
+                .unwrap();
+            Frame::read_from(&mut stream).await.unwrap();
+            plane.retain(|_| false);
+            plane.pool(&addr)
+        });
+        assert!(matches!(result, Err(Error::Io(_))));
+        assert!(Arc::ptr_eq(&replacement, &plane.pool(&addr)));
+    }
+
+    #[tokio::test]
+    async fn a_worker_refusal_does_not_discard_other_sockets() {
+        let plane = DataPlane::new(Duration::from_secs(1), Duration::from_secs(1));
+        let worker = MockWorker::new();
+        let addr = worker.serve().await;
+        let pool = plane.pool(&addr);
+        for status in [
+            FrameStatus::StaleVersion,
+            FrameStatus::OutOfRange,
+            FrameStatus::IoError,
+        ] {
+            worker.fail(0, 0, 0, status);
+            let err = plane
+                .read_block(&addr, &ReadBlockReq::default())
+                .await
+                .unwrap_err();
+            assert!(matches!(
+                (status, err),
+                (FrameStatus::StaleVersion, Error::StaleVersion(_))
+                    | (FrameStatus::OutOfRange, Error::OutOfRange(_))
+                    | (FrameStatus::IoError, Error::Io(_))
+            ));
+            assert!(Arc::ptr_eq(&pool, &plane.pool(&addr)));
+        }
+        worker.stop();
     }
 }

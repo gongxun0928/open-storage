@@ -1047,6 +1047,38 @@ async fn a_worker_that_went_away_is_replaced_from_a_fresh_topology() {
 }
 
 #[tokio::test]
+async fn a_restart_at_the_same_address_retries_the_original_range_on_a_new_socket() {
+    let cluster = Cluster::start(1, workers(1), 16).await;
+    let store = &cluster.meta[0];
+    let worker = &cluster.workers[0];
+    let ds = store.dir(ROOT_INODE_ID, "ds");
+    let f = overwrite(store, worker, ds, "f", 16, 16, 1);
+    let fs = cluster.connect().await;
+    let file = fs.open("/ds/f").await.unwrap();
+
+    // Leave two sockets idle. Dropping just the first bad one would spend
+    // the only retry on the other dead connection.
+    let (a, b) = tokio::join!(file.read_at(1, 4), file.read_at(2, 3));
+    assert_eq!(a.unwrap()[..], f.old[1..5]);
+    assert_eq!(b.unwrap()[..], f.old[2..5]);
+    assert_eq!(worker.connections(), 2);
+    fs.refresh(f.inode, 1).await.unwrap();
+    worker.disconnect().await;
+
+    assert_eq!(file.read_at(3, 4).await.unwrap()[..], f.old[3..7]);
+    assert_eq!(worker.connections(), 3);
+    assert_eq!(cluster.master.topology_calls(), 2);
+    assert_eq!(since(worker, 2), [(0, 3, 4)]);
+    assert_eq!(worker.requests()[2].file_version, 1);
+    assert!(matches!(
+        file.read_at(8, 1).await,
+        Err(Error::StaleVersion(_))
+    ));
+    assert_eq!(cluster.master.topology_calls(), 2);
+    assert_eq!(fs.read_all("/ds/f").await.unwrap()[..], f.new[..]);
+}
+
+#[tokio::test]
 async fn a_hung_worker_is_given_up_on_after_the_read_timeout() {
     let hung = MockWorker::silent();
     let cluster = Cluster::start(1, vec![hung.clone(), MockWorker::new()], 16).await;

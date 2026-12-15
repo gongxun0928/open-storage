@@ -1039,6 +1039,17 @@ impl MockWorker {
         self.0.connections.load(Ordering::SeqCst)
     }
 
+    /// Drop established sockets while keeping the same listening address.
+    #[cfg(test)]
+    pub(crate) async fn disconnect(&self) {
+        // The first task accepts connections. Each later task owns one socket.
+        let connections = self.0.tasks.lock().split_off(1);
+        for task in connections {
+            task.abort();
+            let _ = task.await;
+        }
+    }
+
     /// Stops listening and drops every open connection, as a killed worker does.
     pub fn stop(&self) {
         for task in self.0.tasks.lock().drain(..) {
