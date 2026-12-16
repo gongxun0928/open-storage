@@ -1,6 +1,9 @@
 //! End-to-end metadata benchmark. Only the S3 origin is synthetic.
 #![cfg(feature = "all-in-one")]
 
+#[path = "import_perf/stat.rs"]
+mod stat;
+
 use anyhow::{Result, ensure};
 use axum::{
     Router,
@@ -55,27 +58,36 @@ impl Source {
 
 async fn list(State(s): State<Arc<Source>>, Query(q): Query<HashMap<String, String>>) -> Response {
     s.lists.fetch_add(1, Relaxed);
-    if q.get("prefix").map(String::as_str) != Some("tree/") {
-        return StatusCode::BAD_REQUEST.into_response();
-    }
+    let (prefix, count) = match q.get("prefix").map(String::as_str) {
+        Some("tree/") => ("tree/", s.count),
+        Some("warm/") => ("warm/", stat::HOT),
+        _ => return StatusCode::BAD_REQUEST.into_response(),
+    };
+    let path = |i| {
+        if prefix == "warm/" {
+            format!("warm/f{i:08}")
+        } else {
+            s.path(i)
+        }
+    };
     let start = q.get("start-after").map_or(0, |k| {
         k.rsplit_once('f').unwrap().1.parse::<usize>().unwrap() + 1
     });
-    let end = s.count.min(start + 1000);
+    let end = count.min(start + 1000);
     let mut xml = format!(
-        "<ListBucketResult><Name>bucket</Name><Prefix>tree/</Prefix><IsTruncated>{}</IsTruncated>",
-        end < s.count
+        "<ListBucketResult><Name>bucket</Name><Prefix>{prefix}</Prefix><IsTruncated>{}</IsTruncated>",
+        end < count
     );
     for i in start..end {
         write!(
             xml,
             "<Contents><Key>{}</Key><Size>4096</Size><ETag>\"{i:032x}\"</ETag>\
              <LastModified>2026-12-01T00:00:00Z</LastModified></Contents>",
-            s.path(i)
+            path(i)
         )
         .unwrap();
     }
-    if end < s.count {
+    if end < count {
         write!(xml, "<NextContinuationToken>{end}</NextContinuationToken>").unwrap();
     }
     xml.push_str("</ListBucketResult>");
@@ -160,15 +172,27 @@ async fn verify(fs: &CacheFileSystem, source: &Source) -> Result<()> {
     Ok(())
 }
 
-async fn run(race: bool) -> Result<()> {
+enum Case {
+    Import,
+    Race,
+    Mixed,
+}
+
+async fn run(case: Case) -> Result<()> {
+    let race = matches!(case, Case::Race);
+    let mixed = matches!(case, Case::Mixed);
     let arg = |k: &str, n: usize| {
-        if race {
+        if race || mixed {
             n
         } else {
             std::env::var(format!("IMPORT_{k}")).map_or(n, |s| s.parse().unwrap())
         }
     };
-    let count = if race { 3 } else { arg("FILES", 100_000) };
+    let count = match case {
+        Case::Race => 3,
+        Case::Mixed => 1_000_000,
+        Case::Import => arg("FILES", 100_000),
+    };
     let depth = arg("DEPTH", 1);
     let readers = arg("READERS", 0);
     let refresh = arg("REFRESH", 0);
@@ -218,7 +242,7 @@ async fn run(race: bool) -> Result<()> {
     mc.raft.peers.insert(1, addr);
     drop(reserved);
     let meta = open_metastore::start(mc).await?;
-    let fs = CacheFileSystem::connect(client).await?;
+    let fs = CacheFileSystem::connect(client.clone()).await?;
     let mount = fs
         .create_mount(
             "dataset",
@@ -234,6 +258,10 @@ async fn run(race: bool) -> Result<()> {
         .await?;
     if race {
         fs.import(mount.mount_id, &source.path(0), false).await?;
+    }
+    if mixed {
+        ensure!(fs.import(mount.mount_id, "warm/", true).await?.files == stat::HOT as u64);
+        stat::window(&client, &fs, None).await?;
     }
     if readers > 0 || refresh > 0 {
         fs.import(mount.mount_id, "hot", false).await?;
@@ -276,6 +304,9 @@ async fn run(race: bool) -> Result<()> {
             source.lists.store(0, Relaxed);
             let start = Instant::now();
             let job = fs.import_async("/dataset/tree/").await?;
+            if mixed {
+                stat::window(&client, &fs, Some(job.job_id)).await?;
+            }
             if let Some(race) = &source.race {
                 timeout(Duration::from_secs(5), race.parked.notified())
                     .await
@@ -361,10 +392,16 @@ async fn run(race: bool) -> Result<()> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 12)]
 #[ignore = "physical-machine Import benchmark"]
 async fn import_perf() -> Result<()> {
-    timeout(Duration::from_secs(600), run(false)).await?
+    timeout(Duration::from_secs(600), run(Case::Import)).await?
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_import_preserves_winner_and_retries_siblings() -> Result<()> {
-    timeout(Duration::from_secs(15), run(true)).await?
+    timeout(Duration::from_secs(15), run(Case::Race)).await?
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 48)]
+#[ignore = "physical-machine SDK StatPath and Import benchmark"]
+async fn stat_during_import() -> Result<()> {
+    timeout(Duration::from_secs(300), run(Case::Mixed)).await?
 }

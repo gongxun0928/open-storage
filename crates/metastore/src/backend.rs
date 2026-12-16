@@ -490,9 +490,12 @@ impl Snapshots {
 #[derive(Clone)]
 pub struct Store {
     pub(crate) epoch: Arc<SnapshotEpoch>,
+    pub(crate) adding: Arc<RwLock<Option<crate::machine::Additions>>>,
     pub(crate) prepared: Arc<parking_lot::Mutex<Option<crate::machine::PreparedImport>>>,
     #[cfg(test)]
     pub probe: crate::tests::snapshot::Hook,
+    #[cfg(test)]
+    pub apply_gate: Arc<std::sync::OnceLock<crate::tests::durability::ApplyGate>>,
     pub backend: Arc<dyn MetaBackendStore>,
     pub(crate) hot: Arc<crate::hot::Hot>,
     pub snapshot: Arc<Snapshots>,
@@ -608,9 +611,12 @@ impl Store {
         }
         Ok(Self {
             epoch: Default::default(),
+            adding: Default::default(),
             prepared: Default::default(),
             #[cfg(test)]
             probe: Default::default(),
+            #[cfg(test)]
+            apply_gate: Default::default(),
             backend: db.into(),
             hot: Default::default(),
             snapshot: Default::default(),

@@ -127,8 +127,12 @@ pub fn apply(db: &dyn ReadView, batch: &mut Records, cmd: Command) -> io::Result
             }
             Ok(Ok(Reply::Imported(0)))
         }
-        Command::ImportBatch(mut entries) => import(db, batch, &mut entries),
-        Command::Import(mut entry) => import(db, batch, std::slice::from_mut(&mut entry)),
+        Command::ImportBatch(mut entries) => {
+            Ok(import(db, batch, &mut entries)?.map(Imported::reply))
+        }
+        Command::Import(mut entry) => {
+            Ok(import(db, batch, std::slice::from_mut(&mut entry))?.map(Imported::reply))
+        }
         Command::Refresh {
             id,
             expected,
@@ -147,16 +151,29 @@ pub fn apply(db: &dyn ReadView, batch: &mut Records, cmd: Command) -> io::Result
     }
 }
 
+pub(crate) struct Imported {
+    dirs: u64,
+    // If present, every pre-existing inode and dentry is unchanged.
+    pub first_new: Option<u64>,
+}
+
+impl Imported {
+    pub fn reply(self) -> Reply {
+        Reply::Imported(self.dirs)
+    }
+}
+
 // Only adjacent siblings in one atomic command share a resolved parent. A
 // different mount (including a rebound name) always starts at the root.
-fn import(
+pub(crate) fn import(
     db: &dyn ReadView,
     batch: &mut Records,
     entries: &mut [ImportEntry],
-) -> io::Result<Outcome> {
+) -> io::Result<Result<Imported, String>> {
     let mut next =
         staged::<u64>(db, batch, b"next")?.ok_or_else(|| io::Error::other("missing allocator"))?;
     let first = next;
+    let mut first_new = Some(first);
     let mut dirs = 0;
     for siblings in entries.chunk_by_mut(|a, b| {
         !a.path.is_empty()
@@ -195,6 +212,7 @@ fn import(
                     // A deleted mount name may be rebound to a newer id. A delayed
                     // command from the old mount must never reclaim it.
                     if parent == ROOT_INODE_ID && n.mount < mount {
+                        first_new = None;
                         None
                     } else {
                         Some(n)
@@ -211,6 +229,8 @@ fn import(
                         parent = n.id;
                         continue;
                     }
+                    // Updating an existing file can change any cached attribute.
+                    first_new = None;
                     n
                 } else {
                     let id = next;
@@ -248,7 +268,7 @@ fn import(
     if next != first {
         batch.insert(b"next".to_vec(), encode(&next)?);
     }
-    Ok(Ok(Reply::Imported(dirs)))
+    Ok(Ok(Imported { dirs, first_new }))
 }
 
 #[cfg(test)]
@@ -278,16 +298,19 @@ mod tests {
         let store = Store::open(MetaBackend::Memory, dir.path()).unwrap();
         let db = store.backend.as_ref();
         let mut rows = Records::new();
-        let import = Command::ImportBatch(vec![
+        let mut entries = [
             file(1, "a/old"),
             file(2, "a/one"),
             file(2, "a/two"),
             file(2, "b/one"),
             file(2, "a/three"),
-        ]);
+        ];
         assert!(matches!(
-            apply(db, &mut rows, import).unwrap(),
-            Ok(Reply::Imported(5))
+            import(db, &mut rows, &mut entries).unwrap(),
+            Ok(Imported {
+                dirs: 5,
+                first_new: None
+            })
         ));
         let child = |id, name: &str| staged::<u64>(db, &rows, &child_key(id, name)).unwrap();
         let mount = child(ROOT_INODE_ID, "ds").unwrap();

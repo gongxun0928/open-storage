@@ -91,7 +91,7 @@ export CARGO_PROFILE_RELEASE_OPT_LEVEL=2
 cargo test --release --locked -p open-consensus -p open-metastore -p open-master --lib
 cargo test --release --locked -p open-store --test import_perf
 run_import() {
-    cargo test --release --locked -p open-store --test import_perf -- --ignored --nocapture
+    cargo test --release --locked -p open-store --test import_perf -- --ignored --exact import_perf --nocapture
 }
 IMPORT_FILES=1000000 IMPORT_PASSES=2 run_import
 IMPORT_FILES=100000 IMPORT_DEPTH=0 IMPORT_PASSES=2 run_import

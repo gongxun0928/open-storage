@@ -169,6 +169,175 @@ async fn snapshot_install_invalidates_preparation_even_at_same_position() {
     assert_eq!(rows(&db), before);
 }
 
+// Stop the serial applier after Raft has committed, before touching RocksDB.
+#[derive(Default)]
+pub(crate) struct ApplyGate {
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
+impl ApplyGate {
+    pub async fn pause(&self) {
+        self.entered.notify_one();
+        tokio::time::timeout(Duration::from_secs(5), self.release.notified())
+            .await
+            .unwrap();
+    }
+
+    async fn entered(&self) {
+        tokio::time::timeout(Duration::from_secs(2), self.entered.notified())
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn visibility_during_committed_import() {
+    use tokio::time::timeout;
+
+    let (master_addr, server) = registry().await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = MetaStoreConfig {
+        listen_addr: "127.0.0.1:0".parse().unwrap(),
+        backend: MetaBackend::RocksDb,
+        master_addr,
+        data_dir: dir.path().into(),
+        ..Default::default()
+    };
+    cfg.raft.peers.insert(1, cfg.listen_addr);
+    let u = Arc::new(open_ufs::MockUfs::new());
+    u.put("hot/f", b"original");
+    let h = start_with_ufs_factory(cfg, Arc::new(move |_| Ok(u.clone())))
+        .await
+        .unwrap();
+    let mut c = MetaServiceClient::connect(format!("http://{}", h.addr()))
+        .await
+        .unwrap();
+    c.import(ImportRequest {
+        mount_id: 7,
+        ufs_rel_path: "hot/f".into(),
+        recursive: false,
+    })
+    .await
+    .unwrap();
+    let path = |name: &str| StatPathRequest {
+        path: format!("/models/hot/{name}"),
+        root_shard_end: 0,
+    };
+    let old = c.stat_path(path("f")).await.unwrap().into_inner();
+    let gate = h.store.apply_gate.get_or_init(Default::default);
+    let write = |request: Vec<u8>| {
+        let node = h.node.clone();
+        tokio::spawn(async move {
+            let reply = node.client_write(request).await.unwrap();
+            assert!(decode::<Outcome>(&reply.data).unwrap().is_ok());
+        })
+    };
+    let blocked = Duration::from_millis(50);
+
+    let add = Command::ImportBatch(vec![import("hot/g", 0)]);
+    let writer = write(h.store.proposal(add).unwrap());
+    gate.entered().await;
+    let (read, applied) = h.node.get_read_log_id().await.unwrap();
+    let index = read.unwrap().index;
+    assert_eq!(applied.unwrap().index + 1, index);
+    assert_eq!(h.store.adding.read().unwrap().index, index);
+    assert_eq!(
+        timeout(Duration::from_secs(1), c.stat_path(path("f")))
+            .await
+            .unwrap()
+            .unwrap()
+            .into_inner(),
+        old
+    );
+    let mut c2 = c.clone();
+    let mut new = Box::pin(c2.stat_path(path("g")));
+    assert!(timeout(blocked, &mut new).await.is_err());
+    let mut c3 = c.clone();
+    let mut directory = Box::pin(c3.stat_path(path("")));
+    assert!(timeout(blocked, &mut directory).await.is_err());
+    let mut c4 = c.clone();
+    let mut other_rpc = Box::pin(c4.get_attr(GetAttrRequest {
+        inode_id: old.inode_id,
+    }));
+    assert!(timeout(blocked, &mut other_rpc).await.is_err());
+
+    // A second committed log index is outside the first batch's proof.
+    // Its preparation is stale by the time the first commit finishes.
+    let change = Command::ImportBatch(vec![import("hot/x", 0), import("hot/f", 1)]);
+    let overwrite = write(h.store.proposal(change).unwrap());
+    timeout(Duration::from_secs(1), async {
+        while h.node.get_read_log_id().await.unwrap().0.unwrap().index == index {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let mut pending = Box::pin(c.stat_path(path("f")));
+    assert!(timeout(blocked, &mut pending).await.is_err());
+    gate.release.notify_one();
+    writer.await.unwrap();
+    gate.entered().await;
+    assert!(h.store.adding.read().is_none());
+    assert!(timeout(blocked, &mut pending).await.is_err());
+    gate.release.notify_one();
+    overwrite.await.unwrap();
+    let changed = pending.await.unwrap().into_inner();
+    assert_eq!(changed.inode_id, old.inode_id);
+    assert_eq!(
+        (changed.file_version, changed.size, changed.etag.as_str()),
+        (2, 200, "etag-2")
+    );
+    assert_eq!(new.await.unwrap().into_inner().etag, "etag-1");
+    assert_eq!(directory.await.unwrap().into_inner().file_version, 0);
+    let attr = other_rpc.await.unwrap().into_inner();
+    assert_eq!(attr.inode_id, old.inode_id);
+
+    // Replay without a prepared batch must wait even for pure additions.
+    let replay = write(encode(&Command::ImportBatch(vec![import("hot/h", 0)])).unwrap());
+    gate.entered().await;
+    assert!(h.store.adding.read().is_none());
+    let mut read = Box::pin(c.stat_path(path("f")));
+    assert!(timeout(blocked, &mut read).await.is_err());
+    gate.release.notify_one();
+    replay.await.unwrap();
+    assert_eq!(read.await.unwrap().into_inner(), changed);
+
+    // Even a valid preparation cannot authorize a mixed batch or Refresh.
+    for (version, command) in [
+        (
+            3,
+            Command::ImportBatch(vec![import("hot/y", 0), import("hot/f", 2)]),
+        ),
+        (
+            4,
+            Command::Refresh {
+                id: old.inode_id,
+                expected: 3,
+                rev: 3,
+                object: object(4),
+            },
+        ),
+    ] {
+        let request = h.store.proposal(command).unwrap();
+        if version == 3 {
+            assert!(h.store.prepared.lock().is_some());
+        }
+        let writer = write(request);
+        gate.entered().await;
+        assert!(h.store.adding.read().is_none());
+        let mut read = Box::pin(c.stat_path(path("f")));
+        assert!(timeout(blocked, &mut read).await.is_err());
+        gate.release.notify_one();
+        writer.await.unwrap();
+        let a = read.await.unwrap().into_inner();
+        assert_eq!(a.file_version, version);
+        assert_eq!(a.etag, format!("etag-{version}"));
+    }
+    h.shutdown().await.unwrap();
+    server.abort();
+}
+
 // Fail just before handing the complete write batch to RocksDB.
 struct FailCommit(Arc<dyn MetaBackendStore>);
 impl ReadView for FailCommit {
@@ -204,6 +373,11 @@ async fn backend_failure_does_not_advance_applied_position() {
         .unwrap();
     let before = rows(&db);
     db.backend = Arc::new(FailCommit(db.backend.clone()));
+    let add = || Command::ImportBatch(vec![import("new/file", 0)]);
+    db.proposal(add()).unwrap();
+    assert!(db.apply([entry(2, add())]).await.is_err());
+    assert!(db.adding.read().is_none());
+    assert_eq!(rows(&db), before);
     let batch = || Command::ImportBatch(vec![import("file", 1), import("new/file", 0)]);
     db.proposal(batch()).unwrap();
     assert!(db.prepared.lock().is_some());
