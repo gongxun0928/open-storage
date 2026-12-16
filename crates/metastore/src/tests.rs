@@ -738,6 +738,33 @@ async fn exercise_followers(delete: bool) {
             file.inode_id
         );
         if expected_version == 1 {
+            // Several simultaneous proposals contend for the same allocator.
+            // Retain the expected objects through the election below.
+            let mut writers = tokio::task::JoinSet::new();
+            let mut objects = Vec::new();
+            for i in 0..8 {
+                let prefix = format!("z-batches/{i}/");
+                for j in 0..8 {
+                    let path = format!("{prefix}f{j}");
+                    objects.push((path.clone(), u.put(&path, [i as u8, j as u8])));
+                }
+                let mut writer = nodes[leader].0.clone();
+                writers.spawn(async move {
+                    writer
+                        .import(ImportRequest {
+                            mount_id: 7,
+                            ufs_rel_path: prefix,
+                            recursive: true,
+                        })
+                        .await
+                        .unwrap()
+                        .into_inner()
+                        .imported_files
+                });
+            }
+            while let Some(n) = writers.join_next().await {
+                assert_eq!(n.unwrap(), 8);
+            }
             let etag = u.put("f", b"before failover");
             let published = nodes[leader]
                 .0
@@ -775,6 +802,32 @@ async fn exercise_followers(delete: bool) {
             .await
             .unwrap();
             assert_eq!(recovered, published);
+            // Change the source so a lazy lookup cannot mask a lost row.
+            let mut ids = std::collections::HashSet::new();
+            for (path, etag) in objects {
+                u.put(&path, b"changed");
+                let mut previous = None;
+                for (client, _, _) in &mut nodes {
+                    let attr = client
+                        .stat_path(local_only(StatPathRequest {
+                            path: format!("/models/{path}"),
+                            root_shard_end: 0,
+                        }))
+                        .await
+                        .unwrap()
+                        .into_inner();
+                    assert_eq!(
+                        (&attr.ufs_rel_path, &attr.etag, attr.file_version),
+                        (&path, &etag, 1)
+                    );
+                    if let Some(id) = previous {
+                        assert_eq!(id, attr.inode_id);
+                    } else {
+                        assert!(ids.insert(attr.inode_id));
+                        previous = Some(attr.inode_id);
+                    }
+                }
+            }
             u.put("f", b"next version");
         }
     }

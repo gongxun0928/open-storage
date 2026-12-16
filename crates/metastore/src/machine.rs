@@ -117,6 +117,62 @@ impl Store {
         open_snapshot(meta, &self.snapshot_dir.join(&file_name)).map_err(err)
     }
 }
+
+// A local hint for the next log entry. The replicated command is unchanged.
+// Followers, recovery and concurrent writers can always run tree::apply.
+pub(crate) struct PreparedImport {
+    previous: Id,
+    epoch: u64,
+    request: Vec<u8>,
+    rows: Records,
+    reply: Vec<u8>,
+}
+
+impl Store {
+    pub(crate) fn proposal(&self, cmd: Command) -> io::Result<Vec<u8>> {
+        let request = encode(&cmd)?;
+        // Only one batch can immediately follow the current position. Avoid
+        // queuing writers behind speculative work, or blocking the applier.
+        if matches!(cmd, Command::ImportBatch(_))
+            && let Some(mut slot) = self.prepared.try_lock()
+        {
+            *slot = self.prepare_import(&request, cmd);
+        }
+        Ok(request)
+    }
+
+    fn prepare_import(&self, request: &[u8], cmd: Command) -> Option<PreparedImport> {
+        // Get the applied ID and every tree key from the same snapshot.
+        // A failed speculative read must not fail or acknowledge a proposal.
+        let epoch = self.epoch.begin_read()?;
+        let view = self.backend.view();
+        let previous = fetch(view.as_ref(), b"last").ok()??;
+        let mut rows = Records::new();
+        let outcome = apply(view.as_ref(), &mut rows, cmd).ok()?;
+        if outcome.is_err() || !self.epoch.valid(epoch) {
+            return None;
+        }
+        Some(PreparedImport {
+            previous,
+            epoch,
+            request: request.to_vec(),
+            rows,
+            reply: encode(&outcome).ok()?,
+        })
+    }
+
+    fn take_prepared(&self, index: u64, request: &[u8]) -> Option<PreparedImport> {
+        let candidate = self.prepared.try_lock()?.take()?;
+        // Raft serializes Apply and snapshot installation. Compare the full
+        // preceding LogId, even when the index matches, before reusing IDs.
+        (candidate.previous.index.checked_add(1)? == index
+            && candidate.request == request
+            && self.epoch.valid(candidate.epoch)
+            && fetch::<Id>(self.backend.as_ref(), b"last").ok()?? == candidate.previous)
+            .then_some(candidate)
+    }
+}
+
 impl RaftStateMachine<Config> for Store {
     type SnapshotBuilder = Self;
     async fn get_snapshot_builder(&mut self) -> Self {
@@ -144,12 +200,17 @@ impl RaftStateMachine<Config> for Store {
                     vec![]
                 }
                 EntryPayload::Normal(bytes) => {
-                    let cmd: Command = decode(&bytes).map_err(err)?;
-                    let reply = apply(db.as_ref(), &mut batch, cmd).map_err(err)?;
-                    if reply.is_err() {
-                        batch.clear()
+                    if let Some(prepared) = self.take_prepared(e.log_id.index, &bytes) {
+                        batch = prepared.rows;
+                        prepared.reply
+                    } else {
+                        let reply = apply(db.as_ref(), &mut batch, decode(&bytes).map_err(err)?)
+                            .map_err(err)?;
+                        if reply.is_err() {
+                            batch.clear()
+                        }
+                        encode(&reply).map_err(err)?
                     }
-                    encode(&reply).map_err(err)?
                 }
             };
             batch.insert(b"last".to_vec(), encode(&e.log_id).map_err(err)?);

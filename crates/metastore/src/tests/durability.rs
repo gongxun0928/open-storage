@@ -99,10 +99,82 @@ async fn late_batch_conflict_advances_only_applied_position() {
     assert_eq!(file(&db).version, 2);
 }
 
+#[tokio::test]
+async fn prepared_batch_matches_replay_and_loses_to_an_intervening_writer() {
+    for kind in [MetaBackend::Memory, MetaBackend::RocksDb] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut leader = Store::open(kind, &dir.path().join("leader")).unwrap();
+        let mut replay = Store::open(kind, &dir.path().join("replay")).unwrap();
+        let seed = entry(1, Command::Import(import("file", 0)));
+        for db in [&mut leader, &mut replay] {
+            db.apply([seed.clone()]).await.unwrap();
+        }
+
+        let batch = || Command::ImportBatch(vec![import("file", 1), import("a/one", 0)]);
+        let request = leader.proposal(batch()).unwrap();
+        assert_eq!(request, encode(&batch()).unwrap());
+        assert!(leader.prepared.lock().is_some());
+        assert_eq!(rows(&leader), rows(&replay));
+        let next = entry(2, batch());
+        assert_eq!(
+            leader.apply([next.clone()]).await.unwrap(),
+            replay.apply([next]).await.unwrap()
+        );
+        assert!(leader.prepared.lock().is_none());
+        assert_eq!(rows(&leader), rows(&replay));
+        assert_eq!(file(&leader).version, 2);
+
+        // The second proposal takes the slot but the first wins the log
+        // position. Neither the speculative allocator nor its CAS can leak.
+        let winner = || Command::ImportBatch(vec![import("file", 2), import("b/two", 0)]);
+        let loser = || Command::ImportBatch(vec![import("c/three", 0), import("file", 2)]);
+        leader.proposal(winner()).unwrap();
+        leader.proposal(loser()).unwrap();
+        let entries = [entry(3, winner()), entry(4, loser())];
+        let replies = leader.apply(entries.clone()).await.unwrap();
+        assert_eq!(replies, replay.apply(entries).await.unwrap());
+        assert!(
+            matches!(decode::<Outcome>(&replies[1]).unwrap(),Err(e) if e == "concurrent import")
+        );
+        assert_eq!(rows(&leader), rows(&replay));
+    }
+}
+
+#[tokio::test]
+async fn snapshot_install_invalidates_preparation_even_at_same_position() {
+    use open_consensus::openraft::RaftSnapshotBuilder;
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = Store::open(MetaBackend::RocksDb, &dir.path().join("before")).unwrap();
+    let mut source = Store::open(MetaBackend::RocksDb, &dir.path().join("after")).unwrap();
+    // Use different trees at one synthetic LogId to isolate the epoch check.
+    db.apply([entry(1, Command::Import(import("file", 0)))])
+        .await
+        .unwrap();
+    source
+        .apply([entry(1, Command::Import(import("other", 0)))])
+        .await
+        .unwrap();
+    let batch = || Command::ImportBatch(vec![import("file", 1)]);
+    db.proposal(batch()).unwrap();
+    assert!(db.prepared.lock().is_some());
+    let snap = source.build_snapshot().await.unwrap();
+    db.install_snapshot(&snap.meta, snap.snapshot)
+        .await
+        .unwrap();
+    let mut before = rows(&db);
+    let next = entry(2, batch());
+    before.insert(b"last".to_vec(), encode(&next.log_id).unwrap());
+    let replies = db.apply([next]).await.unwrap();
+    assert!(matches!(decode::<Outcome>(&replies[0]).unwrap(),Err(e) if e == "concurrent import"));
+    assert_eq!(rows(&db), before);
+}
+
 // Fail just before handing the complete write batch to RocksDB.
 struct FailCommit(Arc<dyn MetaBackendStore>);
 impl ReadView for FailCommit {
     fn get(&self, key: &[u8]) -> io::Result<Option<Vec<u8>>> {
+        // The proposal used a view. A hit in Apply must not re-read tree keys.
+        assert_eq!(key, b"last");
         self.0.get(key)
     }
     fn scan(&self, start: &[u8], prefix: &[u8], limit: usize) -> io::Result<Records> {
@@ -132,10 +204,10 @@ async fn backend_failure_does_not_advance_applied_position() {
         .unwrap();
     let before = rows(&db);
     db.backend = Arc::new(FailCommit(db.backend.clone()));
-    let failed = entry(
-        2,
-        Command::ImportBatch(vec![import("file", 1), import("new/file", 0)]),
-    );
+    let batch = || Command::ImportBatch(vec![import("file", 1), import("new/file", 0)]);
+    db.proposal(batch()).unwrap();
+    assert!(db.prepared.lock().is_some());
+    let failed = entry(2, batch());
     let err = db
         .apply([
             failed.clone(),
@@ -182,8 +254,8 @@ async fn write_until_killed(dir: &Path) {
         .await
         .unwrap();
 
-    let import = Command::Import(import("file", 0));
-    let v1 = node.client_write(encode(&import).unwrap()).await.unwrap();
+    let seed = Command::Import(import("file", 0));
+    let v1 = node.client_write(encode(&seed).unwrap()).await.unwrap();
     assert!(decode::<Outcome>(&v1.data).unwrap().is_ok());
     node.trigger().snapshot().await.unwrap();
     node.wait(Some(WAIT))
@@ -191,6 +263,16 @@ async fn write_until_killed(dir: &Path) {
         .await
         .unwrap();
 
+    // The local proposal can use its prepared rows. A fresh process must
+    // reproduce them from only the snapshot and the original WAL command.
+    let batch = Command::ImportBatch(vec![import("more/a", 0), import("more/b", 0)]);
+    let request = store.proposal(batch).unwrap();
+    assert!(store.prepared.lock().is_some());
+    let result = node.client_write(request).await.unwrap();
+    assert!(matches!(
+        decode::<Outcome>(&result.data).unwrap(),
+        Ok(Reply::Imported(1))
+    ));
     let refresh = Command::Refresh {
         id: file(&store).id,
         expected: 1,
@@ -267,8 +349,9 @@ async fn acknowledged_refresh_survives_kill_and_snapshot_replay() {
     assert_eq!(state.last_log_id, Some(v2));
     assert_eq!(logs.read_committed().await.unwrap(), Some(v2));
     let tail = logs.try_get_log_entries(..).await.unwrap();
-    assert_eq!(tail.len(), 1);
-    assert_eq!(tail[0].log_id, v2);
+    assert_eq!(tail.len(), 2);
+    assert_eq!(tail[0].log_id.index, v1.index + 1);
+    assert_eq!(tail[1].log_id, v2);
 
     // Independently recover v2 from just the v1 snapshot and the committed WAL suffix.
     let snap = db.get_current_snapshot().await.unwrap().unwrap();

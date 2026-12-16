@@ -490,6 +490,7 @@ impl Snapshots {
 #[derive(Clone)]
 pub struct Store {
     pub(crate) epoch: Arc<SnapshotEpoch>,
+    pub(crate) prepared: Arc<parking_lot::Mutex<Option<crate::machine::PreparedImport>>>,
     #[cfg(test)]
     pub probe: crate::tests::snapshot::Hook,
     pub backend: Arc<dyn MetaBackendStore>,
@@ -607,6 +608,7 @@ impl Store {
         }
         Ok(Self {
             epoch: Default::default(),
+            prepared: Default::default(),
             #[cfg(test)]
             probe: Default::default(),
             backend: db.into(),
