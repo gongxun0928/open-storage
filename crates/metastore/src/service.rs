@@ -448,12 +448,13 @@ impl Local<'_> {
         Ok(a)
     }
     pub(crate) async fn write(&self, cmd: Command) -> Result<Reply, Status> {
+        let request = self.db.proposal(cmd).map_err(internal)?;
         if !self.db.epoch.valid(self.seq) {
             return Err(installing());
         }
         let result = self
             .node
-            .client_write(encode(&cmd).map_err(internal)?)
+            .client_write(request)
             .await
             .map_err(|e| Status::unavailable(e.to_string()))?;
         decode::<Outcome>(&result.data)

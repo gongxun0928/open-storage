@@ -110,7 +110,7 @@ pub fn listed_key(mount: u32, path: &str) -> Vec<u8> {
     [b"listed".as_slice(), &mount.to_be_bytes(), path.as_bytes()].concat()
 }
 fn staged<T: serde::de::DeserializeOwned>(
-    db: &dyn MetaBackendStore,
+    db: &dyn ReadView,
     batch: &Records,
     key: &[u8],
 ) -> io::Result<Option<T>> {
@@ -119,7 +119,7 @@ fn staged<T: serde::de::DeserializeOwned>(
         None => fetch(db, key),
     }
 }
-pub fn apply(db: &dyn MetaBackendStore, batch: &mut Records, cmd: Command) -> io::Result<Outcome> {
+pub fn apply(db: &dyn ReadView, batch: &mut Records, cmd: Command) -> io::Result<Outcome> {
     match cmd {
         Command::Listed { mount, paths } => {
             for path in paths {
@@ -150,7 +150,7 @@ pub fn apply(db: &dyn MetaBackendStore, batch: &mut Records, cmd: Command) -> io
 // Only adjacent siblings in one atomic command share a resolved parent. A
 // different mount (including a rebound name) always starts at the root.
 fn import(
-    db: &dyn MetaBackendStore,
+    db: &dyn ReadView,
     batch: &mut Records,
     entries: &mut [ImportEntry],
 ) -> io::Result<Outcome> {
