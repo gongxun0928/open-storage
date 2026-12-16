@@ -261,7 +261,7 @@ impl Service {
         &self,
         mut parent: InodeAttr,
         parts: impl Iterator<Item = &'a str> + Send,
-    ) -> Rpc<InodeAttr> {
+    ) -> Result<InodeAttr, Status> {
         let mut routes = None;
         let mut last = Status::unavailable("no master endpoints");
         let start = self.master_idx.load(std::sync::atomic::Ordering::Relaxed);
@@ -307,7 +307,7 @@ impl Service {
                 .await?
                 .into_inner();
         }
-        Ok(Response::new(parent))
+        Ok(parent)
     }
     async fn barrier(&self, follower: bool) -> Result<(u64, u64), Status> {
         let reads = if follower {
@@ -365,7 +365,30 @@ impl Service {
         Ok(())
     }
 
+    // No lock spans the walk. Discard misses and errors, then fall back to
+    // waiting for Apply if the batch or snapshot changed during the read.
+    async fn existing_file(&self, request: &StatPathRequest, index: u64) -> Option<InodeAttr> {
+        let batch = (*self.db.adding.read()).filter(|b| b.index == index)?;
+        let local = self.local().ok()?;
+        let attr = local.walk_path(request, PathRead::Existing).await.ok()??;
+        // A pre-existing file has the same path and attributes on both
+        // sides of an insert-only batch. Directories can gain children.
+        (attr.file_version != 0
+            && attr.inode_id < batch.first_new
+            && *self.db.adding.read() == Some(batch)
+            && self.db.epoch.valid(local.seq))
+        .then_some(attr)
+    }
+
     async fn target<T>(&self, r: &mut Request<T>, read: bool) -> Result<Target, Status> {
+        let target = self.route(r, read).await?;
+        if matches!(target, Target::Leader) {
+            self.read().await?;
+        }
+        Ok(target)
+    }
+
+    async fn route<T>(&self, r: &mut Request<T>, read: bool) -> Result<Target, Status> {
         #[cfg(test)]
         if r.metadata().contains_key("test-local-only")
             && r.metadata().contains_key("x-meta-forwarded")
@@ -394,7 +417,6 @@ impl Service {
             }
             return Ok(Target::Forward(client));
         }
-        self.read().await?;
         Ok(Target::Leader)
     }
     fn local(&self) -> Result<Local<'_>, Status> {
@@ -499,12 +521,38 @@ impl meta_service_server::MetaService for Service {
         }))
     }
     async fn stat_path(&self, mut r: Request<StatPathRequest>) -> Rpc<InodeAttr> {
-        let target = self.target(&mut r, true).await?;
+        let target = self.route(&mut r, true).await?;
         if let Target::Forward(mut client) = target {
             return client.stat_path(r).await;
         }
+        if matches!(target, Target::Leader) {
+            let (index, applied) = self.barrier(false).await?;
+            if applied < index {
+                if applied + 1 == index
+                    && let Some(attr) = self.existing_file(r.get_ref(), index).await
+                {
+                    return Ok(Response::new(attr));
+                }
+                wait_applied(&self.node, index).await?;
+            }
+        }
         let local = self.local()?;
-        local.finish(local.stat_path(r, target).await)
+        let mode = if matches!(target, Target::Follower(_)) {
+            PathRead::Follower
+        } else {
+            PathRead::Leader
+        };
+        let result = match local.walk_path(r.get_ref(), mode).await {
+            Ok(Some(attr)) => Ok(Response::new(attr)),
+            Ok(None) => {
+                let Target::Follower(mut client) = target else {
+                    unreachable!()
+                };
+                client.stat_path(r).await
+            }
+            Err(e) => Err(e),
+        };
+        local.finish(result)
     }
     async fn get_attr(&self, mut r: Request<GetAttrRequest>) -> Rpc<InodeAttr> {
         let target = self.target(&mut r, true).await?;
@@ -556,31 +604,40 @@ impl meta_service_server::MetaService for Service {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PathRead {
+    Leader,
+    Follower,
+    // Never discover, forward, walk shards or expose a miss before Apply.
+    Existing,
+}
+
 impl Local<'_> {
-    async fn stat_path(&self, r: Request<StatPathRequest>, target: Target) -> Rpc<InodeAttr> {
+    async fn walk_path(
+        &self,
+        request: &StatPathRequest,
+        mode: PathRead,
+    ) -> Result<Option<InodeAttr>, Status> {
         #[cfg(test)]
         if let Some(p) = self.db.probe.get() {
             p.hold(1).await;
         }
-        let request = r.get_ref();
         let mut parts = request.path.split('/').filter(|s| !s.is_empty());
         let Some(name) = parts.next() else {
-            return Ok(Response::new(
-                self.inode(ROOT_INODE_ID).map_err(status)?.into(),
-            ));
+            return Ok(Some(self.inode(ROOT_INODE_ID).map_err(status)?.into()));
         };
         if !valid(name) {
             return Err(Status::invalid_argument("invalid entry name"));
         }
         let m = self.named_mount(name).await?;
         let mut key = Vec::new();
-        let mut n = if let Target::Follower(ref client) = target {
+        let mut n = if mode != PathRead::Leader {
             let Some(root) = self
                 .child_buf(ROOT_INODE_ID, &m.name, &mut key)
                 .map_err(status)?
                 .filter(|root| root.mount == m.mount_id)
             else {
-                return client.clone().stat_path(r).await;
+                return Ok(None);
             };
             root
         } else {
@@ -588,9 +645,13 @@ impl Local<'_> {
         };
         while let Some(name) = parts.next() {
             if request.root_shard_end != 0 && n.id > request.root_shard_end {
+                if mode == PathRead::Existing {
+                    return Ok(None);
+                }
                 return self
                     .walk_shards((*n).clone().into(), std::iter::once(name).chain(parts))
-                    .await;
+                    .await
+                    .map(Some);
             }
             if n.version != 0 {
                 return Err(Status::invalid_argument(format!(
@@ -602,10 +663,13 @@ impl Local<'_> {
                 return Err(Status::invalid_argument("invalid entry name"));
             }
             n = match self.child_buf(n.id, name, &mut key).map_err(status)? {
+                Some(child) if mode == PathRead::Existing && child.mount != m.mount_id => {
+                    return Ok(None);
+                }
                 Some(child) => child,
                 None => {
-                    if let Target::Follower(mut client) = target {
-                        return client.stat_path(r).await;
+                    if mode != PathRead::Leader {
+                        return Ok(None);
                     }
                     let path = self.child_prefix(&n).map_err(status)? + name;
                     let (_, store) = self.mount(m.mount_id).await?;
@@ -615,7 +679,7 @@ impl Local<'_> {
         }
         let mut attr: InodeAttr = (*n).clone().into();
         attr.mount_rev = m.mount_rev;
-        Ok(Response::new(attr))
+        Ok(Some(attr))
     }
     async fn get_attr(&self, r: Request<GetAttrRequest>) -> Rpc<InodeAttr> {
         #[cfg(test)]

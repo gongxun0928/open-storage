@@ -1,6 +1,6 @@
 use crate::{
     backend::*,
-    tree::{Command, apply},
+    tree::{self, Command, apply},
 };
 use open_consensus::{
     Config, CrashPoint, SnapshotFile,
@@ -118,10 +118,19 @@ impl Store {
     }
 }
 
+// Only the serial applier can publish this, after checking the committed
+// command and its predecessor. It covers exactly one log index.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Additions {
+    pub index: u64,
+    pub first_new: u64,
+}
+
 // A local hint for the next log entry. The replicated command is unchanged.
 // Followers, recovery and concurrent writers can always run tree::apply.
 pub(crate) struct PreparedImport {
     previous: Id,
+    first_new: Option<u64>,
     epoch: u64,
     request: Vec<u8>,
     rows: Records,
@@ -133,23 +142,27 @@ impl Store {
         let request = encode(&cmd)?;
         // Only one batch can immediately follow the current position. Avoid
         // queuing writers behind speculative work, or blocking the applier.
-        if matches!(cmd, Command::ImportBatch(_))
+        if let Command::ImportBatch(mut entries) = cmd
             && let Some(mut slot) = self.prepared.try_lock()
         {
-            *slot = self.prepare_import(&request, cmd);
+            *slot = self.prepare_import(&request, &mut entries);
         }
         Ok(request)
     }
 
-    fn prepare_import(&self, request: &[u8], cmd: Command) -> Option<PreparedImport> {
+    fn prepare_import(
+        &self,
+        request: &[u8],
+        entries: &mut [tree::ImportEntry],
+    ) -> Option<PreparedImport> {
         // Get the applied ID and every tree key from the same snapshot.
         // A failed speculative read must not fail or acknowledge a proposal.
         let epoch = self.epoch.begin_read()?;
         let view = self.backend.view();
         let previous = fetch(view.as_ref(), b"last").ok()??;
         let mut rows = Records::new();
-        let outcome = apply(view.as_ref(), &mut rows, cmd).ok()?;
-        if outcome.is_err() || !self.epoch.valid(epoch) {
+        let imported = tree::import(view.as_ref(), &mut rows, entries).ok()?.ok()?;
+        if !self.epoch.valid(epoch) {
             return None;
         }
         Some(PreparedImport {
@@ -157,7 +170,8 @@ impl Store {
             epoch,
             request: request.to_vec(),
             rows,
-            reply: encode(&outcome).ok()?,
+            first_new: imported.first_new,
+            reply: encode(&tree::Outcome::Ok(imported.reply())).ok()?,
         })
     }
 
@@ -190,6 +204,7 @@ impl RaftStateMachine<Config> for Store {
         let db = &self.backend;
         for e in entries {
             let mut batch = Records::new();
+            let mut additions = None;
             let response = match e.payload {
                 EntryPayload::Blank => vec![],
                 EntryPayload::Membership(m) => {
@@ -201,6 +216,10 @@ impl RaftStateMachine<Config> for Store {
                 }
                 EntryPayload::Normal(bytes) => {
                     if let Some(prepared) = self.take_prepared(e.log_id.index, &bytes) {
+                        additions = prepared.first_new.map(|first_new| Additions {
+                            index: e.log_id.index,
+                            first_new,
+                        });
                         batch = prepared.rows;
                         prepared.reply
                     } else {
@@ -214,7 +233,18 @@ impl RaftStateMachine<Config> for Store {
                 }
             };
             batch.insert(b"last".to_vec(), encode(&e.log_id).map_err(err)?);
-            self.commit(batch, false).map_err(err)?;
+            if additions.is_some() {
+                *self.adding.write() = additions;
+            }
+            #[cfg(test)]
+            if let Some(gate) = self.apply_gate.get() {
+                gate.pause().await;
+            }
+            let result = self.commit(batch, false);
+            if additions.is_some() {
+                *self.adding.write() = None;
+            }
+            result.map_err(err)?;
             out.push(response);
         }
         Ok(out)
