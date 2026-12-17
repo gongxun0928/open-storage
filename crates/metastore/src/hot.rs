@@ -1,6 +1,6 @@
 //! Positive, committed records only. CLOCK uses the dense index of the map
 //! as its ring, so invalidations never leave stale keys in a separate queue.
-use crate::{admission::Sketch, tree::Inode};
+use crate::tree::Inode;
 use indexmap::{IndexMap, map::RawEntryApiV1};
 use parking_lot::RwLock;
 use std::{
@@ -47,7 +47,6 @@ pub struct CacheStats {
     pub budget_bytes: u64,
     /// Accounting estimate, including reserved slots. Not process RSS.
     pub charged_bytes: u64,
-    pub sketch_bytes: u64,
     pub entries: u64,
     pub hits: u64,
     pub misses: u64,
@@ -66,7 +65,6 @@ struct Clock<T> {
     peak_slots: usize,
     payload: u64,
     budget: u64,
-    sketch: Option<Sketch>,
     hits: AtomicU64,
     misses: AtomicU64,
     evictions: u64,
@@ -74,18 +72,13 @@ struct Clock<T> {
 }
 
 impl<T: Payload> Clock<T> {
-    fn new(budget: u64, heavykeeper: bool, hash: RandomState) -> Self {
+    fn new(budget: u64, hash: RandomState) -> Self {
         Self {
             entries: IndexMap::with_hasher(hash),
             hand: 0,
             peak_slots: 0,
             payload: 0,
             budget,
-            sketch: if heavykeeper {
-                Sketch::new(budget)
-            } else {
-                None
-            },
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
             evictions: 0,
@@ -93,12 +86,8 @@ impl<T: Payload> Clock<T> {
         }
     }
 
-    fn sketch_bytes(&self) -> u64 {
-        self.sketch.as_ref().map_or(0, Sketch::bytes)
-    }
-
     fn charged(&self) -> u64 {
-        self.peak_slots as u64 * SLOT_BYTES + self.payload + self.sketch_bytes()
+        self.peak_slots as u64 * SLOT_BYTES + self.payload
     }
 
     #[cfg(test)]
@@ -138,13 +127,13 @@ impl<T: Payload> Clock<T> {
         }
     }
 
-    fn admit(&mut self, key: &[u8], value: T, hash: &RandomState) {
+    fn admit(&mut self, key: &[u8], value: T) {
         // Another reader may have filled the same miss outside the lock.
         if self.entries.contains_key(key) {
             return;
         }
         let bytes = allocated(key.len()) + value.bytes();
-        if bytes + self.sketch_bytes() + self.peak_slots.max(1) as u64 * SLOT_BYTES > self.budget {
+        if bytes + self.peak_slots.max(1) as u64 * SLOT_BYTES > self.budget {
             self.bypasses += 1;
             return;
         }
@@ -156,7 +145,6 @@ impl<T: Payload> Clock<T> {
             let mut count = 0;
             let mut freed = 0;
             let needed = (self.charged() + bytes).saturating_sub(self.budget);
-            let score = self.sketch.as_ref().map(|s| s.estimate(hash.hash_one(key)));
             for step in 0..MAX_STEPS.min(len * 2) {
                 let victim = self.hand;
                 self.hand = (victim + 1) % len;
@@ -166,11 +154,6 @@ impl<T: Payload> Clock<T> {
                 let (old_key, entry) = self.entries.get_index_mut(victim).unwrap();
                 if std::mem::take(entry.referenced.get_mut()) {
                     continue;
-                }
-                if let (Some(sketch), Some(score)) = (&self.sketch, score) {
-                    if score <= sketch.estimate(hash.hash_one(&**old_key)) {
-                        break;
-                    }
                 }
                 victims[count] = victim;
                 count += 1;
@@ -225,13 +208,12 @@ struct Shards<T> {
 }
 
 impl<T: Payload> Shards<T> {
-    fn new(bytes: u64, heavykeeper: bool) -> Self {
+    fn new(bytes: u64) -> Self {
         let hash = RandomState::new();
         let maps = (0..SHARDS as u64)
             .map(|i| {
                 let clock = Clock::new(
                     bytes / SHARDS as u64 + u64::from(i < bytes % SHARDS as u64),
-                    heavykeeper,
                     hash.clone(),
                 );
                 Shard(RwLock::new(clock))
@@ -248,7 +230,6 @@ impl<T: Payload> Shards<T> {
             let c = shard.0.read();
             s.budget_bytes += c.budget;
             s.charged_bytes += c.charged();
-            s.sketch_bytes += c.sketch_bytes();
             s.entries += c.entries.len() as u64;
             s.hits += c.hits.load(Ordering::Relaxed);
             s.misses += c.misses.load(Ordering::Relaxed);
@@ -265,27 +246,21 @@ impl<T: Payload> Shards<T> {
     ) -> io::Result<Option<T>> {
         let hash = self.hash.hash_one(key);
         let shard = &self.maps[shard_index(hash)];
-        {
-            let clock = shard.0.read();
-            if let Some(sketch) = &clock.sketch {
-                sketch.observe(hash);
-            }
-            if let Some(value) = clock.get_hashed(key, hash) {
-                return Ok(Some(value));
-            }
+        if let Some(value) = shard.0.read().get_hashed(key, hash) {
+            return Ok(Some(value));
         }
         // Writers invalidate changed keys under this shard's lock before
         // touching the backend. A hit is safe even while another key is
         // committing. Only filling a miss can race with an invalidation.
         let before = generation.load(Ordering::Acquire);
         let value = load()?;
-        if before % 2 == 0
+        if before.is_multiple_of(2)
             && let Some(value) = &value
         {
             let mut clock = shard.0.write();
             // Pair publication with writer invalidation, including snapshot installs.
             if generation.load(Ordering::Acquire) == before {
-                clock.admit(key, value.clone(), &self.hash);
+                clock.admit(key, value.clone());
             }
         }
         Ok(value)
@@ -301,19 +276,15 @@ pub(crate) struct Hot {
 impl Default for Hot {
     fn default() -> Self {
         let config = open_common::MetaStoreConfig::default();
-        Self::new(
-            config.inode_cache_bytes,
-            config.dentry_cache_bytes,
-            config.heavykeeper,
-        )
+        Self::new(config.inode_cache_bytes, config.dentry_cache_bytes)
     }
 }
 impl Hot {
-    pub fn new(inode_bytes: u64, dentry_bytes: u64, heavykeeper: bool) -> Self {
+    pub fn new(inode_bytes: u64, dentry_bytes: u64) -> Self {
         Self {
             generation: AtomicU64::new(0),
-            dentries: Shards::new(dentry_bytes, heavykeeper),
-            inodes: Shards::new(inode_bytes, heavykeeper),
+            dentries: Shards::new(dentry_bytes),
+            inodes: Shards::new(inode_bytes),
         }
     }
     pub fn stats(&self) -> (CacheStats, CacheStats) {

@@ -380,7 +380,6 @@ mod tests {
         backend = "memory"
         inode_cache_bytes = 4294967296
         dentry_cache_bytes = 0
-        heavykeeper = true
         master_addr = "http://10.0.0.1:9000"
 
         [metastore.raft]
@@ -422,7 +421,6 @@ mod tests {
         assert_eq!(config.metastore.backend, MetaBackend::Memory);
         assert_eq!(config.metastore.inode_cache_bytes, 1 << 32);
         assert_eq!(config.metastore.dentry_cache_bytes, 0);
-        assert!(config.metastore.heavykeeper);
         assert_eq!(config.metastore.master_addr, "http://10.0.0.1:9000");
         assert_eq!(
             config.metastore.raft,

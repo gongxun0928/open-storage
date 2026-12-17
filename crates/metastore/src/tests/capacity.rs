@@ -118,9 +118,9 @@ fn pattern(mode: &str, i: u64, count: u64) -> u64 {
     match mode {
         "scan" => i % count,
         "uniform" => h % count,
-        "skew" if i % 10 > 0 => h % 10_000,
+        "skew" if !i.is_multiple_of(10) => h % 10_000,
         "skew" => h % count,
-        "scan-hot" if i % 5 == 0 => (i / 5 + 10_000) % count,
+        "scan-hot" if i.is_multiple_of(5) => (i / 5 + 10_000) % count,
         "scan-hot" | "hot" => h % 10_000,
         "moved" => count - 1 - h % 10_000,
         _ => panic!("unknown distribution {mode}"),
@@ -232,14 +232,13 @@ impl Window {
         let (inode, child) = hot.stats();
         for (k, a, b) in [("i", self.before.0, inode), ("d", self.before.1, child)] {
             print!(
-                " {k}_hits={} {k}_miss={} {k}_evict={} {k}_bypass={} {k}_entries={} {k}_charged={} {k}_sketch={}",
+                " {k}_hits={} {k}_miss={} {k}_evict={} {k}_bypass={} {k}_entries={} {k}_charged={}",
                 b.hits - a.hits,
                 b.misses - a.misses,
                 b.evictions - a.evictions,
                 b.bypasses - a.bypasses,
                 b.entries,
-                b.charged_bytes,
-                b.sketch_bytes
+                b.charged_bytes
             );
         }
         memory();
@@ -275,8 +274,7 @@ fn read_fixture() -> (PathBuf, u64) {
 fn leaf() {
     use rocksdb::perf::{PerfContext, PerfMetric, PerfStatsLevel, set_perf_stats};
     let (dir, count) = read_fixture();
-    let mut store = backend::Store::open(MetaBackend::RocksDb, &dir).unwrap();
-    store.hot = Arc::new(hot::Hot::new(128 << 20, 48 << 20, option("CAP_HK", 0) == 1));
+    let store = backend::Store::open(MetaBackend::RocksDb, &dir).unwrap();
     let hot = &store.hot;
     let db = store.backend.as_ref();
     let lanes = option("CAP_THREADS", 12);
@@ -347,7 +345,7 @@ fn heap() {
         mode.as_str(),
         "inode" | "dentry" | "both" | "derived"
     ));
-    let hot = hot::Hot::new(512 << 20, 256 << 20, false);
+    let hot = hot::Hot::new(512 << 20, 256 << 20);
     print!("before inode_size={}", size_of::<Inode>());
     memory();
     let n = option("CAP_STEPS", 500_000);
@@ -441,7 +439,6 @@ async fn request(client: &mut Client, mode: &str, n: u64, hist: &mut [u64]) {
 
 async fn local_server(
     dir: PathBuf,
-    hk: bool,
 ) -> (
     MetaStoreHandle,
     Arc<open_ufs::MockUfs>,
@@ -453,7 +450,6 @@ async fn local_server(
         data_dir: dir,
         listen_addr: "127.0.0.1:0".parse().unwrap(),
         master_addr: addr,
-        heavykeeper: hk,
         ..Default::default()
     };
     config.raft.peers.insert(1, config.listen_addr);
@@ -469,7 +465,7 @@ async fn local_server(
 #[tokio::test]
 async fn historical_file_block_size() {
     let tmp = tempfile::tempdir().unwrap();
-    let (server, source, registry) = local_server(tmp.path().to_owned(), false).await;
+    let (server, source, registry) = local_server(tmp.path().to_owned()).await;
     let legacy = tree::Command::Import(tree::ImportEntry {
         mount: 7,
         rev: 2,
@@ -528,7 +524,7 @@ async fn historical_file_block_size() {
 #[ignore = "starts a local MetaStore on a capacity fixture"]
 async fn rpc() {
     let (dir, count) = read_fixture();
-    let (server, source, registry) = local_server(dir, option("CAP_HK", 0) == 1).await;
+    let (server, source, registry) = local_server(dir).await;
     let mut channels = Vec::new();
     for _ in 0..8 {
         channels.push(

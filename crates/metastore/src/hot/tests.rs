@@ -73,25 +73,42 @@ fn snapshot_drops_hits_and_does_not_cache_partial_rows() {
 
 #[test]
 fn second_chance_and_slot_reuse() {
-    let hash = RandomState::new();
-    let mut c = Clock::<u64>::new(2 * (SLOT_BYTES + 16), false, hash.clone());
-    c.admit(b"a", 1, &hash);
-    c.admit(b"b", 2, &hash);
+    let mut c = Clock::<u64>::new(2 * (SLOT_BYTES + 16), RandomState::new());
+    c.admit(b"a", 1);
+    c.admit(b"b", 2);
     assert_eq!(c.get(b"a"), Some(1));
-    c.admit(b"c", 3, &hash);
+    c.admit(b"c", 3);
     assert_eq!(c.get(b"a"), Some(1));
     assert_eq!(c.get(b"b"), None);
     assert_eq!(c.get(b"c"), Some(3));
     assert_eq!(c.evictions, 1);
     c.invalidate(b"a");
-    c.admit(b"d", 4, &hash);
+    c.admit(b"d", 4);
     assert_eq!(c.charged(), c.budget);
     assert_eq!(c.evictions, 1);
 }
 
 #[test]
+fn repeated_hits_give_only_one_second_chance() {
+    let mut c = Clock::<u64>::new(2 * (SLOT_BYTES + 16), RandomState::new());
+    c.admit(b"a", 1);
+    c.admit(b"b", 2);
+    for _ in 0..32 {
+        assert_eq!(c.get(b"a"), Some(1));
+    }
+    assert_eq!(c.get(b"b"), Some(2));
+
+    // Both reference bits are cleared on the first pass. The hand returns to a.
+    c.admit(b"c", 3);
+    assert_eq!(c.get(b"a"), None);
+    assert_eq!(c.get(b"b"), Some(2));
+    assert_eq!(c.get(b"c"), Some(3));
+    assert_eq!((c.evictions, c.bypasses), (1, 0));
+}
+
+#[test]
 fn disabled_and_oversize_records_bypass() {
-    let hot = Hot::new(512 * 64, 0, true);
+    let hot = Hot::new(512 * 64, 0);
     for n in 1..=2 {
         assert_eq!(hot.child(b"d", || Ok(Some(n))).unwrap(), Some(n));
     }
@@ -115,66 +132,44 @@ fn disabled_and_oversize_records_bypass() {
 
 #[test]
 fn bounded_scan_does_not_partially_evict() {
-    let hash = RandomState::new();
-    let mut c = Clock::<u64>::new(100 * (SLOT_BYTES + 16), false, hash.clone());
+    let mut c = Clock::<u64>::new(100 * (SLOT_BYTES + 16), RandomState::new());
     for n in 0..100u64 {
-        c.admit(&n.to_le_bytes(), n, &hash);
+        c.admit(&n.to_le_bytes(), n);
     }
-    c.admit(&[255; 65 * 16], 100, &hash);
+    c.admit(&[255; 65 * 16], 100);
     assert_eq!((c.entries.len(), c.evictions, c.bypasses), (100, 0, 1));
-    c.admit(&[255; 3 * 16], 101, &hash);
+    c.admit(&[255; 3 * 16], 101);
     assert_eq!((c.entries.len(), c.evictions, c.bypasses), (98, 3, 1));
     assert_eq!(c.charged(), c.budget);
 }
 
 #[test]
-fn frequency_gate_protects_frequent_victim() {
-    let hash = RandomState::new();
-    let mut c = Clock::<u64>::new(1024, true, hash.clone());
-    for n in 0..7u64 {
-        c.admit(&n.to_le_bytes(), n, &hash);
-    }
-    for _ in 0..32 {
-        c.sketch
-            .as_ref()
-            .unwrap()
-            .observe(hash.hash_one(0u64.to_le_bytes().as_slice()));
-    }
-    c.admit(b"new", 8, &hash);
-    assert_eq!((c.bypasses, c.evictions), (1, 0));
-    assert_eq!(c.get(&0u64.to_le_bytes()), Some(0));
-}
-
-#[test]
 fn concurrent_churn_respects_shard_budgets_and_snapshot_reset() {
-    for enabled in [false, true] {
-        let budget = 8192 * 64 + 13;
-        let hot = Hot::new(0, budget, enabled);
-        std::thread::scope(|scope| {
-            for id in 0..4u64 {
-                let hot = &hot;
-                scope.spawn(move || {
-                    for n in 0..10000 {
-                        let key = (n + id * 1000) % 6000;
-                        assert_eq!(
-                            hot.child(&key.to_le_bytes(), || Ok(Some(key))).unwrap(),
-                            Some(key)
-                        );
-                    }
-                });
-            }
-        });
-        let d = hot.stats().1;
-        assert_eq!(d.budget_bytes, budget);
-        assert!(d.charged_bytes <= budget);
-        assert_eq!(d.sketch_bytes, if enabled { 4096 } else { 0 });
-        assert_eq!(d.hits + d.misses, 40000);
-        assert!(d.evictions + d.bypasses > 0);
-        hot.begin(&Default::default(), true);
-        hot.end();
-        let d = hot.stats().1;
-        assert_eq!((d.entries, d.charged_bytes), (0, d.sketch_bytes));
-    }
+    let budget = 8192 * 64 + 13;
+    let hot = Hot::new(0, budget);
+    std::thread::scope(|scope| {
+        for id in 0..4u64 {
+            let hot = &hot;
+            scope.spawn(move || {
+                for n in 0..10000 {
+                    let key = (n + id * 1000) % 6000;
+                    assert_eq!(
+                        hot.child(&key.to_le_bytes(), || Ok(Some(key))).unwrap(),
+                        Some(key)
+                    );
+                }
+            });
+        }
+    });
+    let d = hot.stats().1;
+    assert_eq!(d.budget_bytes, budget);
+    assert!(d.charged_bytes <= budget);
+    assert_eq!(d.hits + d.misses, 40000);
+    assert!(d.evictions + d.bypasses > 0);
+    hot.begin(&Default::default(), true);
+    hot.end();
+    let d = hot.stats().1;
+    assert_eq!((d.entries, d.charged_bytes), (0, 0));
 }
 
 #[test]

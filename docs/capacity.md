@@ -75,7 +75,13 @@
 
 [历史块大小回归](../crates/metastore/src/tests/capacity.rs)在同一挂载写入 128 KiB 块的历史文件，再以 64 KiB 默认值重新导入旧文件并新建另一文件。实测旧文件升级到 v2 后仍保留 128 KiB，新文件使用 64 KiB。不能从当前挂载默认值推导每个历史文件的块大小。
 
-## 相同容量下 HeavyKeeper 改变了什么
+## 为什么统一使用 CLOCK
+
+MetaStore 的 inode 和目录项缓存都使用 [CLOCK](../crates/metastore/src/hot.rs)。每次命中只设置引用位。淘汰时，指针遇到已引用的条目就清位并跳过，过去的命中次数不会累积成分数。
+
+旧版可选的 HeavyKeeper 在扫描夹杂热点时减少了后端点查，但频率表占用缓存预算，热点迁移时又会阻止新热点进入缓存。以下保留移除前的对照结果，历史实现和[测试入口](https://github.com/gongxun0928/open-storage/blob/89915906f3c2452194db51d7a093cf4ec27b30f3/crates/metastore/src/tests/capacity.rs)见 `8991590`。
+
+### 相同容量下的历史对照
 
 在 100 万文件上按 CLOCK、HeavyKeeper、HeavyKeeper、CLOCK 的顺序启动四个新进程。每进程用 64 并发、8 条通道预热 12 秒，再计 12 秒。均匀随机请求可以重复选中同一个文件。两种策略的 inode / dentry 预算均为 128 / 48 MiB。HeavyKeeper 从中分别拿出 1 MiB 和 384 KiB 作频率统计，预留空间会减少能存放的条数。
 
@@ -107,13 +113,24 @@ ReadDir 单独用 8 并发，每页 100 项，连续读取两段各 3,000 页。
 
 先扫描 40 万文件，集中访问前 1 万个文件后换到最后 1 万个。以每段 20 万次真实 StatPath 为单位，迁移后的三段 Hot 未命中依次为 CLOCK 的 20,007、0、0 次，HeavyKeeper 的 33,777、3,001、765 次。第二段开始两组物理读均为零。以未命中低于每请求 0.01 次为恢复门槛，CLOCK 在第二段达标，HeavyKeeper 在第三段达标。按达标段结束计时，分别约 2.92 s 和 4.42 s，分辨率为一个窗口。
 
-[频率表](../crates/metastore/src/admission.rs)的两个候选桶都可能被旧热点占据，碰撞时按概率衰减，暂时不能记录新键的指纹。这时新键得分为零。[准入判断](../crates/metastore/src/hot.rs)要求候选分数严格高于被替换项，连续读到同一个新键仍可能被拒绝。另一次诊断运行在判定处分项计数，第三段 1,005 次未命中中有 948 次拒绝，全部发生在候选分数为零时。
+[旧版频率表](https://github.com/gongxun0928/open-storage/blob/89915906f3c2452194db51d7a093cf4ec27b30f3/crates/metastore/src/admission.rs)的两个候选桶都可能被旧热点占据，碰撞时按概率衰减，暂时不能记录新键的指纹。这时新键得分为零。[当时的准入判断](https://github.com/gongxun0928/open-storage/blob/89915906f3c2452194db51d7a093cf4ec27b30f3/crates/metastore/src/hot.rs#L170-L174)要求候选分数严格高于被替换项，连续读到同一个新键仍可能被拒绝。另一次诊断运行在判定处分项计数，第三段 1,005 次未命中中有 948 次拒绝，全部发生在候选分数为零时。
 
-为验证机制，单独试验在被替换项为零分时让 CLOCK 决定淘汰，等价于只放宽双方均为零分的判断。两轮对照中，第二个迁移窗口的未命中从 3,541 和 3,149 次降至 0。代价是前述每 50 万次扫描的点查从约 84.3 万次增至 89.5 万次。不同分布的收益方向相反，维持默认关闭和原有策略。诊断计数与试验性分支只参与上述独立对照。
+为验证机制，单独试验在被替换项为零分时让 CLOCK 决定淘汰，等价于只放宽双方均为零分的判断。两轮对照中，第二个迁移窗口的未命中从 3,541 和 3,149 次降至 0。代价是前述每 50 万次扫描的点查从约 84.3 万次增至 89.5 万次。放宽准入改善了热点切换，却增加了扫描时的回读。诊断计数与试验性分支只参与上述独立对照。
+
+### 移除后的回归验证
+
+2026-12-18，在 Xeon Gold 5218R 物理机上固定 16 个物理核，使用 NVMe 上的百万文件 RocksDB 和 128 / 48 MiB 热缓存预算，未另设进程内存上限。用 `8991590` 的默认 CLOCK 和移除后的版本交替启动新进程，每版四轮。每轮 64 并发、8 条通道，连续两段各 25 万次均匀随机 StatPath，逐次核对完整属性。下表为[第二段的四轮均值](clock-rpc.csv)，CSV 按运行顺序排列，`clock` 为移除后的版本。
+
+| 版本 | QPS | P99（µs） | CPU（µs/请求） | Hot 未命中/百万请求 | rchar（GiB/百万请求） | 物理读 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 原默认 CLOCK | 122,078 | 883 | 115.45 | 1,441,956 | 2.272 | 0 |
+| 移除后 | 121,944 | 885.75 | 115.63 | 1,441,971 | 2.271 | 0 |
+
+两版每轮都保留 299,584 条 inode 和 285,952 条目录项，均无准入绕过。吞吐均值相差约 0.11%，两组单轮结果有重叠。另按下表的 rpc 迁移序列各跑两轮，四次都从迁移后的第二段开始连续两段零未命中。以上回归验证了原默认路径的容量和热点恢复行为。
 
 ## 复现与数据口径
 
-物理机为 Xeon Gold 5218R，Linux 5.14，XFS 4 KiB，NVMe。进程固定在同一 NUMA 节点的 16 个物理核上，降低调度优先级。每轮用独立 cgroup v1 限制进程及文件页缓存合计 1 GiB，核实实际限制为 1,073,741,824 B，宿主没有 swap。未独占设备。各冷启动进程运行前仅对本次专用目录内的 SST 发出 `POSIX_FADV_DONTNEED`，以进程和设备计数确认实际读盘。未清除宿主机缓存。
+以下为 2026-12-16 容量实验的环境。物理机为 Xeon Gold 5218R，Linux 5.14，XFS 4 KiB，NVMe。进程固定在同一 NUMA 节点的 16 个物理核上，降低调度优先级。每轮用独立 cgroup v1 限制进程及文件页缓存合计 1 GiB，核实实际限制为 1,073,741,824 B，宿主没有 swap。未独占设备。各冷启动进程运行前仅对本次专用目录内的 SST 发出 `POSIX_FADV_DONTNEED`，以进程和设备计数确认实际读盘。未清除宿主机缓存。
 
 基准使用 rustc 1.98.0，release 优化级别 2，优化构建的 RocksDB 11.8.1 静态库，默认 LZ4。测试使用 JSON 格式的 Raft WAL，快照停机行为记录的是运行基准时的实现。初始夹具由 8 个线程按每批 25 万条记录，使用现行键和属性编码构造有序 SST。一个 63 B 的子目录包含所有目标文件，文件名和 ETag 有伪随机部分，初始每文件各一条 dentry 和 inode，没有写入文件内容。这个库的大小和压缩率取决于数据形状和批量装载方式，不能按比例套用到其他目录树。
 
@@ -134,7 +151,7 @@ for sst in (pathlib.Path(os.environ["CAP_DIR"]) / "metadata").glob("*.sst"):
     with sst.open("rb") as f:
         os.posix_fadvise(f.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
 PY
-CAP_THREADS=16 CAP_STEPS=500000 CAP_MODE=uniform,uniform,scan-hot CAP_HK=0 capacity_run leaf
+CAP_THREADS=16 CAP_STEPS=500000 CAP_MODE=uniform,uniform,scan-hot capacity_run leaf
 ```
 
 复现其他窗口时，在每个新进程前重复上述 SST 操作。不同规模各用一个目录，混合写入会改变数据库。长时间导入还需给未压缩快照留出额外磁盘空间。常规 CI 只运行历史块大小回归。
@@ -143,7 +160,7 @@ CAP_THREADS=16 CAP_STEPS=500000 CAP_MODE=uniform,uniform,scan-hot CAP_HK=0 capac
 | --- | ---: | ---: | --- |
 | leaf 全覆盖 | 16 | 文件数 | scan |
 | leaf 连续随机 | 16 | 500000 | uniform,uniform,uniform,uniform,uniform,uniform |
-| leaf 准入对照 | 16 | 500000 | uniform,uniform,skew,scan,scan-hot,hot,moved,moved |
+| leaf 访问分布 | 16 | 500000 | uniform,uniform,skew,scan,scan-hot,hot,moved,moved |
 | rpc 均匀及混合 | 64 | 250000 | uniform,uniform,scan-hot,mixed |
 | rpc 缩短窗口 | 64 | 50000 | uniform,uniform,mixed |
 | rpc 连续导入 | 64 | 50000 | uniform,mixed,mixed,mixed,uniform |
@@ -152,9 +169,9 @@ CAP_THREADS=16 CAP_STEPS=500000 CAP_MODE=uniform,uniform,scan-hot CAP_HK=0 capac
 | rpc 列目录 | 8 | 3000 | readdir,readdir |
 | heap 常驻内存 | 1 | 200000、500000、800000 | inode、dentry、both、derived 分进程 |
 
-`CAP_HK=0` 使用 CLOCK，`1` 开启 HeavyKeeper。固定次数时每个阶段按全局递增序号生成同一批键，多线程实际交错次序和哈希种子会变。等时长时每个并发任务在截止时停止发新请求。吞吐量分母包括请求构造、结果校验和汇总，分位数只测单次调用，用 1 µs 直方图，在 100 ms 截断。常驻内存实验改用 1 ns，在 100 µs 截断。
+固定次数时每个阶段按全局递增序号生成同一批键，多线程实际交错次序和哈希种子会变。等时长时每个并发任务在截止时停止发新请求。吞吐量分母包括请求构造、结果校验和汇总，分位数只测单次调用，用 1 µs 直方图，在 100 ms 截断。常驻内存实验改用 1 ns，在 100 µs 截断。
 
-[CSV](capacity.csv) 中每行对应一个阶段，`run` 标识进程，`phase` 为阶段顺序，空值表示未采集或不适用。
+[CSV](capacity.csv) 中每行对应一个阶段，`run` 标识进程，`phase` 为阶段顺序，空值表示未采集或不适用。`hk` 和频率表大小仅用于解读历史数据，其中 `hk=1` 表示启用了 HeavyKeeper。
 
 - `i_` 和 `d_` 分别为 inode 和 dentry。条数、计费、频率表、RSS 和页缓存取阶段末值，命中、未命中、淘汰、拒绝、CPU、读字节和设备读次数取阶段增量。CPU 以每秒 100 个时钟滴答换算，包含所有进程内线程。`rchar` 包含页缓存命中的系统调用读取。
 - `hot_misses_per_million` 只计经过 Hot 的后端查询，`bypass` 只计 CLOCK 准入环节的拒绝，未包含并发提交阻止的填充。RocksDB 块计数来自 leaf 线程的 PerfContext。固定随机及扫描窗口的 `unique_files` 由相同序列去重计算。

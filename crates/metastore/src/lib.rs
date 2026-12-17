@@ -1,4 +1,3 @@
-mod admission;
 mod backend;
 mod hot;
 mod import;
@@ -148,7 +147,6 @@ async fn start_configured(
     let hot = std::sync::Arc::new(hot::Hot::new(
         config.inode_cache_bytes,
         config.dentry_cache_bytes,
-        config.heavykeeper,
     ));
     db.hot = hot.clone();
     let snapshots = db.snapshot.clone();
