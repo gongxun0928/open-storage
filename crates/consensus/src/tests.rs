@@ -1,4 +1,5 @@
 use super::*;
+use openraft::async_runtime::watch::WatchReceiver;
 use openraft::{
     RaftLogReader, RaftSnapshotBuilder,
     storage::{RaftLogStorage, RaftStateMachine},
@@ -8,7 +9,7 @@ use std::{fs, io, time::Duration};
 use tempfile::tempdir;
 
 #[derive(Default, Serialize, Deserialize)]
-struct History(Vec<u8>);
+pub(crate) struct History(pub Vec<u8>);
 impl Application for History {
     fn apply(&mut self, command: &[u8]) -> Vec<u8> {
         self.0.extend(command);
@@ -40,13 +41,19 @@ async fn leader(cluster: &LocalCluster<History>) -> u64 {
             .nodes
             .iter()
             .find(|(id, (r, _))| {
-                r.metrics().borrow().current_leader == Some(**id)
-                    && r.metrics().borrow().state.is_leader()
+                r.metrics().borrow_watched().current_leader == Some(**id)
+                    && r.metrics().borrow_watched().state.is_leader()
             })
             .map(|(k, _)| *k)
     };
     wait(|| elected().is_some()).await;
-    elected().unwrap()
+    let id = elected().unwrap();
+    cluster.nodes[&id]
+        .0
+        .ensure_linearizable(openraft::raft::ReadPolicy::ReadIndex)
+        .await
+        .unwrap();
+    id
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn replication_failover_and_snapshot_install() {
@@ -57,7 +64,11 @@ async fn replication_failover_and_snapshot_install() {
     }
     cluster.initialize().await.unwrap();
     let first = leader(&cluster).await;
-    cluster.nodes[&first].0.client_write(vec![1]).await.unwrap();
+    cluster.nodes[&first]
+        .0
+        .client_write(vec![1].into())
+        .await
+        .unwrap();
     wait(|| {
         cluster
             .nodes
@@ -68,13 +79,13 @@ async fn replication_failover_and_snapshot_install() {
     cluster.stop(first).await.unwrap();
     let next = leader(&cluster).await;
     let node = cluster.nodes[&next].0.clone();
-    let id = node.client_write(vec![2]).await.unwrap().log_id;
+    let id = node.client_write(vec![2].into()).await.unwrap().log_id;
     node.trigger().snapshot().await.unwrap();
-    wait(|| node.metrics().borrow().purged >= Some(id)).await;
+    wait(|| node.metrics().borrow_watched().purged >= Some(id)).await;
     cluster.start(first).await.unwrap();
     let (rejoined, sm) = &cluster.nodes[&first];
     wait(|| {
-        rejoined.metrics().borrow().snapshot >= Some(id)
+        rejoined.metrics().borrow_watched().snapshot >= Some(id)
             && sm.inspect(|last, h| last == Some(id) && h.0 == [1, 2])
     })
     .await;
@@ -101,21 +112,27 @@ async fn committed_recovery_at_crash_points() {
         cluster.initialize().await.unwrap();
         leader(&cluster).await;
         let (node, state) = &cluster.nodes[&1];
-        node.client_write(vec![1]).await.unwrap();
+        node.client_write(vec![1].into()).await.unwrap();
         state.clone().build_snapshot().await.unwrap();
-        let last = node.client_write(vec![2]).await.unwrap().log_id;
+        let last = node.client_write(vec![2].into()).await.unwrap().log_id;
         cluster.stop(1).await.unwrap();
         let path = dir.path().join("1");
         let mut logs = LogStore::open(&path, 64, Faults::at(point)).unwrap();
         let mut machine = StateStore::<History>::open(&path, Faults::at(point)).unwrap();
         let start = machine.inspect(|id, _| id.unwrap().index + 1);
         machine
-            .apply(logs.try_get_log_entries(start..=last.index).await.unwrap())
+            .apply(futures::stream::iter(
+                logs.try_get_log_entries(start..=last.index)
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .map(|e| Ok((e, None))),
+            ))
             .await
             .unwrap();
         match point {
             WalTail => {
-                assert!(logs.save_vote(&openraft::Vote::new(99, 1)).await.is_err());
+                assert!(logs.save_vote(&Vote::new(99, 1)).await.is_err());
             }
             BeforePurge | AfterPurge => {
                 machine.build_snapshot().await.unwrap();

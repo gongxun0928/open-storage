@@ -3,6 +3,7 @@
 //! snapshot through OpenRaft to control the installation point.
 use super::*;
 use open_consensus::RaftNode;
+use open_consensus::openraft::{async_runtime::watch::WatchReceiver, raft::ReadPolicy};
 use std::sync::{
     OnceLock,
     atomic::{AtomicUsize, Ordering::SeqCst},
@@ -59,7 +60,8 @@ struct Cluster {
     nodes: Vec<MetaStoreHandle>,
     follower: Client,
     master: JoinHandle<std::result::Result<(), tonic::transport::Error>>,
-    _dir: tempfile::TempDir,
+    raft: open_common::RaftConfig,
+    dir: tempfile::TempDir,
 }
 fn path(i: usize) -> StatPathRequest {
     StatPathRequest {
@@ -114,12 +116,16 @@ impl Cluster {
         // Wait for a common, quorum-confirmed leader before loading fixtures.
         let id = tokio::time::timeout(Duration::from_secs(12), async {
             loop {
-                let candidate = nodes[0].node.metrics().borrow().current_leader;
+                let candidate = nodes[0].node.metrics().borrow_watched().current_leader;
                 if let Some(id) = candidate
                     && nodes
                         .iter()
-                        .all(|h| h.node.metrics().borrow().current_leader == candidate)
-                    && nodes[id as usize - 1].node.get_read_log_id().await.is_ok()
+                        .all(|h| h.node.metrics().borrow_watched().current_leader == candidate)
+                    && nodes[id as usize - 1]
+                        .node
+                        .get_read_log_id(ReadPolicy::ReadIndex)
+                        .await
+                        .is_ok()
                 {
                     break id;
                 }
@@ -146,7 +152,13 @@ impl Cluster {
             .unwrap()
             .into_inner();
         assert_eq!(imported.imported_files, files as u64);
-        let idx = nodes[0].node.metrics().borrow().last_applied.unwrap().index;
+        let idx = nodes[0]
+            .node
+            .metrics()
+            .borrow_watched()
+            .last_applied
+            .unwrap()
+            .index;
         nodes[1]
             .node
             .wait(Some(Duration::from_secs(15)))
@@ -161,14 +173,15 @@ impl Cluster {
             nodes,
             follower,
             master,
-            _dir: dir,
+            raft: cfg.raft,
+            dir,
         }
     }
     fn isolate(&self) {
         self.nodes[1].node.runtime_config().elect(false);
         self.nodes[1].transport.abort();
     }
-    async fn snapshot(&mut self) -> open_consensus::openraft::Snapshot<open_consensus::Config> {
+    async fn snapshot(&mut self) -> open_consensus::Snapshot {
         // Commit one deterministic, unrelated change through the remaining
         // quorum. Avoid a separate read-index RPC for the fixture write.
         let leader = &self.nodes[0].node;
@@ -186,7 +199,7 @@ impl Cluster {
             }),
         });
         let committed = leader
-            .client_write(backend::encode(&marker).unwrap())
+            .client_write(backend::encode(&marker).unwrap().into())
             .await
             .unwrap();
         assert!(
@@ -199,7 +212,7 @@ impl Cluster {
             self.nodes[1]
                 .node
                 .metrics()
-                .borrow()
+                .borrow_watched()
                 .last_applied
                 .unwrap()
                 .index
@@ -222,12 +235,70 @@ impl Cluster {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn purged_leader_recovers_a_voter_over_tcp() {
+    let mut c = Cluster::start(1100, true).await;
+    c.isolate();
+    let pos = c.snapshot().await.meta.last_log_id.unwrap();
+    let id = c.nodes[1].node.metrics().borrow_watched().id;
+    drop(c.follower);
+    c.nodes.remove(1).shutdown().await.unwrap();
+    let leader = &c.nodes[0].node;
+    leader.trigger().purge_log(pos.index).await.unwrap();
+    leader
+        .wait(Some(Duration::from_secs(15)))
+        .purged(Some(pos), "force snapshot transfer")
+        .await
+        .unwrap();
+
+    // Use the original voter's WAL and RocksDB. No source files or
+    // snapshot handles are shared between the two state machines.
+    let path = c.dir.path().join(id.to_string());
+    let incoming = path.join("incoming");
+    let db = backend::Store::open(MetaBackend::RocksDb, &path).unwrap();
+    c.raft.node_id = id;
+    let (node, server) = raft::start(&c.raft, &path, db.clone()).await.unwrap();
+    node.wait(Some(Duration::from_secs(15)))
+        .snapshot(pos, "install")
+        .await
+        .unwrap();
+    let current: backend::SnapshotDescriptor = backend::fetch(db.backend.as_ref(), b"@snapshot")
+        .unwrap()
+        .unwrap();
+    assert_eq!(current.meta.last_log_id, Some(pos));
+    assert_eq!(std::fs::read_dir(&incoming).unwrap().count(), 0);
+    let expected = c.nodes[0]
+        .store
+        .backend
+        .view()
+        .scan(b"d", b"", usize::MAX)
+        .unwrap();
+    assert_eq!(
+        db.backend.view().scan(b"d", b"", usize::MAX).unwrap(),
+        expected
+    );
+    server.abort();
+    let _ = server.await;
+    node.shutdown().await.unwrap();
+    drop(node);
+    drop(db);
+    let reopened = backend::Store::open(MetaBackend::RocksDb, &path).unwrap();
+    assert_eq!(
+        reopened.backend.view().scan(b"d", b"", usize::MAX).unwrap(),
+        expected
+    );
+    for h in c.nodes.into_iter().rev() {
+        h.shutdown().await.unwrap();
+    }
+    c.master.abort();
+}
+
 async fn install(
-    leader: RaftNode,
-    follower: RaftNode,
-    snap: open_consensus::openraft::Snapshot<open_consensus::Config>,
+    leader: RaftNode<backend::Store>,
+    follower: RaftNode<backend::Store>,
+    snap: open_consensus::Snapshot,
 ) {
-    let vote = leader.metrics().borrow().vote;
+    let vote = leader.metrics().borrow_watched().vote;
     let pos = snap.meta.last_log_id.unwrap();
     follower.install_full_snapshot(vote, snap).await.unwrap();
     follower
@@ -235,7 +306,7 @@ async fn install(
         .applied_index_at_least(Some(pos.index), "publish")
         .await
         .unwrap();
-    assert_eq!(follower.metrics().borrow().snapshot, Some(pos));
+    assert_eq!(follower.metrics().borrow_watched().snapshot, Some(pos));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
@@ -302,10 +373,16 @@ async fn exercise_inflight_reads(change_leader: bool) {
             c.nodes[2].node.runtime_config().elect(false);
             c.nodes[1].node.runtime_config().heartbeat(false);
             let candidate = &c.nodes[0].node;
-            let id = candidate.metrics().borrow().id;
+            let id = candidate.metrics().borrow_watched().id;
             candidate
                 .wait(Some(Duration::from_secs(10)))
                 .current_leader(id, "elect replacement leader")
+                .await
+                .unwrap();
+            // Election is visible before the first quorum acknowledgement.
+            // Confirm the new leader can serve writes before the marker.
+            candidate
+                .ensure_linearizable(ReadPolicy::ReadIndex)
                 .await
                 .unwrap();
         }

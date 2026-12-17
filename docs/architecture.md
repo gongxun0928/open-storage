@@ -144,12 +144,13 @@ M0 冻结 3 份 `.proto` 文件（package 分别为 `open.master.v1`、`open.met
 
 ## 7. 共识与崩溃安全持久化契约（`crates/consensus/`）
 
-- 基于 `openraft` 0.9.x 封装通用 `RaftNode`，同时服务 `open-master` 与 `open-metastore`。
+- `open-master` 与 `open-metastore` 共用基于 OpenRaft 0.10.2 的 [TCP 传输和节点启动](../crates/consensus/src/raft.rs)。写请求在状态机成功应用该条命令后才得到回复。MetaStore 将树变更与已应用位置放在同一批中同步提交。
+- 单投票节点的 StatPath 可以[在调用方取得读位置](read-barrier.md)。多投票节点继续向多数派确认读位置。
 - **分段 WAL**：
   - 每条记录格式：`len(u32) || crc32(u32) || payload(bytes)`；
   - 刷盘执行 `fdatasync`；重启恢复时按序扫描，尾部遇到不完整或 CRC 失败的截断记录安全丢弃并截断至最后一条合法记录。
 - **原子 Snapshot**：
-  - 写入 `snapshot-<idx>.tmp` → `file.sync_all()` → `rename` 到正式名 → 对父目录执行 `dir.sync_all()`。
+  - 收到的快照流先写入独立的 `incoming` 目录，传输完整后交给状态机。MetaStore 校验 CRC、日志位置和成员信息后才发布。快照文件同步后通过重命名发布，再同步目标目录。
 - **M0 崩溃注入钩子（供 `grok-4.7` 验收）**：
   - 支持在测试模式下注入以下 4 类崩溃点并验证恢复后已提交状态与 `last_applied` 100% 一致：
     1. WAL 尾部半写/截断；

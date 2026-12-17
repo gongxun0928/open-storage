@@ -13,7 +13,11 @@
 
 ## 读者能看到什么
 
-[MetaStore 读屏障](../crates/metastore/src/service.rs)先封闭本批读请求，再向多数派确认读位置。Leader 等本地状态机应用到该位置。Follower 通过 Leader 的 GetReadIndex 取得位置并等本地追上，失败时可转发给 Leader。晚到的请求进入下一批。写入时[热点缓存](../crates/metastore/src/hot.rs)先失效受影响的键，并在回填前检查缓存的更新序号，防止并发读取把旧值重新写回缓存。跨越[快照安装](snapshot-install.md)的读会被拒绝，调用方需要重试。
+[MetaStore 读屏障](../crates/metastore/src/service.rs)在多投票节点上先封闭本批请求，再用 ReadIndex 向多数派确认读位置。晚到的请求进入下一批。Follower 通过 Leader 的 GetReadIndex 取得读位置并等本地追上，失败时可转发给 Leader。
+
+单投票节点的 StatPath 直接向 OpenRaft 取得读位置。Leader 通常等本地应用到该位置。仅落后一条日志且状态机已证明该批只做新增时，StatPath 可以提前返回[变更前后完全相同的旧文件](read-barrier.md)。目录、新文件和覆盖写仍等待应用完成。
+
+写入时[热点缓存](../crates/metastore/src/hot.rs)先失效受影响的键，并在回填前检查缓存的更新序号，防止并发读取把旧值重新写回缓存。跨越[快照安装](snapshot-install.md)的读会被拒绝，调用方需要重试。
 
 [SDK 按路径打开](../crates/client/src/fs.rs)取得文件属性，并在这个句柄上固定版本、大小和 ETag。Worker 用 `(inode_id, file_version, block_idx)` 查找缓存。缺块时，[回源读取](../crates/fetch/src/engine.rs)携带该版本的 ETag 执行条件 Range GET，依赖底层正确实现 `If-Match`。
 

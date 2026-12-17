@@ -1,5 +1,6 @@
 mod http;
 use super::*;
+use open_consensus::openraft::async_runtime::watch::WatchReceiver;
 use open_proto::rpc::pb::master::v1::{
     cluster_service_client::ClusterServiceClient, mount_service_client::MountServiceClient, *,
 };
@@ -335,9 +336,9 @@ async fn snapshot_followed_by_wal_recovery() {
         ))
         .unwrap()
     };
-    node.client_write(cmd(1)).await.unwrap();
+    node.client_write(cmd(1).into()).await.unwrap();
     sm.clone().build_snapshot().await.unwrap();
-    node.client_write(cmd(2)).await.unwrap();
+    node.client_write(cmd(2).into()).await.unwrap();
     task.abort();
     node.shutdown().await.unwrap();
     let sm = StateStore::<state::MasterApp>::open(dir.path(), Default::default()).unwrap();
@@ -345,7 +346,9 @@ async fn snapshot_followed_by_wal_recovery() {
     let (node, task) = raft::start(&cfg.raft, dir.path(), sm.clone())
         .await
         .unwrap();
-    node.ensure_linearizable().await.unwrap();
+    node.ensure_linearizable(open_consensus::openraft::raft::ReadPolicy::ReadIndex)
+        .await
+        .unwrap();
     assert_eq!(sm.inspect(|_, s| s.workers.len()), 2);
     task.abort();
     node.shutdown().await.unwrap();
@@ -375,7 +378,7 @@ async fn three_tcp_voters_replicate_membership_changes() {
         loop {
             if let Some((leader, _, _)) = nodes
                 .iter()
-                .find(|(n, _, _)| n.metrics().borrow().state.is_leader())
+                .find(|(n, _, _)| n.metrics().borrow_watched().state.is_leader())
             {
                 let cmd = state::Command::Register(
                     9,
@@ -390,7 +393,7 @@ async fn three_tcp_voters_replicate_membership_changes() {
                     1,
                 );
                 if leader
-                    .client_write(bincode::serialize(&cmd).unwrap())
+                    .client_write(bincode::serialize(&cmd).unwrap().into())
                     .await
                     .is_ok()
                 {

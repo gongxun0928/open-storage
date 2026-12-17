@@ -7,10 +7,11 @@ use crate::{
     tree::{Command, ImportEntry, Inode, Object, Outcome, Reply},
 };
 use open_consensus::{
-    Config, Faults, LogStore, MemoryNetwork, RaftNode,
+    Faults, LogStore, MemoryNetwork, RaftNode,
     openraft::{
-        self, BasicNode, CommittedLeaderId, Entry, EntryPayload, LogId, RaftLogReader,
+        self, BasicNode, EntryPayload, RaftLogReader,
         storage::{RaftLogStorage, RaftStateMachine},
+        vote::RaftLeaderId,
     },
 };
 use std::{fs, io, path::Path, process, time::Instant};
@@ -35,10 +36,10 @@ fn import(path: &str, expected: u64) -> ImportEntry {
     }
 }
 
-fn entry(index: u64, cmd: Command) -> Entry<Config> {
-    Entry {
-        log_id: LogId::new(CommittedLeaderId::new(1, 1), index),
-        payload: EntryPayload::Normal(encode(&cmd).unwrap()),
+fn entry(index: u64, cmd: Command) -> open_consensus::Entry {
+    open_consensus::Entry {
+        log_id: open_consensus::Id::new(open_consensus::LeaderId::new(1, 1), index),
+        payload: EntryPayload::Normal(encode(&cmd).unwrap().into()),
     }
 }
 
@@ -62,7 +63,7 @@ async fn late_batch_conflict_advances_only_applied_position() {
     let dir = tempfile::tempdir().unwrap();
     let open = || Store::open(MetaBackend::RocksDb, dir.path()).unwrap();
     let mut db = open();
-    db.apply([entry(1, Command::Import(import("file", 0)))])
+    db.apply_entries([entry(1, Command::Import(import("file", 0)))])
         .await
         .unwrap();
     let mut expected = rows(&db);
@@ -76,7 +77,7 @@ async fn late_batch_conflict_advances_only_applied_position() {
         ]),
     );
     expected.insert(b"last".to_vec(), encode(&batch.log_id).unwrap());
-    let replies = db.apply([batch]).await.unwrap();
+    let replies = db.apply_entries([batch]).await.unwrap();
     let reply = decode::<Outcome>(&replies[0]).unwrap();
     assert!(matches!(reply, Err(ref e) if e == "concurrent import"));
     assert_eq!(rows(&db), expected);
@@ -88,7 +89,7 @@ async fn late_batch_conflict_advances_only_applied_position() {
         Command::ImportBatch(vec![import("file", 1), import("new/sub/file", 0)]),
     );
     let last = next.log_id;
-    let replies = db.apply([next]).await.unwrap();
+    let replies = db.apply_entries([next]).await.unwrap();
     assert!(matches!(
         decode::<Outcome>(&replies[0]).unwrap(),
         Ok(Reply::Imported(2))
@@ -107,7 +108,7 @@ async fn prepared_batch_matches_replay_and_loses_to_an_intervening_writer() {
         let mut replay = Store::open(kind, &dir.path().join("replay")).unwrap();
         let seed = entry(1, Command::Import(import("file", 0)));
         for db in [&mut leader, &mut replay] {
-            db.apply([seed.clone()]).await.unwrap();
+            db.apply_entries([seed.clone()]).await.unwrap();
         }
 
         let batch = || Command::ImportBatch(vec![import("file", 1), import("a/one", 0)]);
@@ -117,8 +118,8 @@ async fn prepared_batch_matches_replay_and_loses_to_an_intervening_writer() {
         assert_eq!(rows(&leader), rows(&replay));
         let next = entry(2, batch());
         assert_eq!(
-            leader.apply([next.clone()]).await.unwrap(),
-            replay.apply([next]).await.unwrap()
+            leader.apply_entries([next.clone()]).await.unwrap(),
+            replay.apply_entries([next]).await.unwrap()
         );
         assert!(leader.prepared.lock().is_none());
         assert_eq!(rows(&leader), rows(&replay));
@@ -131,8 +132,8 @@ async fn prepared_batch_matches_replay_and_loses_to_an_intervening_writer() {
         leader.proposal(winner()).unwrap();
         leader.proposal(loser()).unwrap();
         let entries = [entry(3, winner()), entry(4, loser())];
-        let replies = leader.apply(entries.clone()).await.unwrap();
-        assert_eq!(replies, replay.apply(entries).await.unwrap());
+        let replies = leader.apply_entries(entries.clone()).await.unwrap();
+        assert_eq!(replies, replay.apply_entries(entries).await.unwrap());
         assert!(
             matches!(decode::<Outcome>(&replies[1]).unwrap(),Err(e) if e == "concurrent import")
         );
@@ -147,11 +148,11 @@ async fn snapshot_install_invalidates_preparation_even_at_same_position() {
     let mut db = Store::open(MetaBackend::RocksDb, &dir.path().join("before")).unwrap();
     let mut source = Store::open(MetaBackend::RocksDb, &dir.path().join("after")).unwrap();
     // Use different trees at one synthetic LogId to isolate the epoch check.
-    db.apply([entry(1, Command::Import(import("file", 0)))])
+    db.apply_entries([entry(1, Command::Import(import("file", 0)))])
         .await
         .unwrap();
     source
-        .apply([entry(1, Command::Import(import("other", 0)))])
+        .apply_entries([entry(1, Command::Import(import("other", 0)))])
         .await
         .unwrap();
     let batch = || Command::ImportBatch(vec![import("file", 1)]);
@@ -164,7 +165,7 @@ async fn snapshot_install_invalidates_preparation_even_at_same_position() {
     let mut before = rows(&db);
     let next = entry(2, batch());
     before.insert(b"last".to_vec(), encode(&next.log_id).unwrap());
-    let replies = db.apply([next]).await.unwrap();
+    let replies = db.apply_entries([next]).await.unwrap();
     assert!(matches!(decode::<Outcome>(&replies[0]).unwrap(),Err(e) if e == "concurrent import"));
     assert_eq!(rows(&db), before);
 }
@@ -229,7 +230,7 @@ async fn visibility_during_committed_import() {
     let write = |request: Vec<u8>| {
         let node = h.node.clone();
         tokio::spawn(async move {
-            let reply = node.client_write(request).await.unwrap();
+            let reply = node.client_write(request.into()).await.unwrap();
             assert!(decode::<Outcome>(&reply.data).unwrap().is_ok());
         })
     };
@@ -238,10 +239,40 @@ async fn visibility_during_committed_import() {
     let add = Command::ImportBatch(vec![import("hot/g", 0)]);
     let writer = write(h.store.proposal(add).unwrap());
     gate.entered().await;
-    let (read, applied) = h.node.get_read_log_id().await.unwrap();
-    let index = read.unwrap().index;
+    let (read, applied) = h
+        .node
+        .get_read_log_id(open_consensus::openraft::raft::ReadPolicy::ReadIndex)
+        .await
+        .unwrap();
+    let index = read.index();
     assert_eq!(applied.unwrap().index + 1, index);
-    assert_eq!(h.store.adding.read().unwrap().index, index);
+    // The commit is visible but the state machine has not published the
+    // proof yet. This read should become eligible before RocksDB commits.
+    assert!(h.store.adding.borrow().is_none());
+    let mut client = c.clone();
+    let request = path("f");
+    let early = tokio::spawn(async move { client.stat_path(request).await });
+    timeout(Duration::from_secs(1), async {
+        while h.store.adding.receiver_count() == 0 {
+            assert!(!early.is_finished());
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    gate.release.notify_one();
+    gate.entered().await;
+    assert_eq!(h.store.adding.borrow().unwrap().index, index);
+    assert_eq!(
+        timeout(Duration::from_secs(1), early)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .into_inner(),
+        old
+    );
+    assert!(!writer.is_finished());
     assert_eq!(
         timeout(Duration::from_secs(1), c.stat_path(path("f")))
             .await
@@ -267,7 +298,15 @@ async fn visibility_during_committed_import() {
     let change = Command::ImportBatch(vec![import("hot/x", 0), import("hot/f", 1)]);
     let overwrite = write(h.store.proposal(change).unwrap());
     timeout(Duration::from_secs(1), async {
-        while h.node.get_read_log_id().await.unwrap().0.unwrap().index == index {
+        while h
+            .node
+            .get_read_log_id(open_consensus::openraft::raft::ReadPolicy::ReadIndex)
+            .await
+            .unwrap()
+            .0
+            .index()
+            == index
+        {
             tokio::task::yield_now().await;
         }
     })
@@ -278,7 +317,7 @@ async fn visibility_during_committed_import() {
     gate.release.notify_one();
     writer.await.unwrap();
     gate.entered().await;
-    assert!(h.store.adding.read().is_none());
+    assert!(h.store.adding.borrow().is_none());
     assert!(timeout(blocked, &mut pending).await.is_err());
     gate.release.notify_one();
     overwrite.await.unwrap();
@@ -296,7 +335,7 @@ async fn visibility_during_committed_import() {
     // Replay without a prepared batch must wait even for pure additions.
     let replay = write(encode(&Command::ImportBatch(vec![import("hot/h", 0)])).unwrap());
     gate.entered().await;
-    assert!(h.store.adding.read().is_none());
+    assert!(h.store.adding.borrow().is_none());
     let mut read = Box::pin(c.stat_path(path("f")));
     assert!(timeout(blocked, &mut read).await.is_err());
     gate.release.notify_one();
@@ -325,7 +364,7 @@ async fn visibility_during_committed_import() {
         }
         let writer = write(request);
         gate.entered().await;
-        assert!(h.store.adding.read().is_none());
+        assert!(h.store.adding.borrow().is_none());
         let mut read = Box::pin(c.stat_path(path("f")));
         assert!(timeout(blocked, &mut read).await.is_err());
         gate.release.notify_one();
@@ -343,7 +382,7 @@ struct FailCommit(Arc<dyn MetaBackendStore>);
 impl ReadView for FailCommit {
     fn get(&self, key: &[u8]) -> io::Result<Option<Vec<u8>>> {
         // The proposal used a view. A hit in Apply must not re-read tree keys.
-        assert_eq!(key, b"last");
+        assert!(key == b"last" || key == b"@snapshot");
         self.0.get(key)
     }
     fn scan(&self, start: &[u8], prefix: &[u8], limit: usize) -> io::Result<Records> {
@@ -354,8 +393,11 @@ impl MetaBackendStore for FailCommit {
     fn view(&self) -> Box<dyn ReadView + '_> {
         self.0.view()
     }
-    fn commit(&self, batch: Records, _: bool) -> io::Result<()> {
-        assert!(batch.contains_key(b"last".as_slice()) && batch.contains_key(b"next".as_slice()));
+    fn commit(&self, batch: Records, replace: bool) -> io::Result<()> {
+        assert!(batch.contains_key(b"last".as_slice()));
+        if !batch.contains_key(b"next".as_slice()) {
+            return self.0.commit(batch, replace);
+        }
         Err(io::Error::other("injected commit failure"))
     }
     fn apply_batch(&self, _: Records, _: Vec<Vec<u8>>) -> io::Result<()> {
@@ -368,22 +410,22 @@ async fn backend_failure_does_not_advance_applied_position() {
     let dir = tempfile::tempdir().unwrap();
     let open = || Store::open(MetaBackend::RocksDb, dir.path()).unwrap();
     let mut db = open();
-    db.apply([entry(1, Command::Import(import("file", 0)))])
+    db.apply_entries([entry(1, Command::Import(import("file", 0)))])
         .await
         .unwrap();
     let before = rows(&db);
     db.backend = Arc::new(FailCommit(db.backend.clone()));
     let add = || Command::ImportBatch(vec![import("new/file", 0)]);
     db.proposal(add()).unwrap();
-    assert!(db.apply([entry(2, add())]).await.is_err());
-    assert!(db.adding.read().is_none());
+    assert!(db.apply_entries([entry(2, add())]).await.is_err());
+    assert!(db.adding.borrow().is_none());
     assert_eq!(rows(&db), before);
     let batch = || Command::ImportBatch(vec![import("file", 1), import("new/file", 0)]);
     db.proposal(batch()).unwrap();
     assert!(db.prepared.lock().is_some());
     let failed = entry(2, batch());
     let err = db
-        .apply([
+        .apply_entries([
             failed.clone(),
             entry(3, Command::Import(import("later", 0))),
         ])
@@ -395,7 +437,7 @@ async fn backend_failure_does_not_advance_applied_position() {
     let mut db = open();
     assert_eq!(rows(&db), before);
     let pos = failed.log_id;
-    let replies = db.apply([failed]).await.unwrap();
+    let replies = db.apply_entries([failed]).await.unwrap();
     assert!(decode::<Outcome>(&replies[0]).unwrap().is_ok());
     assert_eq!(db.applied_state().await.unwrap().0, Some(pos));
     assert_eq!(file(&db).version, 2);
@@ -404,8 +446,7 @@ async fn backend_failure_does_not_advance_applied_position() {
 const CHILD_DIR: &str = "OPEN_METASTORE_DURABILITY_CHILD_DIR";
 const WAIT: Duration = Duration::from_secs(15);
 
-async fn write_until_killed(dir: &Path) {
-    let store = Store::open(MetaBackend::RocksDb, dir).unwrap();
+async fn single_voter(dir: &Path, store: &Store) -> RaftNode<Store> {
     let config = openraft::Config {
         max_in_snapshot_log_to_keep: 0,
         purge_batch_size: 1,
@@ -414,7 +455,7 @@ async fn write_until_killed(dir: &Path) {
     let node = RaftNode::new(
         1,
         Arc::new(config),
-        MemoryNetwork::default(),
+        MemoryNetwork::<Store>::default(),
         LogStore::open(dir, 1024, Faults::default()).unwrap(),
         store.clone(),
     )
@@ -428,8 +469,40 @@ async fn write_until_killed(dir: &Path) {
         .await
         .unwrap();
 
+    node
+}
+
+#[tokio::test]
+async fn failed_backend_commit_cannot_acknowledge_a_raft_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(MetaBackend::RocksDb, dir.path()).unwrap();
+    store.backend = Arc::new(FailCommit(store.backend.clone()));
+    let node = single_voter(dir.path(), &store).await;
+    node.ensure_linearizable(openraft::raft::ReadPolicy::ReadIndex)
+        .await
+        .unwrap();
+    let before = rows(&store);
+    let request = store
+        .proposal(Command::ImportBatch(vec![import("new/file", 0)]))
+        .unwrap();
+    assert!(store.prepared.lock().is_some());
+    let result = tokio::time::timeout(WAIT, node.client_write(request.into()))
+        .await
+        .unwrap();
+    assert!(result.is_err());
+    assert_eq!(rows(&store), before);
+    assert!(store.adding.borrow().is_none());
+    node.shutdown().await.unwrap();
+}
+
+async fn write_until_killed(dir: &Path) {
+    let store = Store::open(MetaBackend::RocksDb, dir).unwrap();
+    let node = single_voter(dir, &store).await;
     let seed = Command::Import(import("file", 0));
-    let v1 = node.client_write(encode(&seed).unwrap()).await.unwrap();
+    let v1 = node
+        .client_write(encode(&seed).unwrap().into())
+        .await
+        .unwrap();
     assert!(decode::<Outcome>(&v1.data).unwrap().is_ok());
     node.trigger().snapshot().await.unwrap();
     node.wait(Some(WAIT))
@@ -442,7 +515,7 @@ async fn write_until_killed(dir: &Path) {
     let batch = Command::ImportBatch(vec![import("more/a", 0), import("more/b", 0)]);
     let request = store.proposal(batch).unwrap();
     assert!(store.prepared.lock().is_some());
-    let result = node.client_write(request).await.unwrap();
+    let result = node.client_write(request.into()).await.unwrap();
     assert!(matches!(
         decode::<Outcome>(&result.data).unwrap(),
         Ok(Reply::Imported(1))
@@ -453,7 +526,10 @@ async fn write_until_killed(dir: &Path) {
         rev: 3,
         object: object(2),
     };
-    let v2 = node.client_write(encode(&refresh).unwrap()).await.unwrap();
+    let v2 = node
+        .client_write(encode(&refresh).unwrap().into())
+        .await
+        .unwrap();
     let Ok(Reply::Attr(attr)) = decode::<Outcome>(&v2.data).unwrap() else {
         panic!("refresh not acknowledged");
     };
@@ -509,7 +585,8 @@ async fn acknowledged_refresh_survives_kill_and_snapshot_replay() {
     assert!(!status.success());
 
     // Check the two durable stores independently before any new election or replay.
-    let (v1, v2): (LogId<u64>, LogId<u64>) = decode(&fs::read(ack).unwrap()).unwrap();
+    let (v1, v2): (open_consensus::Id, open_consensus::Id) =
+        decode(&fs::read(ack).unwrap()).unwrap();
     let mut db = Store::open(MetaBackend::RocksDb, dir.path()).unwrap();
     assert_eq!(db.applied_state().await.unwrap().0, Some(v2));
     let attr = file(&db);
@@ -544,7 +621,7 @@ async fn acknowledged_refresh_survives_kill_and_snapshot_replay() {
     let node = RaftNode::new(
         1,
         Arc::new(cfg),
-        MemoryNetwork::default(),
+        MemoryNetwork::<Store>::default(),
         logs,
         rebuilt.clone(),
     )

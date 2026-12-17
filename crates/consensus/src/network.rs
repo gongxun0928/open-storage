@@ -1,9 +1,10 @@
 use super::*;
 use openraft::{
     BasicNode,
-    error::{InstallSnapshotError, RPCError, RaftError, RemoteError, Unreachable},
-    network::{RPCOption, RaftNetwork, RaftNetworkFactory},
-    raft::*,
+    errors::{RPCError, ReplicationClosed, StreamingError, Unreachable},
+    network::{RPCOption, RaftNetworkFactory, RaftNetworkV2},
+    raft::{AppendEntriesRequest, AppendResult, SnapshotResponse, VoteRequest, VoteResponse},
+    storage::RaftStateMachine,
 };
 use std::{
     collections::BTreeMap,
@@ -12,75 +13,88 @@ use std::{
     sync::{Arc, RwLock},
 };
 
-#[derive(Clone, Default)]
-pub struct MemoryNetwork(Arc<RwLock<BTreeMap<u64, RaftNode>>>);
-pub struct Connection {
-    id: u64,
-    network: MemoryNetwork,
+pub struct MemoryNetwork<SM: RaftStateMachine<Config>>(Arc<RwLock<BTreeMap<u64, RaftNode<SM>>>>);
+impl<SM: RaftStateMachine<Config>> Clone for MemoryNetwork<SM> {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
 }
-type Rpc<E> = RPCError<u64, BasicNode, RaftError<u64, E>>;
-impl Connection {
-    fn node(&self) -> Result<RaftNode, Unreachable> {
+impl<SM: RaftStateMachine<Config>> Default for MemoryNetwork<SM> {
+    fn default() -> Self {
+        Self(Default::default())
+    }
+}
+pub struct Connection<SM: RaftStateMachine<Config>> {
+    id: u64,
+    network: MemoryNetwork<SM>,
+}
+impl<SM: RaftStateMachine<Config>> Connection<SM> {
+    fn node(&self) -> Result<RaftNode<SM>, Unreachable<Config>> {
         self.network
             .0
             .read()
             .unwrap()
             .get(&self.id)
             .cloned()
-            .ok_or_else(|| Unreachable::new(&io::Error::other("node offline")))
+            .ok_or_else(|| Unreachable::from_string("node offline"))
     }
 }
-impl RaftNetworkFactory<Config> for MemoryNetwork {
-    type Network = Connection;
-    async fn new_client(&mut self, id: u64, _: &BasicNode) -> Connection {
+impl<SM: RaftStateMachine<Config, SnapshotData = SnapshotFile>> RaftNetworkFactory<Config>
+    for MemoryNetwork<SM>
+{
+    type Network = Connection<SM>;
+    async fn new_client(&mut self, id: u64, _: &BasicNode) -> Connection<SM> {
         Connection {
             id,
             network: self.clone(),
         }
     }
 }
-impl RaftNetwork<Config> for Connection {
+impl<SM: RaftStateMachine<Config, SnapshotData = SnapshotFile>> RaftNetworkV2<Config>
+    for Connection<SM>
+{
+    type SnapshotData = SnapshotFile;
     async fn append_entries(
         &mut self,
         req: AppendEntriesRequest<Config>,
         _: RPCOption,
-    ) -> Result<AppendEntriesResponse<u64>, Rpc<openraft::error::Infallible>> {
-        self.node()
-            .map_err(RPCError::Unreachable)?
+    ) -> Result<AppendResult<Config>, RPCError<Config>> {
+        self.node()?
             .append_entries(req)
             .await
-            .map_err(|e| RPCError::RemoteError(RemoteError::new(self.id, e)))
+            .map_err(|e| Unreachable::new(&e).into())
     }
     async fn vote(
         &mut self,
-        req: VoteRequest<u64>,
+        req: VoteRequest<Config>,
         _: RPCOption,
-    ) -> Result<VoteResponse<u64>, Rpc<openraft::error::Infallible>> {
-        self.node()
-            .map_err(RPCError::Unreachable)?
+    ) -> Result<VoteResponse<Config>, RPCError<Config>> {
+        self.node()?
             .vote(req)
             .await
-            .map_err(|e| RPCError::RemoteError(RemoteError::new(self.id, e)))
+            .map_err(|e| Unreachable::new(&e).into())
     }
-    async fn install_snapshot(
+    async fn full_snapshot(
         &mut self,
-        req: InstallSnapshotRequest<Config>,
+        vote: Vote,
+        snapshot: Snapshot,
+        cancel: impl Future<Output = ReplicationClosed> + Send + 'static,
         _: RPCOption,
-    ) -> Result<InstallSnapshotResponse<u64>, Rpc<InstallSnapshotError>> {
-        self.node()
-            .map_err(RPCError::Unreachable)?
-            .install_snapshot(req)
-            .await
-            .map_err(|e| RPCError::RemoteError(RemoteError::new(self.id, e)))
+    ) -> Result<SnapshotResponse<Config>, StreamingError<Config>> {
+        let node = self.node()?;
+        tokio::select! {
+            closed = cancel => Err(closed.into()),
+            result = node.install_full_snapshot(vote, snapshot) => result.map_err(|e| Unreachable::new(&e).into()),
+        }
     }
 }
 
 /// Local nodes use independent durable stores. Stopped nodes can reopen the same directory.
-pub struct LocalCluster<A> {
+pub struct LocalCluster<A: Application> {
     dir: PathBuf,
     config: Arc<openraft::Config>,
-    network: MemoryNetwork,
-    pub nodes: BTreeMap<u64, (RaftNode, StateStore<A>)>,
+    network: MemoryNetwork<StateStore<A>>,
+    pub nodes: BTreeMap<u64, (RaftNode<StateStore<A>>, StateStore<A>)>,
 }
 impl<A: Application> LocalCluster<A> {
     pub fn new(path: impl AsRef<Path>, config: openraft::Config) -> anyhow::Result<Self> {
@@ -130,7 +144,7 @@ impl<A: Application> LocalCluster<A> {
     }
 }
 
-impl<A> Drop for LocalCluster<A> {
+impl<A: Application> Drop for LocalCluster<A> {
     fn drop(&mut self) {
         // Each running Raft owns a network handle. Release the reverse handles too.
         self.network.0.write().unwrap().clear();

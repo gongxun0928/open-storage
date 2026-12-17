@@ -1,11 +1,12 @@
 use super::*;
+use futures::{Stream, StreamExt};
 use openraft::{
-    EntryPayload, RaftSnapshotBuilder, Snapshot, SnapshotMeta, storage::RaftStateMachine,
+    EntryPayload, RaftSnapshotBuilder,
+    storage::{EntryResponder, RaftStateMachine},
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
-    fs,
-    io::{self, SeekFrom},
+    fs, io,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
@@ -15,7 +16,7 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt};
 pub trait Application: Serialize + DeserializeOwned + Default + Send + Sync + 'static {
     fn apply(&mut self, command: &[u8]) -> Vec<u8>;
 }
-type Meta = SnapshotMeta<u64, openraft::BasicNode>;
+
 #[derive(Serialize, Deserialize, Default)]
 struct Applied<A> {
     last: Option<Id>,
@@ -38,7 +39,6 @@ fn metadata<A>(state: &Applied<A>) -> Meta {
     Meta {
         last_log_id: state.last,
         last_membership: state.membership.clone(),
-        snapshot_id: format!("{:?}", state.last),
     }
 }
 impl<A: Application> StateStore<A> {
@@ -65,73 +65,74 @@ impl<A: Application> StateStore<A> {
         f(inner.state.last, &inner.state.app)
     }
 }
-fn snapshot(meta: Meta, bytes: Vec<u8>) -> Snapshot<Config> {
+fn snapshot(meta: Meta, bytes: Vec<u8>) -> Snapshot {
     Snapshot {
         meta,
-        snapshot: Box::new(SnapshotFile::from_bytes(bytes)),
+        snapshot: SnapshotFile::from_bytes(bytes),
     }
 }
 impl<A: Application> RaftSnapshotBuilder<Config> for StateStore<A> {
-    async fn build_snapshot(&mut self) -> Result<Snapshot<Config>, StoreError> {
+    type SnapshotData = SnapshotFile;
+    async fn build_snapshot(&mut self) -> Result<Snapshot, io::Error> {
         let mut inner = self.0.lock().unwrap();
         let meta = metadata(&inner.state);
-        let bytes = bincode::serialize(&inner.state).map_err(storage_err)?;
+        let bytes = bincode::serialize(&inner.state).map_err(io::Error::other)?;
         disk::snapshot(
             &inner.dir,
             meta.last_log_id.map_or(0, |id| id.index),
             &bytes,
             &inner.faults,
-        )
-        .map_err(storage_err)?;
+        )?;
         inner.current = Some((meta.clone(), bytes.clone()));
         Ok(snapshot(meta, bytes))
     }
 }
 impl<A: Application> RaftStateMachine<Config> for StateStore<A> {
     type SnapshotBuilder = Self;
+    type SnapshotData = SnapshotFile;
     async fn get_snapshot_builder(&mut self) -> Self {
         self.clone()
     }
-    async fn applied_state(&mut self) -> Result<(Option<Id>, Membership), StoreError> {
+    async fn applied_state(&mut self) -> Result<(Option<Id>, Membership), io::Error> {
         let inner = self.0.lock().unwrap();
         Ok((inner.state.last, inner.state.membership.clone()))
     }
-    async fn apply<I>(&mut self, entries: I) -> Result<Vec<Vec<u8>>, StoreError>
+    async fn apply<S>(&mut self, mut entries: S) -> io::Result<()>
     where
-        I: IntoIterator<Item = Entry> + Send,
-        I::IntoIter: Send,
+        S: Stream<Item = io::Result<EntryResponder<Config>>> + Unpin + Send,
     {
-        let mut inner = self.0.lock().unwrap();
-        let state = &mut inner.state;
-        Ok(entries
-            .into_iter()
-            .map(|e| {
+        while let Some(item) = entries.next().await {
+            let (e, responder) = item?;
+            let response = {
+                let mut inner = self.0.lock().unwrap();
+                let state = &mut inner.state;
                 state.last = Some(e.log_id);
                 match e.payload {
-                    EntryPayload::Normal(cmd) => state.app.apply(&cmd),
+                    EntryPayload::Normal(cmd) => state.app.apply(&cmd.0),
                     EntryPayload::Membership(m) => {
                         state.membership = Membership::new(Some(e.log_id), m);
                         vec![]
                     }
                     EntryPayload::Blank => vec![],
                 }
-            })
-            .collect())
-    }
-    async fn begin_receiving_snapshot(&mut self) -> Result<Box<SnapshotFile>, StoreError> {
-        Ok(Box::new(SnapshotFile::default()))
+            };
+            if let Some(tx) = responder {
+                tx.send(response);
+            }
+        }
+        Ok(())
     }
     async fn install_snapshot(
         &mut self,
         meta: &Meta,
-        mut data: Box<SnapshotFile>,
-    ) -> Result<(), StoreError> {
-        data.seek(SeekFrom::Start(0)).await.map_err(storage_err)?;
+        mut data: SnapshotFile,
+    ) -> Result<(), io::Error> {
+        data.rewind().await?;
         let mut bytes = Vec::new();
-        data.read_to_end(&mut bytes).await.map_err(storage_err)?;
-        let state: Applied<A> = bincode::deserialize(&bytes).map_err(storage_err)?;
+        data.read_to_end(&mut bytes).await?;
+        let state: Applied<A> = bincode::deserialize(&bytes).map_err(io::Error::other)?;
         if (state.last, &state.membership) != (meta.last_log_id, &meta.last_membership) {
-            return Err(storage_err("snapshot metadata mismatch"));
+            return Err(io::Error::other("snapshot metadata mismatch"));
         }
         let mut inner = self.0.lock().unwrap();
         disk::snapshot(
@@ -139,13 +140,12 @@ impl<A: Application> RaftStateMachine<Config> for StateStore<A> {
             state.last.map_or(0, |id| id.index),
             &bytes,
             &inner.faults,
-        )
-        .map_err(storage_err)?;
+        )?;
         inner.state = state;
         inner.current = Some((meta.clone(), bytes));
         Ok(())
     }
-    async fn get_current_snapshot(&mut self) -> Result<Option<Snapshot<Config>>, StoreError> {
+    async fn get_current_snapshot(&mut self) -> Result<Option<Snapshot>, io::Error> {
         Ok(self
             .0
             .lock()
