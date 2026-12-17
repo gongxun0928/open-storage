@@ -153,8 +153,6 @@ pub struct MetaStoreConfig {
     pub inode_cache_bytes: u64,
     /// Accounted bytes across all positive directory-entry cache shards.
     pub dentry_cache_bytes: u64,
-    /// Enable frequency-based admission within the hot-cache budgets.
-    pub heavykeeper: bool,
     /// Master gRPC address to sync the mount table from.
     pub master_addr: String,
 }
@@ -172,7 +170,6 @@ impl Default for MetaStoreConfig {
             backend: MetaBackend::RocksDb,
             inode_cache_bytes: 128 << 20,
             dentry_cache_bytes: 48 << 20,
-            heavykeeper: false,
             master_addr: "http://127.0.0.1:9000".into(),
         }
     }
