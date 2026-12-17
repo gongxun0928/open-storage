@@ -1,5 +1,6 @@
 //! Leader-driven, page-checkpointed background cache jobs.
 use async_trait::async_trait;
+use futures::future::join_all;
 use open_common::SlotTable;
 use open_proto::rpc::pb::{master::v1 as m, metastore::v1::InodeAttr, worker::v1 as w};
 use serde::{Deserialize, Serialize};
@@ -148,7 +149,6 @@ pub trait WorkerDispatcher: Send + Sync {
         addr: &str,
         task: w::SubmitTaskRequest,
         bandwidth_limit: u64,
-        file_size: u64,
     ) -> Result<(), Status>;
     async fn cancel(&self, addr: &str, id: u64) -> Result<(), Status>;
 }
@@ -335,29 +335,39 @@ impl JobScheduler {
             return Ok(());
         }
         let page = self.meta.page(job, &view).await?;
-        for file in page.files {
-            if file.mount_id != job.mount_id || file.block_size == 0 {
-                return Err(Status::failed_precondition("invalid file metadata"));
-            }
-            let count = file.size.div_ceil(file.block_size.into());
-            if count > u64::from(u32::MAX) + 1 {
-                return Err(Status::out_of_range("block index exceeds u32"));
-            }
-            next.progress.total_blocks += count;
-            for start in (0..count).step_by(64) {
-                let end = count.min(start + 64);
-                if let Err(e) = self.batch(term, job, &view, &file, start..end).await {
-                    next.progress.failed_blocks += end - start;
-                    return Err(e);
-                }
-                next.progress.done_blocks += end - start;
+        // Match one Worker's default number of background slots. Large
+        // files already batch blocks, and throttled jobs must stay serial.
+        let width = if job.kind == JobKind::Load
+            && job.bandwidth_limit == 0
+            && page.files.iter().all(|f| f.size <= u64::from(f.block_size))
+        {
+            4
+        } else {
+            1
+        };
+        for group in page.files.chunks(width) {
+            let run = async |file: &InodeAttr| {
+                let mut progress = Progress::default();
+                let status = self
+                    .dispatch_file(term, job, &view, file, &mut progress)
+                    .await;
+                (progress, status)
+            };
+            // Drain the group before retrying. Unacknowledged work must not
+            // race a replay of the same task IDs on the next scheduler pass.
+            let mut group_result = Ok(());
+            for (file, (delta, status)) in group.iter().zip(join_all(group.iter().map(run)).await) {
+                next.progress.total_blocks += delta.total_blocks;
+                next.progress.done_blocks += delta.done_blocks;
+                next.progress.failed_blocks += delta.failed_blocks;
                 if job.kind == JobKind::Load {
-                    // Count a logical range once, after every requested replica succeeded.
-                    let block = u64::from(file.block_size);
-                    let bytes = (file.size - start * block).min((end - start) * block);
-                    result.loaded_bytes = result.loaded_bytes.saturating_add(bytes);
+                    // A logical block counts once after all replicas succeeded.
+                    let bytes = delta.done_blocks * u64::from(file.block_size);
+                    result.loaded_bytes = result.loaded_bytes.saturating_add(bytes.min(file.size));
                 }
+                group_result = group_result.and(status);
             }
+            group_result?;
         }
         if self.cluster.slot_version() != view.slot_version {
             return Err(Status::aborted("slot owners changed"));
@@ -368,6 +378,33 @@ impl JobScheduler {
         }
         Ok(())
     }
+    async fn dispatch_file(
+        &self,
+        term: u64,
+        job: &JobRecord,
+        view: &View,
+        file: &InodeAttr,
+        progress: &mut Progress,
+    ) -> Result<(), Status> {
+        if file.mount_id != job.mount_id || file.block_size == 0 {
+            return Err(Status::failed_precondition("invalid file metadata"));
+        }
+        let count = file.size.div_ceil(file.block_size.into());
+        if count > u64::from(u32::MAX) + 1 {
+            return Err(Status::out_of_range("block index exceeds u32"));
+        }
+        progress.total_blocks = count;
+        for start in (0..count).step_by(64) {
+            let end = count.min(start + 64);
+            if let Err(e) = self.batch(term, job, view, file, start..end).await {
+                progress.failed_blocks = end - start;
+                return Err(e);
+            }
+            progress.done_blocks = end;
+        }
+        Ok(())
+    }
+
     async fn batch(
         &self,
         term: u64,
@@ -397,6 +434,7 @@ impl JobScheduler {
                 mount_rev: file.mount_rev,
                 inode_id: file.inode_id,
                 file_version: file.file_version,
+                file_size: file.size,
                 block_idx,
                 block_size: file.block_size,
                 ufs_rel_path: file.ufs_rel_path.clone(),
@@ -480,7 +518,6 @@ impl JobScheduler {
                         source_peer_hint: hint,
                     },
                     job.bandwidth_limit,
-                    file.size,
                 )
                 .await?;
         }

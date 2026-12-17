@@ -286,32 +286,36 @@ struct RpcClients {
 }
 
 impl RpcClients {
-    async fn worker_channel(&self, addr: &str, timeout: Duration) -> Result<Channel, Status> {
+    fn worker_channel(&self, addr: &str, timeout: Duration) -> Result<Channel, Status> {
         // Endpoint timeouts apply to every RPC on the channel. A throttled
         // transfer can need a different deadline even for the same worker.
-        if let Some((deadline, channel)) = self.workers.lock().get(addr)
+        let mut workers = self.workers.lock();
+        if let Some((deadline, channel)) = workers.get(addr)
             && *deadline == timeout
         {
             return Ok(channel.clone());
         }
-        let channel = channel(addr, timeout).await?;
-        self.workers
-            .lock()
-            .insert(addr.to_owned(), (timeout, channel.clone()));
+        // Install a single lazy channel before concurrent submissions poll it.
+        let channel = endpoint(addr, timeout)?.connect_lazy();
+        workers.insert(addr.to_owned(), (timeout, channel.clone()));
         Ok(channel)
     }
 }
 
-async fn channel(addr: &str, timeout: Duration) -> Result<Channel, Status> {
+fn endpoint(addr: &str, timeout: Duration) -> Result<Endpoint, Status> {
     let url = if addr.contains("://") {
         addr.to_owned()
     } else {
         format!("http://{addr}")
     };
-    Endpoint::from_shared(url)
+    Ok(Endpoint::from_shared(url)
         .map_err(|e| Status::invalid_argument(e.to_string()))?
         .timeout(timeout)
-        .connect_timeout(Duration::from_secs(3))
+        .connect_timeout(Duration::from_secs(3)))
+}
+
+async fn channel(addr: &str, timeout: Duration) -> Result<Channel, Status> {
+    endpoint(addr, timeout)?
         .connect()
         .await
         .map_err(|e| Status::unavailable(e.to_string()))
@@ -323,14 +327,14 @@ impl WorkerDispatcher for RpcClients {
         addr: &str,
         task: w::SubmitTaskRequest,
         limit: u64,
-        size: u64,
     ) -> Result<(), Status> {
         let batch_bytes: u64 = task
             .blocks
             .iter()
             .map(|b| {
                 let block = u64::from(b.block_size);
-                size.saturating_sub(u64::from(b.block_idx) * block)
+                b.file_size
+                    .saturating_sub(u64::from(b.block_idx) * block)
                     .min(block)
             })
             .sum();
@@ -340,20 +344,20 @@ impl WorkerDispatcher for RpcClients {
             batch_bytes.div_ceil(limit)
         };
         let timeout = Duration::from_secs(60 + transfer_secs);
-        let mut req = Request::new(task);
+        let mut req = open_proto::rpc::internal_request(task, &self.token);
         req.set_timeout(timeout);
         req.metadata_mut()
             .insert("x-open-bandwidth-limit", limit.into());
-        req.metadata_mut().insert("x-open-file-size", size.into());
         w::worker_control_service_client::WorkerControlServiceClient::new(
-            self.worker_channel(addr, timeout).await?,
+            self.worker_channel(addr, timeout)?,
         )
         .submit_task(req)
         .await?;
         Ok(())
     }
     async fn cancel(&self, addr: &str, id: u64) -> Result<(), Status> {
-        let mut req = Request::new(w::CancelJobRequest { job_id: id });
+        let mut req =
+            open_proto::rpc::internal_request(w::CancelJobRequest { job_id: id }, &self.token);
         req.set_timeout(Duration::from_secs(5));
         w::worker_control_service_client::WorkerControlServiceClient::new(
             channel(addr, Duration::from_secs(5)).await?,

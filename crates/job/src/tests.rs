@@ -9,6 +9,7 @@ struct Lab {
     term: AtomicU64,
     owners: Mutex<Vec<u64>>,
     pages: Mutex<Vec<Vec<u8>>>,
+    files: Mutex<Option<Vec<InodeAttr>>>,
     sent: Mutex<Vec<(String, w::SubmitTaskRequest)>>,
     cancelled: Mutex<Vec<String>>,
     block: AtomicBool,
@@ -36,6 +37,7 @@ impl Lab {
             term: 1.into(),
             owners: Mutex::new(vec![1, 2, 3]),
             pages: Default::default(),
+            files: Default::default(),
             sent: Default::default(),
             cancelled: Default::default(),
             block: false.into(),
@@ -126,6 +128,12 @@ impl MetaLister for Lab {
     }
     async fn page(&self, job: &JobRecord, _: &View) -> Result<Page, Status> {
         self.pages.lock().push(job.list_cursor.clone());
+        if let Some(files) = self.files.lock().clone() {
+            return Ok(Page {
+                files,
+                next_cursor: None,
+            });
+        }
         let first = job.list_cursor.is_empty();
         Ok(Page {
             files: vec![InodeAttr {
@@ -142,13 +150,7 @@ impl MetaLister for Lab {
 }
 #[async_trait]
 impl WorkerDispatcher for Lab {
-    async fn submit(
-        &self,
-        addr: &str,
-        task: w::SubmitTaskRequest,
-        _: u64,
-        _: u64,
-    ) -> Result<(), Status> {
+    async fn submit(&self, addr: &str, task: w::SubmitTaskRequest, _: u64) -> Result<(), Status> {
         self.sent.lock().push((addr.into(), task));
         if self.block.swap(false, SeqCst) {
             self.entered.notify_one();
@@ -165,6 +167,84 @@ impl WorkerDispatcher for Lab {
         Ok(())
     }
 }
+fn small_load() -> Arc<Lab> {
+    let lab = Lab::new(JobKind::Load);
+    lab.job.lock().replicas = 1;
+    *lab.files.lock() = Some(
+        (1..=9)
+            .map(|i| InodeAttr {
+                inode_id: i + 10,
+                mount_id: 1,
+                file_version: i,
+                block_size: 10,
+                size: i,
+                ..Default::default()
+            })
+            .collect(),
+    );
+    lab.block.store(true, SeqCst);
+    lab
+}
+
+#[tokio::test]
+async fn load_overlaps_only_one_group_and_commits_at_page_end() {
+    for (limit, expected) in [(0, 4), (42, 1)] {
+        let lab = small_load();
+        lab.job.lock().bandwidth_limit = limit;
+        let scheduler = lab.scheduler();
+        let tick = tokio::spawn(async move { scheduler.tick().await });
+        lab.entered.notified().await;
+        // The first primary is parked. No later group may start yet.
+        assert_eq!(lab.sent.lock().len(), expected);
+        assert_eq!(lab.loaded.load(SeqCst), 0);
+        assert_eq!(lab.job.lock().progress.done_blocks, 0);
+        lab.release.notify_one();
+        tick.await.unwrap().unwrap();
+        assert_eq!(lab.sent.lock().len(), 9);
+        assert_eq!(lab.loaded.load(SeqCst), 45);
+        let job = lab.job.lock();
+        assert_eq!(job.state, JobState::Succeeded);
+        assert_eq!(
+            (job.progress.done_blocks, job.progress.total_blocks),
+            (9, 9)
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn partial_group_retries_without_counting_the_first_attempt() {
+    let lab = small_load();
+    let scheduler = Arc::new(lab.scheduler());
+    let pass = scheduler.clone();
+    let tick = tokio::spawn(async move { pass.tick().await });
+    lab.entered.notified().await;
+    lab.fail.store(true, SeqCst);
+    lab.release.notify_one();
+    tick.await.unwrap().unwrap();
+    assert_eq!(lab.sent.lock().len(), 4);
+    assert_eq!(lab.loaded.load(SeqCst), 0);
+    assert_eq!(lab.job.lock().progress.total_blocks, 0);
+    tokio::time::advance(Duration::from_millis(20)).await;
+    scheduler.tick().await.unwrap();
+    assert_eq!(lab.job.lock().state, JobState::Succeeded);
+    assert_eq!(lab.job.lock().progress.done_blocks, 9);
+    assert_eq!(lab.loaded.load(SeqCst), 45);
+}
+
+#[tokio::test]
+async fn cancellation_prevents_the_next_load_group() {
+    let lab = small_load();
+    let scheduler = lab.scheduler();
+    let tick = tokio::spawn(async move { scheduler.tick().await });
+    lab.entered.notified().await;
+    lab.scheduler().cancel(1).await.unwrap();
+    lab.release.notify_one();
+    tick.await.unwrap().unwrap();
+    assert_eq!(lab.job.lock().state, JobState::Cancelled);
+    assert_eq!(lab.loaded.load(SeqCst), 0);
+    assert_eq!(lab.sent.lock().len(), 4);
+}
+
 #[tokio::test]
 async fn primary_completion_precedes_replica_fanout() {
     for kind in [JobKind::Load, JobKind::Replicate] {

@@ -1,7 +1,8 @@
 use super::{ShardedFoyerStore, mounts::Mounts};
-use open_common::BlockKey;
+use open_common::{BlockKey, config::InternalToken};
 use open_fetch::{
-    FetchBlockMeta, FetchPolicy, FetchPriority, FetchRequest, LocalBlockStore, P0FetchEngine,
+    FetchBlockMeta, FetchEngine, FetchPolicy, FetchPriority, FetchRequest, LocalBlockStore,
+    P0FetchEngine,
 };
 use open_proto::rpc::pb::{
     master::v1::JobKind,
@@ -21,6 +22,7 @@ impl Drop for Running<'_> {
 }
 
 pub(crate) struct Control {
+    token: InternalToken,
     store: Arc<ShardedFoyerStore>,
     mounts: Arc<Mounts>,
     engine: P0FetchEngine,
@@ -30,6 +32,7 @@ pub(crate) struct Control {
 }
 impl Control {
     pub fn new(
+        token: InternalToken,
         store: Arc<ShardedFoyerStore>,
         mounts: Arc<Mounts>,
         engine: P0FetchEngine,
@@ -37,6 +40,7 @@ impl Control {
         sync_now: Arc<Notify>,
     ) -> Self {
         Self {
+            token,
             store,
             mounts,
             engine,
@@ -60,15 +64,20 @@ impl Control {
                 self.store.remove(&key).await?;
                 continue;
             }
-            open_common::validate_block_size(b.block_size)?;
+            // The authenticated Master read size and ETag from the same
+            // inode version. Validate the range even on a cache hit. A miss
+            // still requires an exact-length If-Match read or a verified peer.
+            open_common::block_len(b.file_size, b.block_size, b.block_idx)?;
+            self.mounts
+                .remember_size(b.inode_id, b.file_version, b.file_size);
             self.engine
-                .fetch_without_file_size(FetchRequest {
+                .fetch(FetchRequest {
                     meta: FetchBlockMeta {
                         key,
                         mount_id: b.mount_id,
                         mount_rev: b.mount_rev,
                         block_size: b.block_size,
-                        file_size: 0,
+                        file_size: b.file_size,
                         etag: b.etag,
                         ufs_rel_path: b.ufs_rel_path,
                     },
@@ -97,6 +106,7 @@ impl WorkerControlService for Control {
         &self,
         request: Request<SubmitTaskRequest>,
     ) -> Result<Response<SubmitTaskResponse>, Status> {
+        open_proto::rpc::authorize_internal(&request, &self.token)?;
         let req = request.into_inner();
         let kind = req.kind();
         if matches!(kind, JobKind::Unspecified | JobKind::Import) {
@@ -125,6 +135,8 @@ impl WorkerControlService for Control {
                     Status::unavailable(e.to_string())
                 }
                 open_common::Error::Cancelled(_) => Status::cancelled(e.to_string()),
+                open_common::Error::StaleVersion(_) => Status::failed_precondition("source version changed"),
+                open_common::Error::InvalidArgument(_) | open_common::Error::OutOfRange(_) => Status::invalid_argument(e.to_string()),
                 _ => Status::internal(e.to_string()),
             })?,
         }
@@ -134,6 +146,7 @@ impl WorkerControlService for Control {
         &self,
         request: Request<CancelJobRequest>,
     ) -> Result<Response<CancelJobResponse>, Status> {
+        open_proto::rpc::authorize_internal(&request, &self.token)?;
         for ((job, _), tx) in self.tasks.lock().iter() {
             if *job == request.get_ref().job_id {
                 tx.send_replace(true);

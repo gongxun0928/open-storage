@@ -171,6 +171,7 @@ mod tests {
             inode_id: 1,
             file_version: 2,
             block_idx: 7,
+            file_size: 32 * 1024 * 1024,
             block_size: 4 * 1024 * 1024,
             ufs_rel_path: "ds/part-7.bin".into(),
             etag: "etag-v2".into(),

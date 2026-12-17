@@ -452,6 +452,7 @@ async fn metrics_endpoint_reports_what_the_worker_did() {
 struct CountStore {
     ufs: MockUfs,
     gets: AtomicUsize,
+    heads: AtomicUsize,
     gate: tokio::sync::Semaphore,
     active: AtomicUsize,
 }
@@ -468,6 +469,7 @@ impl open_ufs::ObjectStore for CountStore {
         self.ufs.list_prefix(p, t).await
     }
     async fn stat(&self, p: &str) -> open_common::Result<open_ufs::ObjectMeta> {
+        self.heads.fetch_add(1, Ordering::SeqCst);
         self.ufs.stat(p).await
     }
     async fn range_read(
@@ -524,13 +526,16 @@ async fn run_tasks() {
         ufs: MockUfs::new(),
         active: 0.into(),
         gets: 0.into(),
+        heads: 0.into(),
         gate: tokio::sync::Semaphore::new(3),
     });
+    use open_proto::rpc::internal_request;
+    let token = open_common::config::InternalToken("test-control".into());
     let start = |name: &str| {
         let store = store.clone();
         open_worker::start_with_ufs_factory(
             WorkerConfig {
-                internal_token: Default::default(),
+                internal_token: token.clone(),
                 read_timeout_ms: 30_000,
                 cache_block_size: open_common::DEFAULT_BLOCK_SIZE,
                 worker_key: String::new(),
@@ -564,6 +569,7 @@ async fn run_tasks() {
         ..Default::default()
     };
     let block = BlockMeta {
+        file_size: 2 << 20,
         mount_id: 1,
         mount_rev: 1,
         inode_id: 33,
@@ -580,7 +586,14 @@ async fn run_tasks() {
         blocks: vec![block.clone()],
         source_peer_hint: String::new(),
     };
-    a.submit_task(task(JobKind::Load)).await.unwrap();
+    assert_eq!(
+        a.submit_task(task(JobKind::Load)).await.unwrap_err().code(),
+        tonic::Code::Unauthenticated
+    );
+    a.submit_task(internal_request(task(JobKind::Load), &token))
+        .await
+        .unwrap();
+    assert_eq!(store.heads.load(Ordering::SeqCst), 0);
     let mut old_tcp = TcpStream::connect(old.data_addr()).await.unwrap();
     assert_eq!(read(&mut old_tcp, &req, 0).await.unwrap(), "test");
     let new = start("secondary").await.unwrap();
@@ -589,11 +602,15 @@ async fn run_tasks() {
         .unwrap();
     let mut replicate = task(JobKind::Replicate);
     replicate.source_peer_hint = old.data_addr().to_string();
-    b.submit_task(replicate).await.unwrap();
+    b.submit_task(internal_request(replicate, &token))
+        .await
+        .unwrap();
     let mut tcp = TcpStream::connect(new.data_addr()).await.unwrap();
     assert_eq!(read(&mut tcp, &req, FLAG_LOCAL_ONLY).await.unwrap(), "test");
     assert_eq!(store.gets.load(Ordering::SeqCst), 1);
-    b.submit_task(task(JobKind::Free)).await.unwrap();
+    b.submit_task(internal_request(task(JobKind::Free), &token))
+        .await
+        .unwrap();
     assert_eq!(
         read(&mut tcp, &req, FLAG_LOCAL_ONLY).await,
         Err(FrameStatus::Miss)
@@ -626,7 +643,9 @@ async fn run_tasks() {
     assert_eq!(stats.ufs_fetch_bytes.load(Ordering::SeqCst), 0);
     assert_eq!(stats.cache_misses.load(Ordering::SeqCst), 2);
     old.shutdown().await.unwrap();
-    b.submit_task(task(JobKind::Free)).await.unwrap();
+    b.submit_task(internal_request(task(JobKind::Free), &token))
+        .await
+        .unwrap();
     assert_eq!(read(&mut tcp, &req, 0).await.unwrap(), "test");
     assert_eq!(store.gets.load(Ordering::SeqCst), 2);
     // Two more cold blocks: one can finish, the next must wait in UFS.
@@ -634,8 +653,9 @@ async fn run_tasks() {
     load.blocks[0].inode_id = 34;
     load.blocks.push(BlockMeta {
         inode_id: 35,
-        ..block
+        ..block.clone()
     });
+    let load = internal_request(load, &token);
     let mut runner = b.clone();
     let pending = tokio::spawn(async move { runner.submit_task(load).await });
     while store.gets.load(Ordering::SeqCst) < 4 {
@@ -649,7 +669,14 @@ async fn run_tasks() {
             .running_tasks,
         1
     );
-    b.cancel_job(CancelJobRequest { job_id: 1 }).await.unwrap();
+    let cancel = CancelJobRequest { job_id: 1 };
+    assert_eq!(
+        b.cancel_job(cancel).await.unwrap_err().code(),
+        tonic::Code::Unauthenticated
+    );
+    b.cancel_job(internal_request(cancel, &token))
+        .await
+        .unwrap();
     assert_eq!(
         pending.await.unwrap().unwrap_err().code(),
         tonic::Code::Cancelled
@@ -667,6 +694,57 @@ async fn run_tasks() {
             .running_tasks,
         0
     );
+    // A short tail must use the version-pinned length, even without a HEAD.
+    let before = store.heads.load(Ordering::SeqCst);
+    let mut tail = task(JobKind::Load);
+    let mut bytes = vec![0; 2 << 20];
+    bytes.extend_from_slice(b"tail");
+    let tag = store.ufs.put("healthy", bytes);
+    tail.blocks[0] = BlockMeta {
+        inode_id: 36,
+        block_idx: 1,
+        file_size: (2 << 20) + 4,
+        ufs_rel_path: "healthy".into(),
+        etag: tag.clone(),
+        ..block.clone()
+    };
+    b.submit_task(internal_request(tail.clone(), &token))
+        .await
+        .unwrap();
+    req.inode_id = 36;
+    req.block_idx = 1;
+    req.ufs_rel_path = "healthy".into();
+    req.etag = tag;
+    assert_eq!(read(&mut tcp, &req, FLAG_LOCAL_ONLY).await.unwrap(), "tail");
+    tail.blocks[0].file_size = 2 << 20;
+    assert_eq!(
+        b.submit_task(internal_request(tail.clone(), &token))
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::InvalidArgument
+    );
+
+    // The source has changed since listing. Even a same-size replacement
+    // must fail the conditional GET and leave the stale cache key absent.
+    tail.blocks[0].file_size += 4;
+    tail.blocks[0].inode_id = 37;
+    req.inode_id = 37;
+    store.ufs.put("healthy", vec![1; (2 << 20) + 4]);
+    let gets = store.gets.load(Ordering::SeqCst);
+    assert_eq!(
+        b.submit_task(internal_request(tail, &token))
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::FailedPrecondition
+    );
+    assert_eq!(store.gets.load(Ordering::SeqCst), gets + 1);
+    assert_eq!(
+        read(&mut tcp, &req, FLAG_LOCAL_ONLY).await,
+        Err(FrameStatus::Miss)
+    );
+    assert_eq!(store.heads.load(Ordering::SeqCst), before);
     new.shutdown().await.unwrap();
     server.abort();
 }
@@ -695,6 +773,7 @@ async fn closed_connections_release_foreground_slots_and_half_close_preserves_re
     let store = Arc::new(CountStore {
         ufs: MockUfs::new(),
         gets: 0.into(),
+        heads: 0.into(),
         active: 0.into(),
         gate: tokio::sync::Semaphore::new(0),
     });
