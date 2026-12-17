@@ -2,10 +2,7 @@
 //! Raft metadata. Snapshot records live outside the replicated keyspace.
 use crate::tree::Inode;
 use open_common::{Error, MetaBackend, ROOT_INODE_ID, Result};
-use open_consensus::{
-    Faults,
-    openraft::{BasicNode, SnapshotMeta},
-};
+use open_consensus::{Faults, Meta};
 use parking_lot::RwLock;
 use rocksdb::{DB, Direction, IteratorMode, WriteBatch, WriteOptions};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -24,7 +21,7 @@ pub const SNAPSHOT_MAGIC: &[u8; 8] = b"OSMSNP01";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SnapshotDescriptor {
-    pub meta: SnapshotMeta<u64, BasicNode>,
+    pub meta: Meta,
     pub file_name: String,
     pub file_len: u64,
     pub checksum: u32,
@@ -223,8 +220,8 @@ pub fn fetch<T: DeserializeOwned>(db: &dyn ReadView, key: &[u8]) -> io::Result<O
 }
 
 pub(crate) struct SnapshotSummary {
-    pub last: Option<open_consensus::openraft::LogId<u64>>,
-    pub members: open_consensus::openraft::StoredMembership<u64, BasicNode>,
+    pub last: Option<open_consensus::Id>,
+    pub members: open_consensus::Membership,
     pub file_len: u64,
     pub checksum: u32,
 }
@@ -251,8 +248,8 @@ pub(crate) fn stream_snapshot_batches(
         return Err(io::Error::other("invalid snapshot magic"));
     }
     let mut len_buf = [0u8; 4];
-    let mut seen_last: Option<open_consensus::openraft::LogId<u64>> = None;
-    let mut seen_members: Option<open_consensus::openraft::StoredMembership<u64, BasicNode>> = None;
+    let mut seen_last: Option<open_consensus::Id> = None;
+    let mut seen_members: Option<open_consensus::Membership> = None;
     loop {
         read_hashed(&mut reader, &mut hasher, &mut len_buf)?;
         let count = u32::from_be_bytes(len_buf) as usize;
@@ -352,7 +349,7 @@ pub(crate) fn write_snapshot_records(
 
 pub(crate) fn next_snapshot_file_name(
     snapshot_dir: &Path,
-    last_log_id: Option<open_consensus::openraft::LogId<u64>>,
+    last_log_id: Option<open_consensus::Id>,
 ) -> io::Result<String> {
     let index = last_log_id.map_or(0, |id| id.index);
     let mut max_seq = 0u64;
@@ -490,7 +487,7 @@ impl Snapshots {
 #[derive(Clone)]
 pub struct Store {
     pub(crate) epoch: Arc<SnapshotEpoch>,
-    pub(crate) adding: Arc<RwLock<Option<crate::machine::Additions>>>,
+    pub(crate) adding: tokio::sync::watch::Sender<Option<crate::machine::Additions>>,
     pub(crate) prepared: Arc<parking_lot::Mutex<Option<crate::machine::PreparedImport>>>,
     #[cfg(test)]
     pub probe: crate::tests::snapshot::Hook,
@@ -540,36 +537,6 @@ impl Store {
                 written: AtomicU64::new(0),
             }),
         };
-        if let Some(raw) = db.get(b"@snapshot")?
-            && decode::<SnapshotDescriptor>(&raw).is_err()
-        {
-            let (meta, data): (SnapshotMeta<u64, BasicNode>, Vec<u8>) = decode(&raw)?;
-            let legacy_rows: Records = decode(&data)?;
-            let file_name = next_snapshot_file_name(&snapshot_dir, meta.last_log_id)?;
-            let (tmp_path, file_len, checksum) =
-                write_snapshot_records(&snapshot_dir, &file_name, |start| {
-                    Ok(legacy_rows
-                        .range(start.to_vec()..)
-                        .take(SNAPSHOT_BATCH_SIZE)
-                        .map(|(k, v)| (k.clone(), v.clone()))
-                        .collect())
-                })?;
-            std::fs::rename(&tmp_path, snapshot_dir.join(&file_name))?;
-            std::fs::File::open(&snapshot_dir)?.sync_all()?;
-            let desc = SnapshotDescriptor {
-                meta,
-                file_name,
-                file_len,
-                checksum,
-            };
-            if kind == MetaBackend::Memory {
-                db.apply_batch(legacy_rows, Vec::new())?;
-            }
-            db.apply_batch(
-                Records::from([(b"@snapshot".to_vec(), encode(&desc)?)]),
-                Vec::new(),
-            )?;
-        }
         if let Some(installing) = fetch::<SnapshotDescriptor>(db.as_ref(), b"@installing")? {
             apply_snapshot_file_to_backend(
                 db.as_ref(),
@@ -611,7 +578,7 @@ impl Store {
         }
         Ok(Self {
             epoch: Default::default(),
-            adding: Default::default(),
+            adding: tokio::sync::watch::Sender::new(None),
             prepared: Default::default(),
             #[cfg(test)]
             probe: Default::default(),

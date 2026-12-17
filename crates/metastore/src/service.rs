@@ -1,6 +1,7 @@
 use crate::{backend::*, tree::*};
 use open_common::{Error, ROOT_INODE_ID};
 use open_consensus::RaftNode;
+use open_consensus::openraft::{async_runtime::watch::WatchReceiver, raft::ReadPolicy};
 use open_proto::rpc::pb::{
     master::v1::{self as master, mount_service_client::MountServiceClient},
     metastore::v1::*,
@@ -90,7 +91,7 @@ impl ReadBatch {
 }
 pub struct Service {
     pub db: Store,
-    pub node: RaftNode,
+    pub node: RaftNode<Store>,
     pub internal_token: open_common::config::InternalToken,
     pub masters: Vec<Channel>,
     pub master_idx: std::sync::atomic::AtomicUsize,
@@ -113,14 +114,18 @@ enum Target {
     Forward(Peer),
 }
 const READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
-async fn wait_applied(node: &RaftNode, index: u64) -> Result<(), Status> {
-    node.wait(Some(READ_TIMEOUT))
-        .applied_index_at_least(Some(index), "read barrier")
-        .await
-        .map(|_| ())
-        .map_err(|e| Status::unavailable(e.to_string()))
+async fn wait_applied(node: &RaftNode<Store>, index: u64) -> Result<(), Status> {
+    let mut progress = node.watch_apply_progress();
+    tokio::time::timeout(
+        READ_TIMEOUT,
+        progress.wait_until(|last| last.is_some_and(|id| id.index >= index)),
+    )
+    .await
+    .map_err(|_| Status::unavailable("read barrier timed out"))?
+    .map(|_| ())
+    .map_err(|_| Status::unavailable("raft stopped"))
 }
-async fn follower_barrier(node: &RaftNode, channel: Channel) -> Result<(u64, u64), Status> {
+async fn follower_barrier(node: &RaftNode<Store>, channel: Channel) -> Result<(u64, u64), Status> {
     let mut client = Peer::new(channel);
     let index = tokio::time::timeout(READ_TIMEOUT, client.get_read_index(GetReadIndexRequest {}))
         .await
@@ -331,19 +336,16 @@ impl Service {
                             return;
                         }
                         let result = if follower {
-                            let leader = node.metrics().borrow().current_leader;
+                            let leader = node.metrics().borrow_watched().current_leader;
                             match leader.and_then(|id| peers.get(&id)) {
                                 Some(channel) => follower_barrier(&node, channel.clone()).await,
                                 None => Err(Status::unavailable("leader changed")),
                             }
                         } else {
-                            node.get_read_log_id()
+                            node.get_read_log_id(ReadPolicy::ReadIndex)
                                 .await
                                 .map(|(read, applied)| {
-                                    (
-                                        read.map_or(0, |id| id.index),
-                                        applied.map_or(0, |id| id.index),
-                                    )
+                                    (read.index(), applied.map_or(0, |id| id.index))
                                 })
                                 .map_err(|e| Status::unavailable(e.to_string()))
                         };
@@ -357,6 +359,28 @@ impl Service {
         rx.await
             .map_err(|_| Status::unavailable("read barrier stopped"))?
     }
+    async fn stat_barrier(&self) -> Result<(u64, u64), Status> {
+        // This service has static membership. Check the recovered membership
+        // too: the local node must be a quorum by itself. Multi-voter reads
+        // always use a fresh ReadIndex, never a clock-based leader lease.
+        if self.peers.is_empty() && {
+            let metrics = self.node.metrics();
+            let m = metrics.borrow_watched();
+            m.current_leader == Some(m.id) && m.membership_config.voter_ids().eq([m.id])
+        } {
+            let state = self
+                .node
+                .get_local_read_linearizer(ReadPolicy::LeaseRead)
+                .await
+                .map_err(|e| Status::unavailable(e.to_string()))?;
+            return Ok((
+                state.read_log_id().index(),
+                state.applied().map_or(0, |id| id.index),
+            ));
+        }
+        self.barrier(false).await
+    }
+
     pub(crate) async fn read(&self) -> Result<(), Status> {
         let (index, applied) = self.barrier(false).await?;
         if applied < index {
@@ -367,15 +391,26 @@ impl Service {
 
     // No lock spans the walk. Discard misses and errors, then fall back to
     // waiting for Apply if the batch or snapshot changed during the read.
-    async fn existing_file(&self, request: &StatPathRequest, index: u64) -> Option<InodeAttr> {
-        let batch = (*self.db.adding.read()).filter(|b| b.index == index)?;
+    async fn during_apply(&self, request: &StatPathRequest, index: u64) -> Option<InodeAttr> {
+        // Most reads see the active batch. Subscribe only if the
+        // applier hasn't published it yet. wait_for checks again on entry.
+        let current = *self.db.adding.borrow();
+        let batch = if let Some(batch) = current {
+            (batch.index == index).then_some(batch)?
+        } else {
+            let mut adding = self.db.adding.subscribe();
+            (*adding
+                .wait_for(|a| a.is_some_and(|b| b.index == index))
+                .await
+                .ok()?)?
+        };
         let local = self.local().ok()?;
         let attr = local.walk_path(request, PathRead::Existing).await.ok()??;
         // A pre-existing file has the same path and attributes on both
         // sides of an insert-only batch. Directories can gain children.
         (attr.file_version != 0
             && attr.inode_id < batch.first_new
-            && *self.db.adding.read() == Some(batch)
+            && *self.db.adding.borrow() == Some(batch)
             && self.db.epoch.valid(local.seq))
         .then_some(attr)
     }
@@ -395,7 +430,7 @@ impl Service {
         {
             return Err(Status::internal("test request was forwarded"));
         }
-        let mut leader = self.node.metrics().borrow().current_leader;
+        let mut leader = self.node.metrics().borrow_watched().current_leader;
         if leader.is_none() {
             leader = self
                 .node
@@ -476,7 +511,7 @@ impl Local<'_> {
         }
         let result = self
             .node
-            .client_write(request)
+            .client_write(request.into())
             .await
             .map_err(|e| Status::unavailable(e.to_string()))?;
         decode::<Outcome>(&result.data)
@@ -526,14 +561,17 @@ impl meta_service_server::MetaService for Service {
             return client.stat_path(r).await;
         }
         if matches!(target, Target::Leader) {
-            let (index, applied) = self.barrier(false).await?;
+            let (index, applied) = self.stat_barrier().await?;
             if applied < index {
-                if applied + 1 == index
-                    && let Some(attr) = self.existing_file(r.get_ref(), index).await
-                {
-                    return Ok(Response::new(attr));
+                // The commit may be visible before Apply starts. Wait for
+                // either a proven stable result or the full read barrier.
+                tokio::select! {
+                    biased;
+                    Some(attr) = self.during_apply(r.get_ref(), index), if applied + 1 == index => {
+                        return Ok(Response::new(attr));
+                    }
+                    result = wait_applied(&self.node, index) => result?,
                 }
-                wait_applied(&self.node, index).await?;
             }
         }
         let local = self.local()?;

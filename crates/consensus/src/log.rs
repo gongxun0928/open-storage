@@ -1,8 +1,8 @@
 use super::*;
 use bincode::Options;
 use openraft::{
-    RaftLogReader, Vote,
-    storage::{LogFlushed, LogState, RaftLogStorage},
+    RaftLogReader,
+    storage::{IOFlushed, LogState, RaftLogStorage},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -15,14 +15,14 @@ use std::{
 
 #[derive(Serialize, Deserialize, Default)]
 struct Logs {
-    vote: Option<Vote<u64>>,
+    vote: Option<Vote>,
     committed: Option<Id>,
     purged: Option<Id>,
     entries: BTreeMap<u64, Entry>,
 }
 #[derive(Serialize, Deserialize)]
 enum Record {
-    Vote(Vote<u64>),
+    Vote(Vote),
     Commit(Option<Id>),
     Entries(Vec<Entry>),
     Truncate(u64),
@@ -30,7 +30,7 @@ enum Record {
 }
 
 // A CRC-valid record from another format must stop recovery even at the tail.
-const WAL_FORMAT: &[u8; 4] = b"OSW1";
+const WAL_FORMAT: &[u8; 4] = b"OSW2";
 
 impl Record {
     fn encode(&self) -> io::Result<Vec<u8>> {
@@ -40,7 +40,7 @@ impl Record {
         let payload = bytes.strip_prefix(WAL_FORMAT).ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
-                "unsupported Raft WAL format, expected OSW1",
+                "unsupported Raft WAL format, expected OSW2",
             )
         })?;
         bincode::options()
@@ -90,10 +90,13 @@ impl LogStore {
     }
 }
 impl RaftLogReader<Config> for LogStore {
+    async fn read_vote(&mut self) -> Result<Option<Vote>, io::Error> {
+        Ok(self.0.lock().unwrap().logs.vote)
+    }
     async fn try_get_log_entries<R: RangeBounds<u64> + Clone + std::fmt::Debug + Send>(
         &mut self,
         range: R,
-    ) -> Result<Vec<Entry>, StoreError> {
+    ) -> Result<Vec<Entry>, io::Error> {
         Ok(self
             .0
             .lock()
@@ -110,7 +113,7 @@ impl RaftLogStorage<Config> for LogStore {
     async fn get_log_reader(&mut self) -> Self {
         self.clone()
     }
-    async fn get_log_state(&mut self) -> Result<LogState<Config>, StoreError> {
+    async fn get_log_state(&mut self) -> Result<LogState<Config>, io::Error> {
         let inner = self.0.lock().unwrap();
         let logs = &inner.logs;
         Ok(LogState {
@@ -122,46 +125,42 @@ impl RaftLogStorage<Config> for LogStore {
                 .or(logs.purged),
         })
     }
-    async fn save_vote(&mut self, vote: &Vote<u64>) -> Result<(), StoreError> {
-        self.save(Record::Vote(*vote)).map_err(storage_err)
+    async fn save_vote(&mut self, vote: &Vote) -> Result<(), io::Error> {
+        self.save(Record::Vote(*vote))
     }
-    async fn read_vote(&mut self) -> Result<Option<Vote<u64>>, StoreError> {
-        Ok(self.0.lock().unwrap().logs.vote)
+    async fn save_committed(&mut self, id: Option<Id>) -> Result<(), io::Error> {
+        self.save(Record::Commit(id))
     }
-    async fn save_committed(&mut self, id: Option<Id>) -> Result<(), StoreError> {
-        self.save(Record::Commit(id)).map_err(storage_err)
-    }
-    async fn read_committed(&mut self) -> Result<Option<Id>, StoreError> {
+    async fn read_committed(&mut self) -> Result<Option<Id>, io::Error> {
         Ok(self.0.lock().unwrap().logs.committed)
     }
-    async fn append<I>(
-        &mut self,
-        entries: I,
-        callback: LogFlushed<Config>,
-    ) -> Result<(), StoreError>
+    async fn append<I>(&mut self, entries: I, callback: IOFlushed<Config>) -> Result<(), io::Error>
     where
         I: IntoIterator<Item = Entry> + Send,
         I::IntoIter: Send,
     {
         let result = self.save(Record::Entries(entries.into_iter().collect()));
-        callback.log_io_completed(
+        callback.io_completed(
             result
                 .as_ref()
                 .map(|_| ())
                 .map_err(|e| io::Error::other(e.to_string())),
         );
-        result.map_err(storage_err)
+        result
     }
-    async fn truncate(&mut self, id: Id) -> Result<(), StoreError> {
-        self.save(Record::Truncate(id.index)).map_err(storage_err)
+    async fn truncate_after(&mut self, last: Option<Id>) -> Result<(), io::Error> {
+        let first = match last {
+            Some(id) => match id.index.checked_add(1) {
+                Some(i) => i,
+                None => return Ok(()),
+            },
+            None => 0,
+        };
+        self.save(Record::Truncate(first))
     }
-    async fn purge(&mut self, id: Id) -> Result<(), StoreError> {
+    async fn purge(&mut self, id: Id) -> Result<(), io::Error> {
         let mut inner = self.0.lock().unwrap();
-        inner
-            .wal
-            .faults
-            .check(CrashPoint::BeforePurge)
-            .map_err(storage_err)?;
+        inner.wal.faults.check(CrashPoint::BeforePurge)?;
         let logs = &inner.logs;
         let entries = logs
             .entries
@@ -177,16 +176,9 @@ impl RaftLogStorage<Config> for LogStore {
             vote: logs.vote,
             committed: logs.committed,
         });
-        inner
-            .wal
-            .append(&record.encode().map_err(storage_err)?, true)
-            .map_err(storage_err)?;
+        inner.wal.append(&record.encode()?, true)?;
         inner.logs.apply(record);
-        inner
-            .wal
-            .faults
-            .check(CrashPoint::AfterPurge)
-            .map_err(storage_err)
+        inner.wal.faults.check(CrashPoint::AfterPurge)
     }
 }
 

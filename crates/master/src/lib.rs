@@ -1,8 +1,9 @@
 mod http;
 mod jobs;
-mod raft;
 mod service;
 mod state;
+use open_consensus::openraft::async_runtime::watch::WatchReceiver;
+use open_consensus::raft;
 use std::future::Future;
 use std::net::SocketAddr;
 
@@ -67,7 +68,7 @@ pub async fn start(config: MasterConfig) -> Result<MasterHandle> {
         loop {
             tick.tick().await;
             let cutoff = service::now().saturating_sub(monitor.cfg.worker_timeout_ms);
-            if monitor.node.metrics().borrow().state.is_leader()
+            if monitor.node.metrics().borrow_watched().state.is_leader()
                 && monitor.store.inspect(|_, s| {
                     s.workers
                         .iter()

@@ -485,7 +485,7 @@ async fn historical_file_block_size() {
     });
     let reply = server
         .node
-        .client_write(encode(&legacy).unwrap())
+        .client_write(encode(&legacy).unwrap().into())
         .await
         .unwrap();
     assert!(

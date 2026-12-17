@@ -208,10 +208,9 @@ async fn exercise(backend: MetaBackend) {
     h.shutdown().await.unwrap();
     let applied = || {
         let db = backend::Store::open(MetaBackend::RocksDb, dir.path()).unwrap();
-        let id =
-            backend::fetch::<open_consensus::openraft::LogId<u64>>(db.backend.as_ref(), b"last")
-                .unwrap()
-                .unwrap();
+        let id = backend::fetch::<open_consensus::Id>(db.backend.as_ref(), b"last")
+            .unwrap()
+            .unwrap();
         id.index
     };
     let before = (backend == MetaBackend::RocksDb).then(applied);
@@ -248,18 +247,14 @@ async fn memory_tree_cas_and_recovery() {
 
 #[tokio::test]
 async fn snapshot_install_replaces_tree_allocator_and_applied_position() {
-    use open_consensus::{
-        Config,
-        openraft::{
-            CommittedLeaderId, Entry, EntryPayload, LogId, RaftSnapshotBuilder,
-            storage::RaftStateMachine,
-        },
+    use open_consensus::openraft::{
+        EntryPayload, RaftSnapshotBuilder, storage::RaftStateMachine, vote::RaftLeaderId,
     };
     for kind in [MetaBackend::Memory, MetaBackend::RocksDb] {
         let source = tempfile::tempdir().unwrap();
         let mut db = backend::Store::open(kind, source.path()).unwrap();
-        let entry = |idx, mount, path: &str, version: Option<u64>| Entry::<Config> {
-            log_id: LogId::new(CommittedLeaderId::new(1, 1), idx),
+        let entry = |idx, mount, path: &str, version: Option<u64>| open_consensus::Entry {
+            log_id: open_consensus::Id::new(open_consensus::LeaderId::new(1, 1), idx),
             payload: EntryPayload::Normal(
                 backend::encode(&tree::Command::Import(tree::ImportEntry {
                     mount,
@@ -274,15 +269,16 @@ async fn snapshot_install_replaces_tree_allocator_and_applied_position() {
                         mtime: 1,
                     }),
                 }))
-                .unwrap(),
+                .unwrap()
+                .into(),
             ),
         };
-        db.apply([entry(1, 1, "dir", None)]).await.unwrap();
+        db.apply_entries([entry(1, 1, "dir", None)]).await.unwrap();
         let snap = db.build_snapshot().await.unwrap();
         let destination = tempfile::tempdir().unwrap();
         let mut restored = backend::Store::open(kind, destination.path()).unwrap();
         restored
-            .apply([
+            .apply_entries([
                 entry(1, 1, "extra", None),
                 entry(2, 1, "extra/nested", Some(0)),
             ])
@@ -320,7 +316,7 @@ async fn snapshot_install_replaces_tree_allocator_and_applied_position() {
         assert_eq!(read_inode(&file).version, 1);
         // Import invalidates the updated file while preserving unchanged ancestors.
         restored
-            .apply([entry(3, 1, "extra/nested", Some(1))])
+            .apply_entries([entry(3, 1, "extra/nested", Some(1))])
             .await
             .unwrap();
         assert!(restored.hot.inode(&file, || Ok(None)).unwrap().is_none());
@@ -341,7 +337,10 @@ async fn snapshot_install_replaces_tree_allocator_and_applied_position() {
                 .unwrap(),
             Some(old)
         );
-        restored.apply([entry(4, 2, "new", None)]).await.unwrap();
+        restored
+            .apply_entries([entry(4, 2, "new", None)])
+            .await
+            .unwrap();
         assert_ne!(read_root(&restored), old);
         restored
             .install_snapshot(&snap.meta, snap.snapshot)
@@ -951,16 +950,16 @@ async fn lazy_readdir_lists_direct_children_without_scanning_descendants() {
 #[tokio::test]
 async fn streaming_snapshot_descriptor_size_and_crash_consistency() {
     use open_consensus::{
-        Config, CrashPoint, Faults,
+        CrashPoint, Faults,
         openraft::{
-            BasicNode, CommittedLeaderId, Entry, EntryPayload, LogId, Membership,
-            RaftSnapshotBuilder, storage::RaftStateMachine,
+            BasicNode, EntryPayload, Membership, RaftSnapshotBuilder, storage::RaftStateMachine,
+            vote::RaftLeaderId,
         },
     };
     use std::collections::BTreeSet;
 
-    let entry = |idx, mount, path: &str| Entry::<Config> {
-        log_id: LogId::new(CommittedLeaderId::new(1, 1), idx),
+    let entry = |idx, mount, path: &str| open_consensus::Entry {
+        log_id: open_consensus::Id::new(open_consensus::LeaderId::new(1, 1), idx),
         payload: EntryPayload::Normal(
             backend::encode(&tree::Command::Import(tree::ImportEntry {
                 mount,
@@ -975,7 +974,8 @@ async fn streaming_snapshot_descriptor_size_and_crash_consistency() {
                     mtime: 1000,
                 }),
             }))
-            .unwrap(),
+            .unwrap()
+            .into(),
         ),
     };
 
@@ -985,13 +985,12 @@ async fn streaming_snapshot_descriptor_size_and_crash_consistency() {
         let mut nodes = std::collections::BTreeMap::new();
         nodes.insert(1, BasicNode::new("127.0.0.1:9101"));
         store
-            .apply([
-                Entry::<Config> {
-                    log_id: LogId::new(CommittedLeaderId::new(1, 1), 1),
-                    payload: EntryPayload::Membership(Membership::new(
-                        vec![BTreeSet::from([1u64])],
-                        nodes,
-                    )),
+            .apply_entries([
+                open_consensus::Entry {
+                    log_id: open_consensus::Id::new(open_consensus::LeaderId::new(1, 1), 1),
+                    payload: EntryPayload::Membership(
+                        Membership::new(vec![BTreeSet::from([1u64])], nodes).unwrap(),
+                    ),
                 },
                 entry(2, 1, "initial/file"),
             ])
@@ -1018,10 +1017,12 @@ async fn streaming_snapshot_descriptor_size_and_crash_consistency() {
             });
         }
         store
-            .apply([Entry::<Config> {
-                log_id: LogId::new(CommittedLeaderId::new(1, 1), 3),
+            .apply_entries([open_consensus::Entry {
+                log_id: open_consensus::Id::new(open_consensus::LeaderId::new(1, 1), 3),
                 payload: EntryPayload::Normal(
-                    backend::encode(&tree::Command::ImportBatch(batch_entries)).unwrap(),
+                    backend::encode(&tree::Command::ImportBatch(batch_entries))
+                        .unwrap()
+                        .into(),
                 ),
             }])
             .await
@@ -1046,9 +1047,9 @@ async fn streaming_snapshot_descriptor_size_and_crash_consistency() {
         ] {
             let crash_dir = tempfile::tempdir().unwrap();
             let mut s = backend::Store::open(kind, crash_dir.path()).unwrap();
-            s.apply([entry(1, 1, "v1/a")]).await.unwrap();
+            s.apply_entries([entry(1, 1, "v1/a")]).await.unwrap();
             let old_snap = s.build_snapshot().await.unwrap();
-            s.apply([entry(2, 1, "v2/b")]).await.unwrap();
+            s.apply_entries([entry(2, 1, "v2/b")]).await.unwrap();
             s.faults = Faults::at(point);
             assert!(s.build_snapshot().await.is_err());
             drop(s);

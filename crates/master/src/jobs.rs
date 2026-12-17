@@ -2,6 +2,7 @@ use crate::{
     service::Service,
     state::{Command, Reply, StoredJob},
 };
+use open_consensus::openraft::async_runtime::watch::WatchReceiver;
 use open_job::*;
 use open_proto::rpc::pb::{master::v1 as m, metastore::v1 as meta, worker::v1 as w};
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
@@ -59,14 +60,14 @@ pub async fn run(svc: Service) {
     let mut metrics = svc.node.metrics();
     loop {
         let Some(term) = svc.leader_term() else {
-            if metrics.wait_for(|m| m.state.is_leader()).await.is_err() {
+            if metrics.wait_until(|m| m.state.is_leader()).await.is_err() {
                 return;
             }
             continue;
         };
         // Drop the watch read guard before yielding or waiting for more jobs.
         let result = tokio::select! {
-            changed = metrics.wait_for(|m| !m.state.is_leader() || m.current_term != term) => {
+            changed = metrics.wait_until(|m| !m.state.is_leader() || m.current_term != term) => {
                 if changed.is_err() { return; }
                 continue;
             }
@@ -123,7 +124,7 @@ impl JobStore for Service {
 impl ClusterSnapshot for Service {
     fn leader_term(&self) -> Option<u64> {
         let metrics = self.node.metrics();
-        let m = metrics.borrow();
+        let m = metrics.borrow_watched();
         m.state.is_leader().then_some(m.current_term)
     }
     fn slot_version(&self) -> u64 {

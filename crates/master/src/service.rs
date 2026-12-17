@@ -32,7 +32,7 @@ fn credentials(c: Option<UfsCredentials>) -> Credentials {
 }
 #[derive(Clone)]
 pub struct Service {
-    pub node: RaftNode,
+    pub node: RaftNode<StateStore<MasterApp>>,
     pub store: StateStore<MasterApp>,
     pub cfg: Arc<MasterConfig>,
     pub job_wake: Arc<tokio::sync::Notify>,
@@ -43,7 +43,7 @@ impl Service {
         let bytes = bincode::serialize(&c).map_err(|e| Status::internal(e.to_string()))?;
         let res = self
             .node
-            .client_write(bytes)
+            .client_write(bytes.into())
             .await
             .map_err(|e| Status::unavailable(e.to_string()))?;
         match bincode::deserialize(&res.data).map_err(|e| Status::internal(e.to_string()))? {
@@ -61,7 +61,7 @@ impl Service {
     }
     pub(crate) async fn read(&self) -> Result<(), Status> {
         self.node
-            .ensure_linearizable()
+            .ensure_linearizable(open_consensus::openraft::raft::ReadPolicy::ReadIndex)
             .await
             .map(|_| ())
             .map_err(|e| Status::unavailable(e.to_string()))

@@ -4,11 +4,10 @@ mod hot;
 mod import;
 mod lazy;
 mod machine;
-#[path = "../../master/src/raft.rs"]
-mod raft;
 mod service;
 mod tree;
 pub use hot::CacheStats;
+use open_consensus::raft;
 pub use service::UfsFactory;
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -41,7 +40,7 @@ pub struct MetaStoreHandle {
     addr: SocketAddr,
     hot: std::sync::Arc<hot::Hot>,
     #[cfg(test)]
-    node: open_consensus::RaftNode,
+    node: open_consensus::RaftNode<backend::Store>,
     #[cfg(test)]
     transport: tokio::task::AbortHandle,
     #[cfg(test)]
