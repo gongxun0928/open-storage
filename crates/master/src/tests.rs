@@ -635,7 +635,12 @@ impl worker::worker_control_service_server::WorkerControlService for JobPeers {
         &self,
         r: Request<worker::SubmitTaskRequest>,
     ) -> TestRpc<worker::SubmitTaskResponse> {
+        open_proto::rpc::authorize_internal(
+            &r,
+            &open_common::config::InternalToken("test".into()),
+        )?;
         let block = &r.get_ref().blocks[0];
+        assert_eq!(block.file_size, 1);
         assert_eq!(block.file_version, block.inode_id);
         assert_eq!(block.etag, format!("etag-{}", block.inode_id));
         self.loaded
@@ -846,7 +851,9 @@ async fn elected_successor_finishes_checkpointed_job() {
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
-        let loaded = peers.loaded.lock().clone();
+        let mut loaded = peers.loaded.lock().clone();
+        // Within the second page files can complete in either order.
+        loaded[1..].sort_unstable_by_key(|&(id, _)| id);
         assert_eq!(
             loaded.iter().map(|&(id, _)| id).collect::<Vec<_>>(),
             [3, 4, 5]

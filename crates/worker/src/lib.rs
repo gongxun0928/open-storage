@@ -148,6 +148,7 @@ pub async fn start_with_ufs_factory(
     let task = tokio::spawn(async move {
         let (stop_tasks, stopped_tasks) = tokio::sync::watch::channel(false);
         let control_service = WorkerControlServiceServer::new(control::Control::new(
+            config.internal_token.clone(),
             store.clone(),
             mounts.clone(),
             engine.clone(),

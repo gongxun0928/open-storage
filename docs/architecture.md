@@ -127,6 +127,8 @@ M0 冻结 3 份 `.proto` 文件（package 分别为 `open.master.v1`、`open.met
    - `ReadDir` 只返回已列举范围内的直接子项。惰性列举与主动导入共享批量写入逻辑，只有主动遍历完成的目录才持久化完成标记。
 3. **`worker.proto`**：
    - `WorkerControlService`：`SubmitTask(job_id, task_id, kind: Load|Free|Replicate, blocks, source_peer_hint)` / `CancelJob(job_id)` / `GetWorkerStats`
+   - Master 调用 `SubmitTask` 和 `CancelJob` 时携带内部令牌，Worker 在执行前验证。每个 `BlockMeta` 的 `file_size`、`file_version` 和 `etag` 来自同一份 inode 属性。Worker 按文件长度校验块范围，冷块按 ETag 做条件读取并检查实际长度。
+   - 未限速的 Load 在整页文件各自至多占一个块时，每组并发下发至多 4 个文件。每个文件先完成主副本再分发其他副本，每组收齐结果后才进入下一组。按目录页提交游标、完成块数和字节数，重试从上一次提交的页边界开始。
 
 ---
 

@@ -54,6 +54,14 @@ impl Mounts {
     pub fn known_size(&self, inode_id: u64, file_version: u64) -> Option<u64> {
         self.sizes.read().get(&(inode_id, file_version)).copied()
     }
+    // Foreground readahead also needs the EOF of files warmed by the Master.
+    pub fn remember_size(&self, inode_id: u64, file_version: u64, size: u64) {
+        let mut sizes = self.sizes.write();
+        if sizes.len() >= 65_536 {
+            sizes.clear();
+        }
+        sizes.insert((inode_id, file_version), size);
+    }
     pub fn replace(&self, view: ClusterView) {
         let mut table = self.table.write();
         *table = view
@@ -106,11 +114,7 @@ impl FetchSource for Mounts {
         }
         let mount = self.lookup(m.mount_id, m.mount_rev)?;
         let size = self.source(&mount).await?.file_size(m).await?;
-        let mut sizes = self.sizes.write();
-        if sizes.len() >= 65_536 {
-            sizes.clear();
-        }
-        sizes.insert((m.key.inode_id, m.key.file_version), size);
+        self.remember_size(m.key.inode_id, m.key.file_version, size);
         Ok(size)
     }
     async fn fetch(&self, m: &FetchBlockMeta) -> Result<Bytes> {

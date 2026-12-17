@@ -5,7 +5,7 @@ package open.worker.v1;
 
 import "master.proto";
 
-// Everything needed to fetch one block; mirrors the data-plane `ReadBlockReq`.
+// The Master pins the size and ETag together with the file version.
 message BlockMeta {
   uint32 mount_id = 1;
   uint64 mount_rev = 2;
@@ -15,6 +15,7 @@ message BlockMeta {
   uint32 block_size = 6;
   string ufs_rel_path = 7;
   string etag = 8;
+  uint64 file_size = 9;
 }
 
 message SubmitTaskRequest {

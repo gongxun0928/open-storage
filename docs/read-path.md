@@ -2,6 +2,8 @@
 
 2026-12-16，基线为 `d870680` 的 Master 和读取协议。[#40](https://github.com/gongxun0928/open-storage/issues/40) 解释按路径读取的代价，[#38](https://github.com/gongxun0928/open-storage/issues/38) 检查后台 Load 的进度，[#39](https://github.com/gongxun0928/open-storage/issues/39) 检查覆盖期间能否读到完整版本。各次计时见[原始窗口](read-path.csv)。
 
+2026-12-18 的[跨机复测和优化结果](load-rustfs.md)覆盖了后续的文件长度透传、并发下发和同块争抢。下文保留最初的单机结果。
+
 ## 测试条件
 
 在一台双路 Xeon Gold 5218R 物理机上运行独立进程，Linux 6.6、XFS、NVMe、RustFS 1.0.4、RocksDB 11.8.1，Rust release 构建，优化级别 2。单 Master、单 RocksDB MetaStore、两个 Worker 各 4 GiB 磁盘缓存、一个副本。源端用独立 RustFS 实例提供 S3 服务。服务均使用回环地址，RustFS、元数据和缓存共享一块 NVMe。这能观察 RPC 和调度开销，不能外推跨机带宽。既有服务仍在运行。

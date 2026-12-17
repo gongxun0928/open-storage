@@ -1905,6 +1905,7 @@ name = "open-job"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "futures",
  "open-common",
  "open-proto",
  "parking_lot",
