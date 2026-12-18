@@ -3,7 +3,7 @@ use open_consensus::Application;
 use open_job::{JobFailure, JobKind, JobRecord, JobState, PageResult};
 use open_proto::rpc::pb::master::v1 as p;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Mount {
@@ -61,19 +61,12 @@ pub enum Command {
     Create(String, MountConfig),
     Remove(u32),
     Rotate(u32, UfsCredentials),
-    Register(u64, Worker, u32, usize),
+    Register(String, Worker, u32, usize),
     Heartbeat(u64, u64, Vec<(Vec<u8>, u64, String)>),
-    Expire(u64),
-    CreateJob(JobRecord),
-    CheckpointJob(JobRecord, JobRecord),
-    CancelJob(u64),
-    RegisterKey(String, Worker, u32, usize),
-    RemoveWorker(u64),
     MarkOffline(u64),
-    // Keep legacy commands replayable with their original admission rules.
-    CreateChecked(String, MountConfig),
-    RegisterChecked(String, Worker, u32, usize),
-    CreateCheckedJob(JobRecord, Option<String>),
+    RemoveWorker(u64),
+    CreateJob(JobRecord, Option<String>),
+    CancelJob(u64),
     AdvanceJob(JobRecord, JobRecord, PageResult),
 }
 #[derive(Serialize, Deserialize)]
@@ -95,29 +88,29 @@ pub struct MasterApp {
     last_worker: u64,
     pub mounts: BTreeMap<u32, Mount>,
     pub workers: BTreeMap<u64, Worker>,
+    #[serde(deserialize_with = "Placement::restore")]
     pub placement: Placement,
     pub slot_version: u64,
     pub mount_rev: u64,
 }
-/// Keep the original JobRecord wire layout for old Raft commands. The mount
-/// name survives unmount. Unknown historical byte counts must not appear as zero.
+/// Keep the mount name with the job so its path survives unmount.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct StoredJob {
     pub record: JobRecord,
-    pub mount_name: Option<String>,
+    pub mount_name: String,
     pub completed_bytes: Option<u64>,
     pub failure: Option<JobFailure>,
     request_key: Option<String>,
 }
 
 impl StoredJob {
-    pub(crate) fn legacy(record: JobRecord) -> Self {
+    pub(crate) fn new(record: JobRecord, mount_name: String, request_key: Option<String>) -> Self {
         Self {
-            record,
-            mount_name: None,
-            completed_bytes: None,
+            mount_name,
+            completed_bytes: (record.kind == JobKind::Load).then_some(0),
             failure: None,
-            request_key: None,
+            record,
+            request_key,
         }
     }
 }
@@ -140,81 +133,28 @@ fn overlaps(a: &JobRecord, b: &JobRecord) -> bool {
         && (covers(a, b) || covers(b, a))
 }
 
-// M1 encoded Option<SlotTable> here. Its one-byte tags 0/1 remain readable.
-// Tag 2 adds jobs, tag 3 worker keys and offline IDs, tag 4 job details.
-// Existing command indices and their JobRecord payloads remain unchanged.
-#[derive(Default)]
+#[derive(Default, Serialize, Deserialize)]
 pub struct Placement {
     pub keys: BTreeMap<String, u64>,
-    pub offline: std::collections::BTreeSet<u64>,
+    pub offline: BTreeSet<u64>,
     pub slots: Option<SlotTable>,
     pub jobs: BTreeMap<u64, StoredJob>,
-    // Derived locally. Preserve the snapshot wire format and rebuild on restore.
-    pub active_ids: std::collections::BTreeSet<u64>,
+    #[serde(skip)]
+    pub active_ids: BTreeSet<u64>,
 }
-impl Serialize for Placement {
-    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        (4u8, &self.slots, &self.jobs, &self.keys, &self.offline).serialize(s)
+
+impl Placement {
+    fn restore<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let mut placement = Self::deserialize(d)?;
+        placement.active_ids = placement
+            .jobs
+            .iter()
+            .filter_map(|(&id, job)| job.record.state.active().then_some(id))
+            .collect();
+        Ok(placement)
     }
 }
-impl<'de> Deserialize<'de> for Placement {
-    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        struct Visitor;
-        impl<'de> serde::de::Visitor<'de> for Visitor {
-            type Value = Placement;
-            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-                f.write_str("master placement snapshot")
-            }
-            fn visit_seq<A: serde::de::SeqAccess<'de>>(
-                self,
-                mut seq: A,
-            ) -> Result<Placement, A::Error> {
-                use serde::de::Error;
-                let missing = || A::Error::custom("truncated placement");
-                let mut placement = match seq.next_element::<u8>()?.ok_or_else(missing)? {
-                    0 => Placement::default(),
-                    1 => Placement {
-                        slots: Some(seq.next_element()?.ok_or_else(missing)?),
-                        ..Default::default()
-                    },
-                    version @ (2 | 3) => {
-                        let slots = seq.next_element()?.ok_or_else(missing)?;
-                        let old: BTreeMap<u64, JobRecord> =
-                            seq.next_element()?.ok_or_else(missing)?;
-                        let mut placement = Placement {
-                            slots,
-                            jobs: old
-                                .into_iter()
-                                .map(|(id, job)| (id, StoredJob::legacy(job)))
-                                .collect(),
-                            ..Default::default()
-                        };
-                        if version == 3 {
-                            placement.keys = seq.next_element()?.ok_or_else(missing)?;
-                            placement.offline = seq.next_element()?.ok_or_else(missing)?;
-                        }
-                        placement
-                    }
-                    4 => Placement {
-                        slots: seq.next_element()?.ok_or_else(missing)?,
-                        jobs: seq.next_element()?.ok_or_else(missing)?,
-                        keys: seq.next_element()?.ok_or_else(missing)?,
-                        offline: seq.next_element()?.ok_or_else(missing)?,
-                        active_ids: Default::default(),
-                    },
-                    _ => return Err(A::Error::custom("unknown placement snapshot version")),
-                };
-                placement.active_ids = placement
-                    .jobs
-                    .iter()
-                    .filter_map(|(&id, job)| job.record.state.active().then_some(id))
-                    .collect();
-                Ok(placement)
-            }
-        }
-        d.deserialize_tuple(5, Visitor)
-    }
-}
+
 pub fn address_key(addr: &str) -> String {
     let addr = addr.trim();
     addr.parse::<std::net::SocketAddr>()
@@ -231,12 +171,7 @@ impl MasterApp {
         }
         self.slot_version += 1
     }
-    fn create_job(
-        &mut self,
-        mut job: JobRecord,
-        checked: bool,
-        request_key: Option<String>,
-    ) -> Reply {
+    fn create_job(&mut self, mut job: JobRecord, request_key: Option<String>) -> Reply {
         let Some(mount) = self.mounts.get(&job.mount_id) else {
             return Reply::Missing;
         };
@@ -258,8 +193,7 @@ impl MasterApp {
             };
         }
         // Check in the state machine so racing requests cannot both win.
-        if checked
-            && matches!(job.kind, JobKind::Load | JobKind::Free)
+        if matches!(job.kind, JobKind::Load | JobKind::Free)
             && jobs
                 .values()
                 .any(|j| j.record.state.active() && overlaps(&j.record, &job))
@@ -274,13 +208,7 @@ impl MasterApp {
             return Reply::Exhausted;
         };
         job.job_id = id;
-        let saved = StoredJob {
-            request_key,
-            mount_name: Some(mount.name.clone()),
-            completed_bytes: (checked && job.kind == JobKind::Load).then_some(0),
-            failure: None,
-            record: job,
-        };
+        let saved = StoredJob::new(job, mount.name.clone(), request_key);
         if saved.record.state.active() {
             self.placement.active_ids.insert(id);
         }
@@ -288,24 +216,17 @@ impl MasterApp {
         Reply::Job(saved)
     }
 
-    fn advance_job(
-        &mut self,
-        before: JobRecord,
-        after: JobRecord,
-        result: Option<PageResult>,
-    ) -> Reply {
+    fn advance_job(&mut self, before: JobRecord, after: JobRecord, result: PageResult) -> Reply {
         let Some(job) = self.placement.jobs.get_mut(&before.job_id) else {
             return Reply::Missing;
         };
         if job.record != before || !job.record.state.active() {
             return Reply::Conflict;
         }
-        if let Some(result) = result {
-            job.completed_bytes = job
-                .completed_bytes
-                .map(|n| n.saturating_add(result.loaded_bytes));
-            job.failure = result.failure;
-        }
+        job.completed_bytes = job
+            .completed_bytes
+            .map(|n| n.saturating_add(result.loaded_bytes));
+        job.failure = result.failure;
         if !after.state.active() {
             self.placement.active_ids.remove(&before.job_id);
         }
@@ -315,12 +236,8 @@ impl MasterApp {
 
     fn apply_command(&mut self, c: Command) -> Reply {
         match c {
-            Command::CreateJob(job) => self.create_job(job, false, None),
-            Command::CreateCheckedJob(job, key) => self.create_job(job, true, key),
-            Command::CheckpointJob(before, after) => self.advance_job(before, after, None),
-            Command::AdvanceJob(before, after, result) => {
-                self.advance_job(before, after, Some(result))
-            }
+            Command::CreateJob(job, key) => self.create_job(job, key),
+            Command::AdvanceJob(before, after, result) => self.advance_job(before, after, result),
             Command::CancelJob(id) => {
                 let Some(job) = self.placement.jobs.get_mut(&id) else {
                     return Reply::Missing;
@@ -336,7 +253,7 @@ impl MasterApp {
                     Reply::Conflict
                 }
             }
-            Command::CreateChecked(name, config) => {
+            Command::Create(name, config) => {
                 if let Some(capacity) = self
                     .workers
                     .values()
@@ -344,17 +261,6 @@ impl MasterApp {
                 {
                     return Reply::DiskTooSmall(capacity, config.block_size);
                 }
-                self.apply_command(Command::Create(name, config))
-            }
-            Command::RegisterChecked(key, worker, slots, replicas) => {
-                if let Some(block_size) = self.mounts.values().map(|m| m.config.block_size).max()
-                    && let Some(capacity) = worker.insufficient_disk(block_size)
-                {
-                    return Reply::DiskTooSmall(capacity, block_size);
-                }
-                self.apply_command(Command::RegisterKey(key, worker, slots, replicas))
-            }
-            Command::Create(name, config) => {
                 if self.mounts.values().any(|m| m.name == name) {
                     return Reply::Duplicate;
                 }
@@ -388,37 +294,23 @@ impl MasterApp {
                 self.mount_rev += 1;
                 Reply::Mount(m.clone())
             }
-            Command::RegisterKey(key, w, count, rf) => {
-                if self.placement.keys.len() < self.workers.len() {
-                    let indexed: std::collections::BTreeSet<_> =
-                        self.placement.keys.values().copied().collect();
-                    for (&id, old) in &self.workers {
-                        if !indexed.contains(&id) {
-                            self.placement
-                                .keys
-                                .entry(address_key(&old.data))
-                                .or_insert(id);
-                        }
-                    }
+            Command::Register(key, w, count, rf) => {
+                if let Some(block_size) = self.mounts.values().map(|m| m.config.block_size).max()
+                    && let Some(capacity) = w.insufficient_disk(block_size)
+                {
+                    return Reply::DiskTooSmall(capacity, block_size);
                 }
-                let id = self.placement.keys.get(&key).copied().unwrap_or(0);
-                let reply = self.apply_command(Command::Register(id, w, count, rf));
-                if let Reply::Id(id) = reply {
-                    self.placement.keys.insert(key, id);
-                }
-                reply
-            }
-            Command::Register(id, w, count, rf) => {
-                let id = if id == 0 {
-                    let Some(next) = self.last_worker.checked_add(1) else {
+                let id = if let Some(&id) = self.placement.keys.get(&key) {
+                    id
+                } else {
+                    let Some(id) = self.last_worker.checked_add(1) else {
                         return Reply::Exhausted;
                     };
-                    next
-                } else {
+                    self.last_worker = id;
+                    self.placement.keys.insert(key, id);
                     id
                 };
                 self.placement.offline.remove(&id);
-                self.last_worker = self.last_worker.max(id);
                 if self.workers.insert(id, w).is_none() {
                     let ids = self.workers.keys().copied().collect::<Vec<_>>();
                     if let Some(s) = &mut self.placement.slots {
@@ -438,21 +330,6 @@ impl MasterApp {
                 self.placement.offline.remove(&id);
                 w.seen = w.seen.max(now);
                 w.status = disks;
-                Reply::Ok
-            }
-            // Preserve the meaning of expiry entries already committed by older leaders.
-            Command::Expire(cutoff) => {
-                let before = self.workers.len();
-                self.workers.retain(|_, w| w.seen > cutoff);
-                if before != self.workers.len() {
-                    self.placement
-                        .keys
-                        .retain(|_, id| self.workers.contains_key(id));
-                    self.placement
-                        .offline
-                        .retain(|id| self.workers.contains_key(id));
-                    self.rebalance_after_removal();
-                }
                 Reply::Ok
             }
             Command::MarkOffline(cutoff) => {

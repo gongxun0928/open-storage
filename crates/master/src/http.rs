@@ -1,9 +1,6 @@
 //! HTTP views of the Master's durable job table. The scheduler remains the
 //! only component that traverses the namespace or talks to cache workers.
-use crate::{
-    service::Service,
-    state::{MasterApp, StoredJob},
-};
+use crate::{service::Service, state::StoredJob};
 use axum::{
     Json, Router,
     extract::{
@@ -180,7 +177,7 @@ struct Job {
     job_id: String,
     kind: JobKind,
     state: JobState,
-    path: Option<String>,
+    path: String,
     recursive: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     replicas: Option<u32>,
@@ -194,23 +191,20 @@ struct Stats {
     completed_bytes: u64,
 }
 
-fn allowed(cfg: &MasterConfig, name: Option<&str>) -> bool {
-    cfg.http_mounts.is_empty() || name.is_some_and(|n| cfg.http_mounts.iter().any(|m| m == n))
+fn allowed(cfg: &MasterConfig, name: &str) -> bool {
+    cfg.http_mounts.is_empty() || cfg.http_mounts.iter().any(|m| m == name)
 }
 
-fn view(job: &StoredJob, mount: Option<&str>) -> Job {
+fn view(job: &StoredJob) -> Job {
     let j = &job.record;
+    let name = &job.mount_name;
+    let relative = j.target_path.trim_matches('/');
     let path = if j.kind == JobKind::Import && j.target_path.starts_with('/') {
-        Some(j.target_path.clone())
+        j.target_path.clone()
+    } else if relative.is_empty() {
+        format!("/{name}")
     } else {
-        mount.map(|name| {
-            let relative = j.target_path.trim_matches('/');
-            if relative.is_empty() {
-                format!("/{name}")
-            } else {
-                format!("/{name}/{relative}")
-            }
-        })
+        format!("/{name}/{relative}")
     };
     Job {
         job_id: j.job_id.to_string(),
@@ -227,13 +221,8 @@ fn view(job: &StoredJob, mount: Option<&str>) -> Job {
     }
 }
 
-fn visible(cfg: &MasterConfig, app: &MasterApp, job: &StoredJob) -> Option<Job> {
-    let name = job.mount_name.as_deref().or_else(|| {
-        app.mounts
-            .get(&job.record.mount_id)
-            .map(|m| m.name.as_str())
-    });
-    allowed(cfg, name).then(|| view(job, name))
+fn visible(cfg: &MasterConfig, job: &StoredJob) -> Option<Job> {
+    allowed(cfg, &job.mount_name).then(|| view(job))
 }
 
 #[derive(Deserialize)]
@@ -297,7 +286,7 @@ async fn submit(
         .ok_or_else(|| invalid("Expected an absolute path under a mount, e.g. /ds/train"))?
         .trim_end_matches('/');
     let (name, relative) = path.split_once('/').unwrap_or((path, ""));
-    if !allowed(&svc.cfg, Some(name)) {
+    if !allowed(&svc.cfg, name) {
         return Err(DENIED);
     }
     let replicas = match (kind, req.replicas) {
@@ -323,7 +312,7 @@ async fn submit(
     let mount_id = svc.resolve_mount(name).await?;
     let record = JobRecord::pending(kind, mount_id, relative.into(), req.recursive, replicas, 0);
     let saved = svc.enqueue(record, key).await?;
-    let job = view(&saved, Some(name));
+    let job = view(&saved);
     Ok((
         StatusCode::ACCEPTED,
         [(header::LOCATION, job.status_url.clone())],
@@ -343,7 +332,7 @@ async fn lookup(svc: &Service, id: u64) -> Result<Job, ApiError> {
     svc.read().await?;
     svc.store.inspect(|_, app| {
         let job = app.placement.jobs.get(&id).ok_or(UNKNOWN)?;
-        visible(&svc.cfg, app, job).ok_or(DENIED)
+        visible(&svc.cfg, job).ok_or(DENIED)
     })
 }
 async fn status(State(svc): State<Service>, id: Id) -> Result<Json<Job>, ApiError> {
@@ -404,7 +393,7 @@ async fn list(
                 f.kind.is_none_or(|k| j.record.kind == k)
                     && f.state.is_none_or(|s| j.record.state == s)
             })
-            .filter_map(|j| visible(&svc.cfg, app, j))
+            .filter_map(|j| visible(&svc.cfg, j))
             .take(limit + 1)
             .collect()
     });

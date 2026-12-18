@@ -51,7 +51,7 @@
 
 ### 2.1 目录与磁盘
 
-**开发版格式变更。** Master 和 MetaStore 已切到 [OpenRaft 0.10.2](read-barrier.md)，使用 `OSW2` 二进制 WAL。Raft 传输协议和快照元数据也已变化。请保留旧集群的完整目录，使用同一版本和新数据目录部署整个集群。旧 JSON 或 `OSW1` 目录不能原地升级，不能单独移除 WAL，也不支持新旧节点混部。
+**开发阶段只维护一套 v1 格式。** Master 和 MetaStore 共用 [OpenRaft](read-barrier.md) 和 v1 二进制 WAL，Master 快照也使用 v1。部署时请统一所有服务与客户端的构建。切换到本格式时，保留原环境的完整目录，另建空的数据目录和缓存目录，重新创建挂载并按需导入对象。新环境不会迁移原任务、挂载或元数据。相同构建重启时使用原目录，保持快照、WAL 和 RocksDB 配套。
 
 | 内容 | 位置 | 要求 |
 | :--- | :--- | :--- |
@@ -80,7 +80,7 @@ listen_addr = "0.0.0.0:9000"                   # gRPC；Raft 监听 peers 里本
 data_dir = "/data/open-store/master"           # WAL 与快照
 slot_count = 4096                              # 虚拟槽位数：决定块怎么摊到 Worker，上线后不要改
 replication_factor = 2                         # 每个槽位几份缓存（含主）：每个槽位除主之外的副本 Worker 由它定
-worker_timeout_ms = 30000                      # Worker 这么久没有心跳就离开集群视图，槽位重排
+worker_timeout_ms = 30000                      # Worker 这么久没有心跳就标记离线，保留槽位
 metastore_addrs = ["http://10.0.0.101:9100"]   # 下发给客户端的 MetaStore 地址：必须落在 Leader 上（VIP/LB）
 
 [master.raft]
@@ -486,7 +486,7 @@ umount /mnt/open-store && open-store fuse --master http://10.0.0.100:9000 --moun
 | `OpenStoreCacheWriteFailed` | 日志里的 `cache write failed`：是 `no healthy cache disk`、盘满，还是 `block was not admitted to disk cache` | 盘满了：调小 `capacity_bytes` 或扩盘，改了要重启。`not admitted` 且盘没满：并发回源丢写（第 8 节第 6 条），降低并发等修复 |
 | `OpenStoreHitRatioDrop` | 是不是刚做过 Free / 升级 / 扩缩容；数据集是否大过缓存总容量 | 预期的就等它回来；数据集大于缓存时命中率上限就是容量比，考虑加盘 |
 | `OpenStoreStaleVersionSpike` | 对象存储侧有没有在批量覆盖；客户端是否长时间持有打开的句柄 | 批量写入期间会触发，属于设计行为：宁可报错也不混版本。写入结束后主动刷新，核对目标 ETag 并重新打开文件 |
-| 读报错 `does not answer` | Worker 进程在不在、端口通不通 | Worker 挂了会自动被剔除并重排槽位（`worker_timeout_ms` 后）；期间落在它身上的槽位读失败 |
+| 读报错 `does not answer` | Worker 进程在不在、端口通不通 | 检查 `worker list`。恢复原节点，或在确认退役后显式移除它以重排槽位 |
 
 ### 6.2 缓存管理
 
@@ -587,7 +587,7 @@ scripts/bench_m3.py --no-launch --s3-endpoint http://10.0.0.61:9500 \
 ## 8. 已知限制与灰度边界（当前实现）
 
 1. **安全与鉴权边界**：`open-s3-gateway` 当前仅校验桶名和只读方法（`GET`/`HEAD`），尚未内置 SigV4 身份认证；控制面 gRPC 为明文传输，Mount 静态 AK/SK 随 Master Raft 状态持久化。内网单租户灰度请配合独立网段、端口白名单与仅限目标前缀的只读账号；多租户或共享网络上线前需先补齐认证与 TLS。
-2. **Worker 重启会换 `worker_id`**，全集群槽位重排，重启那台机器上约 1/N 的缓存块还能被路由到。`RegisterWorkerRequest` 协议已支持带旧 id 重新注册，Worker 尚未持久化并在重启时复用它。
+2. 每台 Worker 应使用唯一的 `worker_key`。两个在线进程复用同一键时，Master 会把它们当作同一台 Worker，后一次注册会覆盖地址。
 3. SDK 的同步导入仍受客户端 RPC 时限约束。大目录建议使用 `job import`。主动导入完成的目录保留完成标记，外部新增对象可通过再次导入发现。
 4. **指标与探针缺口**：当前仅 Worker 暴露 `/metrics` 与 `/healthz`；`singleflight_dedup_total` 恒为 0，`fetch_bytes` 没有优先级维度；Master / MetaStore / Gateway / FUSE 的独立指标、Raft lag 观测与 Worker 摘流命令尚未补齐。
 5. **FUSE 边界**。只读挂载，`statfs` 当前返回 0 容量和 inode。目录按句柄分页，遍历期间的外部变更不提供跨页快照。

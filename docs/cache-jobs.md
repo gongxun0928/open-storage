@@ -110,7 +110,7 @@ curl -X POST -H "Authorization: Bearer $OPEN_STORE_HTTP_TOKEN" "$API/jobs/10001/
 | `FAILED` | 任务失败，读取 `error.code` 和 `error.message` |
 | `CANCELLED` | 任务已取消，停止轮询 |
 
-Load 的 `stats.completed_bytes` 表示已完成的逻辑数据量，单位为字节。每批块在所有要求的副本上成功后按实际长度累计，包含已命中的缓存块，副本和重试不重复计数。该值随分页检查点更新，大文件处理期间可能暂时不变。取消时只显示已提交的统计。它不能推算目录总量、实际回源流量或当前缓存占用。旧版本创建的任务如果没有统计记录，会省略 `stats`。旧快照中的挂载已删除且无法还原路径时，`path` 为 null。
+Load 的 `stats.completed_bytes` 表示已完成的逻辑数据量，单位为字节。每批块在所有要求的副本上成功后按实际长度累计，包含已命中的缓存块，副本和重试不重复计数。该值随分页检查点更新，大文件处理期间可能暂时不变。取消时只显示已提交的统计。它不能推算目录总量、实际回源流量或当前缓存占用。其他类型的任务省略 `stats`。任务创建时保存挂载名，挂载删除后仍可查看原路径。
 
 列表支持可选的 `kind`（LOAD、FREE、IMPORT、REPLICATE）、`state`（上表五种状态）、`limit`（默认 50，范围 1 至 200）和 `before`（只取小于该 ID 的任务）。使用返回的 `next_before` 作为下一次查询的 `before`，保留其他筛选条件。null 表示没有更多结果。
 
@@ -172,4 +172,4 @@ Load 的 `stats.completed_bytes` 表示已完成的逻辑数据量，单位为�
 }
 ```
 
-其他执行错误包括 `PERMISSION_DENIED`（访问被拒绝）、`INVALID_METADATA`（文件属性或块范围无效）、`PRECONDITION_FAILED`（元数据或副本条件不满足）、`METADATA_FAILED`（目录遍历失败）、`CACHE_LOAD_FAILED`（读取或写入缓存失败）、`CACHE_FREE_FAILED`（淘汰失败）。旧任务缺少错误分类时返回 `JOB_FAILED`。HTTP 响应不直接暴露底层存储的错误字符串。
+其他执行错误包括 `PERMISSION_DENIED`（访问被拒绝）、`INVALID_METADATA`（文件属性或块范围无效）、`PRECONDITION_FAILED`（元数据或副本条件不满足）、`METADATA_FAILED`（目录遍历失败）、`CACHE_LOAD_FAILED`（读取或写入缓存失败）、`CACHE_FREE_FAILED`（淘汰失败）。未分类的失败返回 `JOB_FAILED`。HTTP 响应不直接暴露底层存储的错误字符串。

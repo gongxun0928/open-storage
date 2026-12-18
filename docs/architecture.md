@@ -122,14 +122,16 @@ pub struct BlockKey {
 
 ## 5. 控制面 gRPC 契约（`crates/proto/proto/`）
 
-M0 冻结 3 份 `.proto` 文件（package 分别为 `open.master.v1`、`open.metastore.v1`、`open.worker.v1`）：
+控制面使用 `open.master.v1`、`open.metastore.v1` 和 `open.worker.v1` 三个包。
+
 1. **`master.proto`**：
    - `MountService`：`CreateMount` / `DeleteMount` / `ListMounts` / `UpdateMountCredentials`。公开返回值省略凭据。MetaStore 通过认证后的 `SyncMounts` 获取完整配置，Worker 通过认证后的注册和心跳同步。
    - `ClusterService`：`RegisterWorker` / `Heartbeat`（返回 `SlotTable` 增量/全量、`Mount` 表修订、`MetaRoute`）/ `GetTopology`
    - `JobService`：`SubmitJob(kind: Load|Free|Replicate|Import, mount_id, target_path, recursive, replicas, bandwidth_limit)` / `GetJobStatus` / `CancelJob`
    - `Import` 任务支持绝对路径。Master 在提交时将挂载名解析为固定 ID，按页调用 MetaStore 的内部 `ImportPage`，把游标和计数一起保存到任务检查点。该任务无需 Worker。
 2. **`metastore.proto`**：
-   - `MetaService`：`Lookup` / `GetAttr` / `ReadDir` / `Import` / `ImportPage` / `Refresh(inode_id, expected_version)`
+   - `MetaService`：`StatPath` / `Lookup` / `GetAttr` / `ReadDir` / `Import` / `ImportPage` / `Refresh(inode_id, expected_version)`
+   - SDK 用一次 `StatPath` 查询完整路径。路径离开根分片后，由服务端按父目录所在分片转发 `Lookup`。
    - `ReadDir` 只返回已列举范围内的直接子项。惰性列举与主动导入共享批量写入逻辑，只有主动遍历完成的目录才持久化完成标记。
 3. **`worker.proto`**：
    - `WorkerControlService`：`SubmitTask(job_id, task_id, kind: Load|Free|Replicate, blocks, source_peer_hint)` / `CancelJob(job_id)` / `GetWorkerStats`
@@ -154,6 +156,7 @@ M0 冻结 3 份 `.proto` 文件（package 分别为 `open.master.v1`、`open.met
 
 - `open-master` 与 `open-metastore` 共用基于 OpenRaft 0.10.2 的 [TCP 传输和节点启动](../crates/consensus/src/raft.rs)。写请求在状态机成功应用该条命令后才得到回复。MetaStore 将树变更与已应用位置放在同一批中同步提交。
 - 单投票节点的 StatPath 可以[在调用方取得读位置](read-barrier.md)。多投票节点继续向多数派确认读位置。
+- [v1 编码](../crates/consensus/src/disk.rs)使用三字节类型标识和一个二进制版本字节。WAL 记录的 payload 以 `OSW` 和 `0x01` 开头，Master 快照以 `OSS` 和 `0x01` 开头。恢复时先检查标识，再解码一份完整记录。格式不符时停止恢复。
 - **分段 WAL**：
   - 每条记录格式：`len(u32) || crc32(u32) || payload(bytes)`；
   - 刷盘执行 `fdatasync`；重启恢复时按序扫描，尾部遇到不完整或 CRC 失败的截断记录安全丢弃并截断至最后一条合法记录。

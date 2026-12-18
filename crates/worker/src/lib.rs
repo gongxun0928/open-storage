@@ -88,7 +88,6 @@ pub async fn start_with_ufs_factory(
         Arc::new(ShardedFoyerStore::open_for_blocks(&config.disks, config.cache_block_size).await?);
     let register = RegisterWorkerRequest {
         worker_key: config.worker_key.clone(),
-        worker_id: 0,
         data_addr: data_addr.to_string(),
         control_addr: control_addr.to_string(),
         disks: store.info(),
@@ -186,11 +185,9 @@ pub async fn start_with_ufs_factory(
                         }
                     }
                     Err(s) if s.code() == tonic::Code::NotFound => {
-                        let mut request = register.clone();
-                        request.worker_id = id;
                         match master
                             .register_worker(open_proto::rpc::internal_request(
-                                request,
+                                register.clone(),
                                 &config.internal_token,
                             ))
                             .await

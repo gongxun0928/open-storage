@@ -98,29 +98,32 @@ fn wrong_format_is_rejected_without_truncation() {
     let dir = tempfile::tempdir().unwrap();
     let mut wal = disk::Wal::open(dir.path(), 1024, Faults::default(), |_| Ok(())).unwrap();
     let vote = Record::Vote(Vote::new_committed(2, 1));
-    let mut old = vote.encode().unwrap();
+    let mut old = disk::WAL.encode(&vote).unwrap();
+    assert_eq!(&old[..4], b"OSW\x01");
     old[..4].copy_from_slice(b"OSW1");
     wal.append(&old, false).unwrap();
     drop(wal);
     let path = &disk::numbered(dir.path(), "wal-").unwrap()[0].1;
     let before = fs::read(path).unwrap();
     let result = LogStore::open(dir.path(), 1024, Faults::default());
-    assert!(
-        matches!(result, Err(e) if e.kind()==io::ErrorKind::InvalidData && e.to_string().contains("OSW2"))
-    );
+    assert!(matches!(result, Err(e) if e.kind()==io::ErrorKind::InvalidData));
     assert_eq!(fs::read(path).unwrap(), before);
 }
 
 #[test]
 fn replay_requires_exactly_one_complete_record() {
-    let mut bytes = Record::Truncate(7).encode().unwrap();
+    let mut bytes = disk::WAL.encode(&Record::Truncate(7)).unwrap();
     assert!(matches!(
-        Record::decode(&bytes).unwrap(),
+        disk::WAL.decode::<Record>(&bytes).unwrap(),
         Record::Truncate(7)
     ));
-    assert!(Record::decode(&bytes[..bytes.len() - 1]).is_err());
+    assert!(
+        disk::WAL
+            .decode::<Record>(&bytes[..bytes.len() - 1])
+            .is_err()
+    );
     bytes.push(0);
-    assert!(Record::decode(&bytes).is_err());
+    assert!(disk::WAL.decode::<Record>(&bytes).is_err());
 }
 
 #[tokio::test]

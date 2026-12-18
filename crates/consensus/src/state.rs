@@ -47,7 +47,7 @@ impl<A: Application> StateStore<A> {
         fs::create_dir_all(&dir)?;
         let (state, current) = if let Some((_, path)) = disk::numbered(&dir, "snapshot-")?.pop() {
             let bytes = fs::read(path)?;
-            let state = bincode::deserialize(&bytes).map_err(io::Error::other)?;
+            let state = disk::SNAPSHOT.decode(&bytes)?;
             let meta = metadata(&state);
             (state, Some((meta, bytes)))
         } else {
@@ -76,7 +76,7 @@ impl<A: Application> RaftSnapshotBuilder<Config> for StateStore<A> {
     async fn build_snapshot(&mut self) -> Result<Snapshot, io::Error> {
         let mut inner = self.0.lock().unwrap();
         let meta = metadata(&inner.state);
-        let bytes = bincode::serialize(&inner.state).map_err(io::Error::other)?;
+        let bytes = disk::SNAPSHOT.encode(&inner.state)?;
         disk::snapshot(
             &inner.dir,
             meta.last_log_id.map_or(0, |id| id.index),
@@ -130,7 +130,7 @@ impl<A: Application> RaftStateMachine<Config> for StateStore<A> {
         data.rewind().await?;
         let mut bytes = Vec::new();
         data.read_to_end(&mut bytes).await?;
-        let state: Applied<A> = bincode::deserialize(&bytes).map_err(io::Error::other)?;
+        let state: Applied<A> = disk::SNAPSHOT.decode(&bytes)?;
         if (state.last, &state.membership) != (meta.last_log_id, &meta.last_membership) {
             return Err(io::Error::other("snapshot metadata mismatch"));
         }
