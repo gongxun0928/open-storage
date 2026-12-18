@@ -12,6 +12,7 @@ open-common.workspace = true
 open-proto.workspace = true
 open-ufs.workspace = true
 parking_lot.workspace = true
+sha2.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 

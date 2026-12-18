@@ -19,7 +19,8 @@ pub const DEFAULT_BLOCK_SIZE: u32 = 4 * 1024 * 1024;
 pub const MAX_BLOCK_SIZE: u32 = 64 * 1024 * 1024;
 pub const BLOCK_ALIGN: u32 = 4096;
 
-/// Immutable block identity bound to an inode and file version.
+/// Logical block address for placement. A restored metadata history can reuse it.
+/// Cache lookups must also identify the object and its block boundaries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct BlockKey {
     pub inode_id: InodeId,

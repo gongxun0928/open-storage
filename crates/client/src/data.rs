@@ -137,8 +137,8 @@ impl DataPlane {
             Err(_) => {
                 return Err(rpc::unreachable(format!(
                     "worker at {data_addr} did not return block {} of inode {} within {} ms",
-                    request.block_idx,
-                    request.inode_id,
+                    request.block.block_idx,
+                    request.block.inode_id,
                     self.read_limit.as_millis()
                 )));
             }

@@ -5,7 +5,7 @@ use foyer::{
     HybridCachePolicy,
 };
 use open_common::{BlockKey, DiskConfig, DiskId, Error, Result, pick_disk as select_disk};
-use open_fetch::LocalBlockStore;
+use open_fetch::{CacheKey, LocalBlockStore};
 use open_proto::rpc::pb::master::v1::{DiskInfo, DiskStatus};
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
@@ -19,24 +19,35 @@ use uuid::Uuid;
 use xxhash_rust::xxh3::Xxh3;
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
-struct Key(BlockKey);
+struct Key(CacheKey);
+const LAYOUT_VERSION: u32 = 2;
+const KEY_LEN: usize = BlockKey::ENCODED_LEN + 32;
 impl Hash for Key {
     fn hash<H: Hasher>(&self, h: &mut H) {
-        h.write(&self.0.to_be_bytes());
+        h.write(&self.0.block.to_be_bytes());
+        h.write(&self.0.content_id);
     }
 }
 impl Code for Key {
     fn encode(&self, out: &mut impl Write) -> std::result::Result<(), foyer::Error> {
-        out.write_all(&self.0.to_be_bytes())
+        out.write_all(&self.0.block.to_be_bytes())
+            .and_then(|_| out.write_all(&self.0.content_id))
             .map_err(foyer::Error::io_error)
     }
     fn decode(input: &mut impl Read) -> std::result::Result<Self, foyer::Error> {
-        let mut buf = [0; 20];
+        let mut buf = [0; BlockKey::ENCODED_LEN];
+        let mut content_id = [0; 32];
         input.read_exact(&mut buf).map_err(foyer::Error::io_error)?;
-        Ok(Self(BlockKey::from_be_bytes(buf)))
+        input
+            .read_exact(&mut content_id)
+            .map_err(foyer::Error::io_error)?;
+        Ok(Self(CacheKey {
+            block: BlockKey::from_be_bytes(buf),
+            content_id,
+        }))
     }
     fn estimated_size(&self) -> usize {
-        20
+        KEY_LEN
     }
 }
 
@@ -76,7 +87,7 @@ fn identity(path: &Path) -> Result<(DiskId, File)> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             let meta = Meta {
                 disk_id: Uuid::new_v4(),
-                layout_version: 1,
+                layout_version: LAYOUT_VERSION,
             };
             let tmp = path.join("disk.meta.tmp");
             let mut file = File::create(&tmp)?;
@@ -88,8 +99,11 @@ fn identity(path: &Path) -> Result<(DiskId, File)> {
         }
         Err(e) => return Err(e.into()),
     };
-    if meta.layout_version != 1 {
-        return Err(Error::Unsupported("unknown disk layout".into()));
+    if meta.layout_version != LAYOUT_VERSION {
+        return Err(Error::Unsupported(format!(
+            "cache layout {} requires a fresh cache directory for layout {LAYOUT_VERSION}",
+            meta.layout_version
+        )));
     }
     Ok((*meta.disk_id.as_bytes(), dir))
 }
@@ -154,7 +168,7 @@ impl Disk {
             .with_policy(HybridCachePolicy::WriteOnInsertion)
             .memory((capacity / 8).clamp(65536, 256 << 20))
             .with_hash_builder(BuildHasherDefault::default())
-            .with_weighter(|_: &Key, v: &Value| v.0.len() + 20)
+            .with_weighter(|_: &Key, v: &Value| v.0.len() + KEY_LEN)
             .storage()
             .with_engine_config(
                 BlockEngineConfig::new(device)
@@ -204,6 +218,7 @@ impl ShardedFoyerStore {
                     return Err(Error::InvalidArgument("duplicate disk identity".into()));
                 }
                 Ok(disk) => disks.push(disk),
+                Err(e @ Error::Unsupported(_)) => return Err(e),
                 Err(e) => {
                     tracing::warn!(path=?config.path,error=%e,"cache disk unavailable");
                     unavailable.push(DiskStatus {
@@ -216,14 +231,14 @@ impl ShardedFoyerStore {
         Ok(Self { disks, unavailable })
     }
 
-    fn route(&self, key: &BlockKey) -> Option<&Disk> {
+    fn route(&self, key: &CacheKey) -> Option<&Disk> {
         let healthy = self
             .disks
             .iter()
             .filter(|d| d.error.read().is_empty())
             .map(|d| d.id)
             .collect::<Vec<_>>();
-        let id = select_disk(&healthy, key)?;
+        let id = select_disk(&healthy, &key.block)?;
         self.disks.iter().find(|d| d.id == id)
     }
     pub(crate) fn info(&self) -> Vec<DiskInfo> {
@@ -249,7 +264,10 @@ impl ShardedFoyerStore {
                     serde_json::from_slice::<Meta>(&data).map_err(std::io::Error::other)
                 });
             let reason = match probe {
-                Ok(meta) if meta.disk_id.as_bytes() == &disk.id && meta.layout_version == 1 => {
+                Ok(meta)
+                    if meta.disk_id.as_bytes() == &disk.id
+                        && meta.layout_version == LAYOUT_VERSION =>
+                {
                     continue;
                 }
                 Ok(_) => "cache disk identity changed".to_owned(),
@@ -294,7 +312,7 @@ impl ShardedFoyerStore {
 }
 #[async_trait]
 impl LocalBlockStore for ShardedFoyerStore {
-    async fn get(&self, key: &BlockKey) -> Result<Option<Bytes>> {
+    async fn get(&self, key: &CacheKey) -> Result<Option<Bytes>> {
         let Some(d) = self.route(key) else {
             return Ok(None);
         };
@@ -306,7 +324,7 @@ impl LocalBlockStore for ShardedFoyerStore {
             }
         }
     }
-    async fn put(&self, key: BlockKey, data: Bytes) -> Result<()> {
+    async fn put(&self, key: CacheKey, data: Bytes) -> Result<()> {
         let d = self
             .route(&key)
             .ok_or_else(|| Error::Io(std::io::Error::other("no healthy cache disk")))?;
@@ -324,13 +342,13 @@ impl LocalBlockStore for ShardedFoyerStore {
         }
         Ok(())
     }
-    async fn remove(&self, key: &BlockKey) -> Result<()> {
+    async fn remove(&self, key: &CacheKey) -> Result<()> {
         if let Some(d) = self.route(key) {
             d.cache.remove(&Key(*key));
         }
         Ok(())
     }
-    async fn contains(&self, key: &BlockKey) -> bool {
+    async fn contains(&self, key: &CacheKey) -> bool {
         self.route(key)
             .is_some_and(|d| d.cache.contains(&Key(*key)))
     }
@@ -341,6 +359,58 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn reject_old_cache_layout_before_opening_foyer() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("disk.meta");
+        let old = serde_json::to_vec(&Meta {
+            disk_id: Uuid::new_v4(),
+            layout_version: 1,
+        })
+        .unwrap();
+        fs::write(&path, &old).unwrap();
+        let config = DiskConfig {
+            path: dir.path().into(),
+            capacity_bytes: 32 << 20,
+        };
+        assert!(matches!(
+            ShardedFoyerStore::open(&[config]).await,
+            Err(Error::Unsupported(_))
+        ));
+        assert_eq!(fs::read(path).unwrap(), old);
+        assert!(!dir.path().join("cache").exists());
+    }
+
+    #[tokio::test]
+    async fn reused_address_survives_reopen_and_targeted_free() {
+        let dir = tempfile::tempdir().unwrap();
+        let configs = [DiskConfig {
+            path: dir.path().into(),
+            capacity_bytes: 32 << 20,
+        }];
+        let old = CacheKey {
+            block: BlockKey::new(2, 2, 0),
+            content_id: [1; 32],
+        };
+        let new = CacheKey {
+            content_id: [2; 32],
+            ..old
+        };
+        let store = ShardedFoyerStore::open(&configs).await.unwrap();
+        store.put(old, Bytes::from_static(b"old")).await.unwrap();
+        assert_eq!(store.get(&new).await.unwrap(), None);
+        store.put(new, Bytes::from_static(b"new")).await.unwrap();
+        store.close().await.unwrap();
+        drop(store);
+        let store = ShardedFoyerStore::open(&configs).await.unwrap();
+        assert_eq!(store.get(&old).await.unwrap().unwrap(), "old");
+        assert_eq!(store.get(&new).await.unwrap().unwrap(), "new");
+        store.remove(&old).await.unwrap();
+        assert_eq!(store.get(&old).await.unwrap(), None);
+        assert_eq!(store.get(&new).await.unwrap().unwrap(), "new");
+        store.close().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn complete_block_survives_disk_reopen() {
         for (capacity_bytes, block_size) in [(32 << 20, 2 << 20), (512 << 20, 64 << 20)] {
             let root = tempfile::tempdir().unwrap();
@@ -348,7 +418,10 @@ mod tests {
                 path: root.path().into(),
                 capacity_bytes,
             }];
-            let key = BlockKey::new(2, 1, 0);
+            let key = CacheKey {
+                block: BlockKey::new(2, 1, 0),
+                content_id: [5; 32],
+            };
             let data = Bytes::from(vec![17; block_size as usize]);
             let store = ShardedFoyerStore::open_for_blocks(&configs, block_size)
                 .await
@@ -412,7 +485,10 @@ mod tests {
             })
             .collect();
         let store = ShardedFoyerStore::open(&configs).await.unwrap();
-        let key = BlockKey::new(1, 1, 0);
+        let key = CacheKey {
+            block: BlockKey::new(1, 1, 0),
+            content_id: [5; 32],
+        };
         let original = store.route(&key).unwrap();
         fs::rename(
             original.config.path.join("disk.meta"),
@@ -447,7 +523,10 @@ mod tests {
         assert_eq!(store.disks.len(), 3, "{:?}", store.status());
         let mut blocks = Vec::new();
         for i in 0..96 {
-            let key = BlockKey::new(i, 7, 1);
+            let key = CacheKey {
+                block: BlockKey::new(i, 7, 1),
+                content_id: [5; 32],
+            };
             let bytes = Bytes::from(vec![i as u8; if i % 2 == 0 { 1 } else { 4133 }]);
             blocks.push((key, bytes.clone(), store.route(&key).unwrap().id));
             store.put(key, bytes).await.unwrap();

@@ -29,11 +29,7 @@ impl PeerClient {
 #[async_trait]
 impl PeerBlockReader for PeerClient {
     async fn read_from_peer(&self, addr: &str, meta: &FetchBlockMeta) -> Result<Option<Bytes>> {
-        let length = if meta.file_size == 0 {
-            meta.block_size
-        } else {
-            meta.expected_block_len()?
-        };
+        let length = meta.logical_len();
         tokio::time::timeout(self.timeout, async {
             let mut stream = TcpStream::connect(addr).await?;
             let _ = stream.set_nodelay(true);
@@ -41,17 +37,11 @@ impl PeerBlockReader for PeerClient {
                 flags: FLAG_LOCAL_ONLY | FLAG_CRC32 | FLAG_CANCEL_ON_EOF,
                 request_id: 1,
                 payload: Payload::ReadBlockReq(ReadBlockReq {
-                    inode_id: meta.key.inode_id,
-                    file_version: meta.key.file_version,
-                    block_idx: meta.key.block_idx,
-                    block_size: meta.block_size,
-                    mount_id: meta.mount_id,
-                    mount_rev: meta.mount_rev,
+                    block: meta.block().clone(),
+                    expected_content_id: Bytes::copy_from_slice(&meta.key().content_id),
                     offset_in_block: 0,
                     length,
-                    etag: meta.etag.clone(),
                     timeout_ms: self.timeout.as_millis().try_into().unwrap_or(u64::MAX),
-                    ufs_rel_path: meta.ufs_rel_path.clone(),
                 }),
             }
             .write_to(&mut stream)

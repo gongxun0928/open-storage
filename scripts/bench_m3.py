@@ -1092,7 +1092,7 @@ def report(bench):
         "MB/s is 10^6 bytes over the wall time of a pass; P50 and P99 are the nearest-rank latencies of one object read whole.",
         "A cold pass follows a `free` job. Its hits are blocks a readahead had fetched moments before the reader asked for them:",
         "what makes it cold is that every block was fetched during the pass. The worker's counters are the sum over the workers,",
-        "and a cold block costs S3 one HEAD and one ranged GET.",
+        "and each block fetched from S3 uses a conditional ranged GET. Metadata requests are counted separately.",
     ]
     return "\n".join(lines) + "\n"
 

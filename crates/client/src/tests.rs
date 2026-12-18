@@ -62,7 +62,7 @@ fn asked(worker: &MockWorker) -> Vec<(FileVersion, BlockIdx)> {
     worker
         .requests()
         .iter()
-        .map(|request| (request.file_version, request.block_idx))
+        .map(|request| (request.block.file_version, request.block.block_idx))
         .collect()
 }
 
@@ -71,7 +71,13 @@ fn asked(worker: &MockWorker) -> Vec<(FileVersion, BlockIdx)> {
 fn since(worker: &MockWorker, seen: usize) -> Vec<(BlockIdx, u32, u32)> {
     worker.requests()[seen..]
         .iter()
-        .map(|request| (request.block_idx, request.offset_in_block, request.length))
+        .map(|request| {
+            (
+                request.block.block_idx,
+                request.offset_in_block,
+                request.length,
+            )
+        })
         .collect()
 }
 
@@ -376,15 +382,16 @@ async fn a_read_is_split_into_blocks_each_served_by_its_primary_worker() {
     // Every request names what the file was opened with: the object, at its
     // version, under its mount.
     for request in cluster.workers.iter().flat_map(MockWorker::requests) {
+        assert_eq!(request.block.file_size, 40);
         assert_eq!(
             (
-                request.mount_id,
-                request.mount_rev,
-                request.inode_id,
-                request.file_version,
-                request.block_size,
-                request.ufs_rel_path.as_str(),
-                request.etag.as_str(),
+                request.block.mount_id,
+                request.block.mount_rev,
+                request.block.inode_id,
+                request.block.file_version,
+                request.block.block_size,
+                request.block.ufs_rel_path.as_str(),
+                request.block.etag.as_str(),
             ),
             (
                 MOUNT,
@@ -1069,7 +1076,7 @@ async fn a_restart_at_the_same_address_retries_the_original_range_on_a_new_socke
     assert_eq!(worker.connections(), 3);
     assert_eq!(cluster.master.topology_calls(), 2);
     assert_eq!(since(worker, 2), [(0, 3, 4)]);
-    assert_eq!(worker.requests()[2].file_version, 1);
+    assert_eq!(worker.requests()[2].block.file_version, 1);
     assert!(matches!(
         file.read_at(8, 1).await,
         Err(Error::StaleVersion(_))

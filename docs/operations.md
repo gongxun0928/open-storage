@@ -26,7 +26,7 @@
 | Gateway / FUSE / SDK → Worker | 槽位表里该块主节点的 `data_addr` | `ReadBlock` |
 | Worker → Master | `master_addr` | 注册、心跳（同步 Mount 表与槽位表）、领取任务 |
 | Worker → 另一 Worker | 旧主的 `data_addr` | 槽位迁移期间单跳拉块（`prev_primary`） |
-| Worker → S3 | Mount 的 `endpoint` | 回源：`HEAD` 解析大小，再带 `If-Match` 的 Range `GET` |
+| Worker → S3 | Mount 的 `endpoint` | 使用打开时固定的大小，带 `If-Match` 发起 Range `GET` |
 | MetaStore → Master | `master_addr` | 同步 Mount 表 |
 
 默认端口（都能用配置文件或命令行改）：
@@ -366,7 +366,7 @@ sum by (source) (rate(open_store_fetch_bytes_total[5m]))
 sum(rate(open_store_fetch_bytes_total{source="peer"}[5m]))
   / sum(rate(open_store_fetch_bytes_total[5m]))
 
-# 每秒回源次数：与下面 S3 桩的 HEAD + GET 计数对照（一个冷块 = 1 个 HEAD 解析对象大小 + 1 个 Range GET）
+# 每秒回源次数。命中 Peer 时无需访问 S3，Worker 每个冷块只需一次条件 Range GET
 sum(rate(open_store_cache_misses_total[5m]))
 ```
 
@@ -374,9 +374,16 @@ sum(rate(open_store_cache_misses_total[5m]))
 
 ---
 
-## 5. 平滑滚动升级
+## 5. 版本升级
 
-### 5.1 前提与顺序
+### 数据面 v2 的一次性升级
+
+[缓存身份变更](cache-identity.md)同时升级了 TCP 帧与 Worker 磁盘布局。请在维护窗口停止旧读者和缓存任务，统一更新 Worker、SDK、CLI、Gateway 和 FUSE，再恢复服务。新旧数据面不能混用。为每块缓存盘指定新目录，首次读取时按需填充，也可以提前运行 Load。保留 Master 和 MetaStore 数据目录，本次升级没有改动它们的持久化格式。
+
+Worker 遇到旧布局会拒绝启动并保留原目录。不要手动改写或单独删除 `disk.meta`。使用新布局后，正常重启可复用原目录和热块。
+
+
+### 5.1 协议兼容版本之间的滚动升级
 
 > 缓存任务 HTTP API 引入了新的 Master Raft 命令和第 4 版 Placement 快照。新版本可读取旧日志和快照。旧 Master 无法读取新格式，跨这个版本升级时应在维护窗口统一升级 Master，避免混跑和用旧二进制打开新数据目录。
 
