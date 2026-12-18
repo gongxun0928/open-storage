@@ -81,6 +81,9 @@ impl Cluster {
             meta.push(store);
             routes.push((start, end, address));
         }
+        if let [root, high] = meta.as_slice() {
+            root.0.lock().high_shard = Some(high.clone());
+        }
         let mut addresses = Vec::new();
         for worker in &workers {
             addresses.push(worker.serve().await);
@@ -553,7 +556,7 @@ impl JobService for RegistryServer {
 
 #[derive(Default)]
 struct Tree {
-    supports_stat_path: bool,
+    high_shard: Option<MockMetaStore>,
     inodes: BTreeMap<InodeId, metastore::InodeAttr>,
     /// Children of every directory, in name order.
     children: BTreeMap<InodeId, Vec<InodeId>>,
@@ -608,11 +611,6 @@ impl MockMetaStore {
             ..Tree::default()
         };
         Self(Arc::new(Mutex::new(tree)))
-    }
-
-    #[cfg(test)]
-    pub(crate) fn enable_stat_path(&self) {
-        self.0.lock().supports_stat_path = true;
     }
 
     /// Makes every call wait this long before answering: a slow shard.
@@ -732,6 +730,19 @@ fn link(tree: &mut Tree, parent: InodeId, inode_id: InodeId, name: &str) {
     children.insert(at, inode_id);
 }
 
+impl Tree {
+    fn child(&self, parent: InodeId, name: &str) -> Result<metastore::InodeAttr, Status> {
+        self.children
+            .get(&parent)
+            .into_iter()
+            .flatten()
+            .map(|id| &self.inodes[id])
+            .find(|attr| attr.name == name)
+            .cloned()
+            .ok_or_else(|| Status::not_found(format!("no `{name}` below inode {parent}")))
+    }
+}
+
 /// What the gRPC server of a shard holds.
 #[derive(Clone)]
 struct ShardServer(Arc<Mutex<Tree>>);
@@ -767,25 +778,41 @@ impl MetaService for ShardServer {
         &self,
         request: Request<metastore::StatPathRequest>,
     ) -> std::result::Result<Response<metastore::InodeAttr>, Status> {
-        let path = request.into_inner().path;
-        let mut tree = self.0.lock();
-        if !tree.supports_stat_path {
-            return Err(Status::unimplemented("legacy peer"));
+        let metastore::StatPathRequest {
+            path,
+            root_shard_end,
+        } = request.into_inner();
+        if let Some(status) = self.gate(format!("stat_path {path}")).await {
+            return Err(status);
         }
-        tree.calls.push(format!("stat_path {path}"));
-        let mut id = ROOT_INODE_ID;
+        let mut attr = self.0.lock().inodes[&ROOT_INODE_ID].clone();
         for name in path.split('/').filter(|name| !name.is_empty()) {
-            id = *tree
-                .children
-                .get(&id)
-                .and_then(|children| {
-                    children
-                        .iter()
-                        .find(|child| tree.inodes[child].name == name)
-                })
-                .ok_or_else(|| Status::not_found("missing child"))?;
+            if attr.kind != metastore::InodeType::Directory as i32 {
+                return Err(Status::invalid_argument(format!(
+                    "{} is not a directory",
+                    attr.name
+                )));
+            }
+            let parent_id = attr.inode_id;
+            attr = if root_shard_end != 0 && parent_id > root_shard_end {
+                let high = self
+                    .0
+                    .lock()
+                    .high_shard
+                    .clone()
+                    .ok_or_else(|| Status::unavailable("no shard for parent"))?;
+                ShardServer(high.0)
+                    .lookup(Request::new(metastore::LookupRequest {
+                        parent_id,
+                        name: name.to_string(),
+                    }))
+                    .await?
+                    .into_inner()
+            } else {
+                self.0.lock().child(parent_id, name)?
+            };
         }
-        Ok(Response::new(tree.inodes[&id].clone()))
+        Ok(Response::new(attr))
     }
 
     async fn lookup(
@@ -799,23 +826,10 @@ impl MetaService for ShardServer {
         {
             return Err(status);
         }
-        let tree = self.0.lock();
-        let child = tree
-            .children
-            .get(&request.parent_id)
-            .and_then(|children| {
-                children
-                    .iter()
-                    .copied()
-                    .find(|child| tree.inodes[child].name == request.name)
-            })
-            .ok_or_else(|| {
-                Status::not_found(format!(
-                    "no `{}` below inode {}",
-                    request.name, request.parent_id
-                ))
-            })?;
-        Ok(Response::new(tree.inodes[&child].clone()))
+        self.0
+            .lock()
+            .child(request.parent_id, &request.name)
+            .map(Response::new)
     }
 
     async fn get_attr(

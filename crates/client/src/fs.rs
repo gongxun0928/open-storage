@@ -400,19 +400,13 @@ impl CacheFileSystem {
     /// Empty segments are ignored, so `/`, `//` and `///` all name the root,
     /// and `/ds/a` is the same entry as `ds//a/`.
     pub async fn resolve_path(&self, path: &str) -> Result<InodeId> {
-        Ok(self.walk(path).await?.inode_id)
+        Ok(self.stat(path).await?.inode_id)
     }
 
     /// Attributes of the entry at `path`; `path` is read as in
     /// [`CacheFileSystem::resolve_path`].
     pub async fn stat(&self, path: &str) -> Result<InodeAttr> {
-        self.walk(path).await
-    }
-
-    /// Route the whole path to the root shard. Legacy servers only implement Lookup.
-    async fn walk(&self, path: &str) -> Result<InodeAttr> {
-        let result = self
-            .inner
+        self.inner
             .inode_attr(ROOT_INODE_ID, true, |mut client| {
                 let path = path.to_owned();
                 let root_shard_end = self
@@ -431,25 +425,7 @@ impl CacheFileSystem {
                         .await
                 })
             })
-            .await;
-        if !matches!(result, Err(Error::Unsupported(_))) {
-            return result;
-        }
-        let mut attr = InodeAttr::root();
-        for name in path.split('/').filter(|name| !name.is_empty()) {
-            if attr.kind != InodeKind::Directory {
-                return Err(Error::InvalidArgument(format!(
-                    "{} is not a directory",
-                    attr.name
-                )));
-            }
-            attr = self.lookup(attr.inode_id, name).await?;
-        }
-        // `/` names the root itself: report what the MetaStore stores for it.
-        if attr.inode_id == ROOT_INODE_ID {
-            return self.getattr(ROOT_INODE_ID).await;
-        }
-        Ok(attr)
+            .await
     }
 
     /// Entries of the directory `dir_id`, every page joined: in name order.
@@ -551,7 +527,7 @@ impl CacheFileSystem {
 
     /// Entries of the directory at `path`.
     pub async fn readdir(&self, path: &str) -> Result<Vec<DirEntry>> {
-        let dir = self.walk(path).await?;
+        let dir = self.stat(path).await?;
         if dir.kind != InodeKind::Directory {
             return Err(Error::InvalidArgument(format!("{path} is not a directory")));
         }
@@ -560,7 +536,7 @@ impl CacheFileSystem {
 
     /// Opens the file at `path`, pinned to its current version.
     pub async fn open(&self, path: &str) -> Result<OpenFile> {
-        let attr = self.walk(path).await?;
+        let attr = self.stat(path).await?;
         self.opened(attr, path)
     }
 
