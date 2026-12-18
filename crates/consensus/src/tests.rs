@@ -16,6 +16,29 @@ impl Application for History {
         self.0.clone()
     }
 }
+#[tokio::test]
+async fn invalid_snapshot_format_cannot_be_opened_or_installed() {
+    let dir = tempdir().unwrap();
+    let open = || StateStore::<History>::open(dir.path(), Faults::default());
+    let mut store = open().unwrap();
+    let snapshot = store.build_snapshot().await.unwrap();
+    let path = &disk::numbered(dir.path(), "snapshot-").unwrap()[0].1;
+    let bytes = fs::read(path).unwrap();
+    assert_eq!(&bytes[..4], b"OSS\x01");
+    let mut invalid = bytes.clone();
+    invalid[3] = 0xff;
+    let err = store
+        .install_snapshot(&snapshot.meta, SnapshotFile::from_bytes(invalid.clone()))
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    assert_eq!(fs::read(path).unwrap(), bytes);
+    drop(store);
+    fs::write(path, &invalid).unwrap();
+    assert!(matches!(open(), Err(e) if e.kind() == io::ErrorKind::InvalidData));
+    assert_eq!(fs::read(path).unwrap(), invalid);
+}
+
 fn config() -> openraft::Config {
     openraft::Config {
         heartbeat_interval: 50,

@@ -158,7 +158,6 @@ fn mixed(pieces: &[Bytes], old: &[u8], new: &[u8]) -> usize {
 async fn single_shard_stat_and_resolve_each_use_one_rpc() {
     let cluster = Cluster::start(1, workers(1), 16).await;
     let store = &cluster.meta[0];
-    store.enable_stat_path();
     let mount = store.dir(ROOT_INODE_ID, "ds");
     let dir = store.dir(mount, "a");
     let file = store.file(dir, "f", MOUNT, "a/f", 10, 4);
@@ -169,7 +168,7 @@ async fn single_shard_stat_and_resolve_each_use_one_rpc() {
 }
 
 #[tokio::test]
-async fn resolves_paths_from_the_root_one_segment_at_a_time() {
+async fn resolves_paths_from_the_root_with_repeated_slashes() {
     let cluster = Cluster::start(1, workers(1), 16).await;
     let store = &cluster.meta[0];
     let ds = store.dir(ROOT_INODE_ID, "ds");
@@ -211,18 +210,21 @@ async fn resolves_paths_from_the_root_one_segment_at_a_time() {
             block_size: 4,
         }
     );
-    // The root is one GetAttr each time it is named, and never looked up.
-    // Below it, three segments are root -> ds -> a -> f.bin: one Lookup each.
-    let lookups = [
-        format!("lookup {ROOT_INODE_ID} ds"),
-        format!("lookup {ds} a"),
-        format!("lookup {a} f.bin"),
-    ];
-    let mut expected = vec![format!("get_attr {ROOT_INODE_ID}"); 6];
-    for _ in 0..4 {
-        expected.extend(lookups.iter().cloned());
-    }
-    assert_eq!(store.calls(), expected);
+    assert_eq!(
+        store.calls(),
+        [
+            "stat_path /",
+            "stat_path /",
+            "stat_path //",
+            "stat_path //",
+            "stat_path ///",
+            "stat_path ///",
+            "stat_path /ds/a/f.bin",
+            "stat_path ds/a/f.bin",
+            "stat_path //ds//a/f.bin/",
+            "stat_path /ds/a/f.bin",
+        ]
+    );
 
     // By inode id, and one segment at a time.
     assert_eq!(fs.getattr(f).await.unwrap(), file);
@@ -232,7 +234,7 @@ async fn resolves_paths_from_the_root_one_segment_at_a_time() {
         fs.stat("/ds/missing").await,
         Err(Error::NotFound(_))
     ));
-    // Nothing hangs below a file. The SDK says so itself: the MetaStore is not asked.
+    // The root shard rejects paths that descend into a file.
     assert_eq!(
         fs.stat("/ds/a/f.bin/x").await.unwrap_err().to_string(),
         "invalid argument: f.bin is not a directory"
@@ -245,7 +247,12 @@ async fn resolves_paths_from_the_root_one_segment_at_a_time() {
         fs.open("/ds/a").await.unwrap_err().to_string(),
         "invalid argument: /ds/a is not a file"
     );
-    assert!(!store.calls().iter().any(|call| call.ends_with(" x")));
+    assert!(
+        store
+            .calls()
+            .iter()
+            .any(|call| call == "stat_path /ds/a/f.bin/x")
+    );
 }
 
 #[tokio::test]
@@ -274,7 +281,7 @@ async fn readdir_joins_every_page_of_a_directory() {
     assert_eq!(
         store.calls(),
         [
-            format!("lookup {ROOT_INODE_ID} ds"),
+            "stat_path /ds".to_owned(),
             format!("read_dir {ds} limit=1000 token="),
             format!("read_dir {ds} limit=1000 token=e2"),
             format!("read_dir {ds} limit=1000 token=e5"),
@@ -1169,13 +1176,7 @@ async fn a_meta_store_that_stopped_answering_is_found_again_through_a_fresh_topo
     cluster.master.route(2, &[(0, u64::MAX, address)]);
     assert_eq!(fs.stat("/ds/f.bin").await.unwrap().inode_id, f2);
     assert_eq!(cluster.master.topology_calls(), 2);
-    assert_eq!(
-        successor.calls(),
-        [
-            format!("lookup {ROOT_INODE_ID} ds"),
-            format!("lookup {ds2} f.bin"),
-        ]
-    );
+    assert_eq!(successor.calls(), ["stat_path /ds/f.bin"]);
 
     // The successor stops as well and the range is re-routed to nobody: one
     // refresh, one more try, then the failure.
@@ -1204,15 +1205,8 @@ async fn every_call_goes_to_the_shard_serving_its_inode() {
 
     assert_eq!(fs.stat("/ds/f.bin").await.unwrap().inode_id, f);
     assert_eq!(fs.stat("/big/g.bin").await.unwrap().inode_id, g);
-    // A lookup goes to the shard of the directory it lists.
-    assert_eq!(
-        low.calls(),
-        [
-            format!("lookup {ROOT_INODE_ID} ds"),
-            format!("lookup {ds} f.bin"),
-            format!("lookup {ROOT_INODE_ID} big"),
-        ]
-    );
+    // StatPath starts at the root shard, which forwards the out-of-range lookup.
+    assert_eq!(low.calls(), ["stat_path /ds/f.bin", "stat_path /big/g.bin"]);
     assert_eq!(high.calls(), ["lookup 150 g.bin"]);
 
     // The same by inode id.
@@ -1221,8 +1215,8 @@ async fn every_call_goes_to_the_shard_serving_its_inode() {
     assert_eq!(fs.read_dir(150).await.unwrap()[0].name, "g.bin");
     assert_eq!(fs.resolve_path("/").await.unwrap(), ROOT_INODE_ID);
     assert_eq!(
-        low.calls()[3..],
-        [format!("get_attr {f}"), format!("get_attr {ROOT_INODE_ID}")]
+        low.calls()[2..],
+        [format!("get_attr {f}"), "stat_path /".to_owned()]
     );
     assert_eq!(
         high.calls()[1..],
@@ -1293,7 +1287,7 @@ async fn the_topology_is_reloaded_on_demand_and_slow_calls_time_out() {
         store
             .calls()
             .iter()
-            .filter(|call| call.starts_with("lookup"))
+            .filter(|call| call == &"stat_path /ds/f.bin")
             .count(),
         2
     );

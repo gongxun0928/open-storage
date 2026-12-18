@@ -3,7 +3,7 @@
 
 use std::fmt;
 
-use open_common::{Error, FileVersion, InodeId, JobId, MountId, MountRev, ROOT_INODE_ID, Result};
+use open_common::{Error, FileVersion, InodeId, JobId, MountId, MountRev, Result};
 
 use crate::pb::{master::v1 as master, metastore::v1 as metastore};
 
@@ -50,25 +50,6 @@ pub struct InodeAttr {
 }
 
 impl InodeAttr {
-    /// The root directory every path hangs off. The MetaStore is only asked
-    /// about it for `/` itself.
-    pub(crate) fn root() -> Self {
-        Self {
-            inode_id: ROOT_INODE_ID,
-            parent_id: 0,
-            name: String::new(),
-            kind: InodeKind::Directory,
-            mtime_ms: None,
-            mount_id: 0,
-            mount_rev: 0,
-            ufs_rel_path: String::new(),
-            file_version: 0,
-            etag: String::new(),
-            size: 0,
-            block_size: 0,
-        }
-    }
-
     pub(crate) fn from_wire(attr: metastore::InodeAttr) -> Result<Self> {
         let kind = InodeKind::from_wire(attr.kind)?;
         if kind == InodeKind::File && attr.block_size == 0 {

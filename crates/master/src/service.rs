@@ -144,7 +144,7 @@ impl mount_service_server::MountService for Service {
         };
         c.validate()
             .map_err(|e| Status::invalid_argument(e.to_string()))?;
-        let Reply::Mount(m) = self.write(Command::CreateChecked(r.name, c)).await? else {
+        let Reply::Mount(m) = self.write(Command::Create(r.name, c)).await? else {
             unreachable!()
         };
         tokio::time::sleep(open_proto::rpc::MOUNT_LEASE).await;
@@ -217,7 +217,7 @@ impl cluster_service_server::ClusterService for Service {
             status: vec![],
         };
         let Reply::Id(id) = self
-            .write(Command::RegisterChecked(
+            .write(Command::Register(
                 key,
                 w,
                 self.cfg.slot_count,
@@ -267,11 +267,7 @@ impl cluster_service_server::ClusterService for Service {
                 .iter()
                 .map(|(&id, w)| WorkerMember {
                     worker_id: id,
-                    worker_key: keys
-                        .get(&id)
-                        .copied()
-                        .cloned()
-                        .unwrap_or_else(|| crate::state::address_key(&w.data)),
+                    worker_key: keys[&id].clone(),
                     data_addr: w.data.clone(),
                     online: !s.placement.offline.contains(&id),
                     disk_count: w.disks.len() as u64,

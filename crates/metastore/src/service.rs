@@ -261,7 +261,7 @@ impl Service {
         &self.locks[h.finish() as usize % self.locks.len()]
     }
     /// Once a path leaves the root shard, use the authoritative topology to
-    /// route each remaining Lookup by its parent, just as legacy clients do.
+    /// route each remaining Lookup by its parent.
     async fn walk_shards<'a>(
         &self,
         mut parent: InodeAttr,

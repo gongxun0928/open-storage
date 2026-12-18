@@ -17,7 +17,7 @@ impl Service {
         job: JobRecord,
         key: Option<String>,
     ) -> Result<StoredJob, Status> {
-        let Reply::Job(saved) = self.write(Command::CreateCheckedJob(job, key)).await? else {
+        let Reply::Job(saved) = self.write(Command::CreateJob(job, key)).await? else {
             unreachable!()
         };
         self.job_wake.notify_one();

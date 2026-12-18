@@ -102,12 +102,11 @@ message DiskStatus {
 }
 
 message RegisterWorkerRequest {
-  // Legacy registration hint. Current masters identify workers by key.
-  uint64 worker_id = 1;
+  // A stable key identifies a worker across restarts. Empty uses the data address.
+  string worker_key = 1;
   string control_addr = 2;
   string data_addr = 3;
   repeated DiskInfo disks = 4;
-  string worker_key = 5;
 }
 
 message RegisterWorkerResponse {

@@ -137,6 +137,8 @@ async fn admission_and_management() {
     .await;
     assert_eq!(saved["job_id"], "1");
     assert_eq!(saved["state"], "CANCELLED");
+    assert_eq!(saved["path"], "/ds/train");
+    assert_eq!(saved["stats"], json!({"completed_bytes":0}));
     h.shutdown().await.unwrap();
 
     cfg.http_mounts = vec!["other".into()];
@@ -164,28 +166,4 @@ async fn external_listener_requires_a_token() {
         start(cfg).await,
         Err(open_common::Error::InvalidArgument(_))
     ));
-}
-
-#[test]
-fn old_snapshot_preserves_jobs_without_inventing_bytes() {
-    use crate::state::Placement;
-    use std::collections::{BTreeMap, BTreeSet};
-    let mut record =
-        open_job::JobRecord::pending(open_job::JobKind::Load, 1, "train".into(), true, 1, 0);
-    record.job_id = 7;
-    record.state = open_job::JobState::Succeeded;
-    let legacy = (
-        3u8,
-        None::<open_common::SlotTable>,
-        BTreeMap::from([(7u64, record.clone())]),
-        BTreeMap::<String, u64>::new(),
-        BTreeSet::<u64>::new(),
-    );
-    let mut bytes = bincode::serialize(&legacy).unwrap();
-    for _ in 0..2 {
-        let placement: Placement = bincode::deserialize(&bytes).unwrap();
-        assert_eq!(placement.jobs[&7].record, record);
-        assert_eq!(placement.jobs[&7].completed_bytes, None);
-        bytes = bincode::serialize(&placement).unwrap();
-    }
 }

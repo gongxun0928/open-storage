@@ -323,7 +323,7 @@ async fn snapshot_followed_by_wal_recovery() {
         .unwrap();
     let cmd = |id| {
         bincode::serialize(&state::Command::Register(
-            id,
+            format!("worker-{id}"),
             state::Worker {
                 control: String::new(),
                 data: String::new(),
@@ -381,7 +381,7 @@ async fn three_tcp_voters_replicate_membership_changes() {
                 .find(|(n, _, _)| n.metrics().borrow_watched().state.is_leader())
             {
                 let cmd = state::Command::Register(
-                    9,
+                    "worker-a".into(),
                     state::Worker {
                         data: "data".into(),
                         control: "control".into(),
@@ -402,10 +402,11 @@ async fn three_tcp_voters_replicate_membership_changes() {
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
-        while !nodes
-            .iter()
-            .all(|(_, _, sm)| sm.inspect(|_, s| s.workers.contains_key(&9)))
-        {
+        while !nodes.iter().all(|(_, _, sm)| {
+            sm.inspect(|_, s| {
+                s.placement.keys.get("worker-a") == Some(&1) && s.workers.contains_key(&1)
+            })
+        }) {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
     })
@@ -537,20 +538,6 @@ async fn job_rpc_and_wal_recovery() {
     h.shutdown().await.unwrap();
 }
 
-#[test]
-fn reads_m1_snapshot_placement() {
-    for slots in [
-        None,
-        Some(open_common::SlotTable::build(8, &[1, 2], 2).unwrap()),
-    ] {
-        let bytes = bincode::serialize(&(7u32, 2u64, 0u64, 0u64, &slots, 3u64, 5u64)).unwrap();
-        let app: state::MasterApp = bincode::deserialize(&bytes).unwrap();
-        assert_eq!(app.placement.slots, slots);
-        assert!(app.placement.jobs.is_empty());
-        assert_eq!((app.slot_version, app.mount_rev), (3, 5));
-    }
-}
-
 // The second listing page stays unavailable until the elected leader is shut down.
 #[derive(Clone, Default)]
 struct JobPeers {
@@ -572,7 +559,7 @@ impl meta::meta_service_server::MetaService for JobPeers {
         &self,
         _: Request<meta::StatPathRequest>,
     ) -> std::result::Result<Response<meta::InodeAttr>, Status> {
-        Err(Status::unimplemented("legacy peer"))
+        Err(Status::unimplemented("unused by this job test"))
     }
 
     async fn lookup(&self, r: Request<meta::LookupRequest>) -> TestRpc<meta::InodeAttr> {
@@ -873,32 +860,38 @@ async fn elected_successor_finishes_checkpointed_job() {
 
 #[test]
 fn restored_placement_indexes_only_active_jobs() {
-    let mut placement = state::Placement::default();
+    let mut app = state::MasterApp::default();
+    app.placement.slots = Some(open_common::SlotTable::build(8, &[1, 2], 2).unwrap());
     for (id, state) in [
         (1, open_job::JobState::Running),
         (2, open_job::JobState::Cancelled),
         (3, open_job::JobState::Pending),
         (4, open_job::JobState::Succeeded),
     ] {
-        placement.jobs.insert(
+        app.placement.jobs.insert(
             id,
-            state::StoredJob::legacy(open_job::JobRecord {
-                job_id: id,
-                kind: open_job::JobKind::Import,
-                mount_id: 1,
-                target_path: "/ds".into(),
-                recursive: true,
-                replicas: 0,
-                bandwidth_limit: 0,
-                state,
-                list_cursor: vec![],
-                progress: Default::default(),
-                error: String::new(),
-            }),
+            state::StoredJob::new(
+                open_job::JobRecord {
+                    job_id: id,
+                    kind: open_job::JobKind::Import,
+                    mount_id: 1,
+                    target_path: "/ds".into(),
+                    recursive: true,
+                    replicas: 0,
+                    bandwidth_limit: 0,
+                    state,
+                    list_cursor: vec![],
+                    progress: Default::default(),
+                    error: String::new(),
+                },
+                "ds".into(),
+                None,
+            ),
         );
     }
-    let snapshot = bincode::serialize(&placement).unwrap();
-    let restored: state::Placement = bincode::deserialize(&snapshot).unwrap();
-    assert_eq!(restored.active_ids, [1, 3].into());
+    let snapshot = bincode::serialize(&app).unwrap();
+    let restored: state::MasterApp = bincode::deserialize(&snapshot).unwrap();
+    assert_eq!(restored.placement.slots, app.placement.slots);
+    assert_eq!(restored.placement.active_ids, [1, 3].into());
     assert_eq!(bincode::serialize(&restored).unwrap(), snapshot);
 }

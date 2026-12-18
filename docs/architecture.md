@@ -32,7 +32,7 @@ pub struct BlockKey {
 - HRW 选盘沿用 20 字节的大端逻辑地址。
   `inode_id.to_be_bytes()[0..8] || file_version.to_be_bytes()[0..8] || block_idx.to_be_bytes()[0..4]`
 
-元数据回退后，两个不同的对象版本可能共用同一个逻辑地址。[Worker 缓存键](../crates/fetch/src/identity.rs)在逻辑地址后追加 32 字节内容标识。磁盘布局 2 的键共 52 字节，内存缓存、落盘、并发回源合并、预读、复制与 Free 均使用完整键。
+元数据回退后，两个不同的对象版本可能共用同一个逻辑地址。[Worker 缓存键](../crates/fetch/src/identity.rs)在逻辑地址后追加 32 字节内容标识。磁盘布局 v1 的键共 52 字节，内存缓存、落盘、并发回源合并、预读、复制与 Free 均使用完整键。
 
 - Worker 根据挂载表中的挂载 ID、endpoint、region、bucket 和 prefix 计算来源摘要。凭据不参与摘要，挂载修订号在读前单独验证。
 - 内容标识以 SHA-256 覆盖来源摘要、相对对象路径、ETag、文件长度和块大小。两层摘要各有域标记，整数使用大端编码，字符串带 8 字节长度。该标识依赖 UFS 的 ETag 语义，不对文件正文做哈希。
@@ -100,7 +100,7 @@ pub struct BlockKey {
  0      2      3      4      5            13           17           20
 +------+------+------+------+------------+------------+------------+
 |Magic | Ver  | Type |Flags | RequestId  | PayloadLen |  Reserved  |
-|0x4F53| 0x02 |  u8  |  u8  |    u64     |    u32     |  3 bytes   |
+|0x4F53| 0x01 |  u8  |  u8  |    u64     |    u32     |  3 bytes   |
 +------+------+------+------+------------+------------+------------+
 |                       Payload (PayloadLen bytes)                 |
 +------------------------------------------------------------------+
@@ -111,7 +111,7 @@ pub struct BlockKey {
   - `FLAG_LOCAL_ONLY = 0x01`：Peer 跨节点回源强制携带；服务端**仅查本地已提交块**，若未命中或同 key 有在途回源 flight，必须立即返回 `Status::Miss`（彻底杜绝 A↔B 互等死锁）。
   - `FLAG_CRC32 = 0x02`：帧尾附带 4 字节 IEEE CRC32（覆盖帧头 + Payload）。
 - **FrameType**：
-  - `1 = ReadBlockReq` 使用 `prost` 编码，携带与后台任务共用的 [BlockMeta](../crates/proto/proto/worker.proto)，以及块内偏移、请求长度、超时和 `expected_content_id`。SDK 将该标识留空。Peer 发送自己计算的标识，接收端独立计算并核对，不一致时返回 Miss。成功响应必须与请求等长。超时由请求时限与 Worker 上限共同决定。SDK 和 Peer 的串行读设置 `FLAG_CANCEL_ON_EOF`，写端关闭即取消当前请求。允许流水线或半关闭写端后等待响应的客户端须清除此标志，Worker 按请求顺序响应。
+  - `1 = ReadBlockReq` 使用 `prost` 编码，携带与后台任务共用的 [BlockMeta](../crates/proto/proto/worker.proto)，以及块内偏移、请求长度、超时和 `expected_content_id`。SDK 将该标识留空。Peer 发送自己计算的标识，接收端独立计算并核对，不一致时返回 Miss。成功响应必须与请求等长。超时由请求时限与 Worker 上限共同决定。每条连接一次只处理一个请求。SDK 和 Peer 等待读取完成后再发送下一个请求。写端关闭即取消在途读取。
   - `2 = ReadBlockRespHeader`：包含 `status: FrameStatus`、`expected_len: u32`。
   - `3 = DataChunk`：原始字节块（零拷贝 `Bytes`，单帧 Payload 上限 `4 MiB`）。
   - `4 = ReadBlockEnd`：明确终止帧，包含 `final_status: FrameStatus` 与 `total_bytes_sent: u32`。**接收方只有收到 `ReadBlockEnd(Ok)` 且字节数等于 `expected_len` 才视为成功完成**，防止 TCP 连接提前断开被误判为成功 EOF。
@@ -122,14 +122,16 @@ pub struct BlockKey {
 
 ## 5. 控制面 gRPC 契约（`crates/proto/proto/`）
 
-M0 冻结 3 份 `.proto` 文件（package 分别为 `open.master.v1`、`open.metastore.v1`、`open.worker.v1`）：
+控制面使用 `open.master.v1`、`open.metastore.v1` 和 `open.worker.v1` 三个包。
+
 1. **`master.proto`**：
    - `MountService`：`CreateMount` / `DeleteMount` / `ListMounts` / `UpdateMountCredentials`。公开返回值省略凭据。MetaStore 通过认证后的 `SyncMounts` 获取完整配置，Worker 通过认证后的注册和心跳同步。
    - `ClusterService`：`RegisterWorker` / `Heartbeat`（返回 `SlotTable` 增量/全量、`Mount` 表修订、`MetaRoute`）/ `GetTopology`
    - `JobService`：`SubmitJob(kind: Load|Free|Replicate|Import, mount_id, target_path, recursive, replicas, bandwidth_limit)` / `GetJobStatus` / `CancelJob`
    - `Import` 任务支持绝对路径。Master 在提交时将挂载名解析为固定 ID，按页调用 MetaStore 的内部 `ImportPage`，把游标和计数一起保存到任务检查点。该任务无需 Worker。
 2. **`metastore.proto`**：
-   - `MetaService`：`Lookup` / `GetAttr` / `ReadDir` / `Import` / `ImportPage` / `Refresh(inode_id, expected_version)`
+   - `MetaService`：`StatPath` / `Lookup` / `GetAttr` / `ReadDir` / `Import` / `ImportPage` / `Refresh(inode_id, expected_version)`
+   - SDK 用一次 `StatPath` 查询完整路径。路径离开根分片后，由服务端按父目录所在分片转发 `Lookup`。
    - `ReadDir` 只返回已列举范围内的直接子项。惰性列举与主动导入共享批量写入逻辑，只有主动遍历完成的目录才持久化完成标记。
 3. **`worker.proto`**：
    - `WorkerControlService`：`SubmitTask(job_id, task_id, kind: Load|Free|Replicate, blocks, source_peer_hint)` / `CancelJob(job_id)` / `GetWorkerStats`
@@ -154,6 +156,7 @@ M0 冻结 3 份 `.proto` 文件（package 分别为 `open.master.v1`、`open.met
 
 - `open-master` 与 `open-metastore` 共用基于 OpenRaft 0.10.2 的 [TCP 传输和节点启动](../crates/consensus/src/raft.rs)。写请求在状态机成功应用该条命令后才得到回复。MetaStore 将树变更与已应用位置放在同一批中同步提交。
 - 单投票节点的 StatPath 可以[在调用方取得读位置](read-barrier.md)。多投票节点继续向多数派确认读位置。
+- [v1 编码](../crates/consensus/src/disk.rs)使用三字节类型标识和一个二进制版本字节。WAL 记录的 payload 以 `OSW` 和 `0x01` 开头，Master 快照以 `OSS` 和 `0x01` 开头。恢复时先检查标识，再解码一份完整记录。格式不符时停止恢复。
 - **分段 WAL**：
   - 每条记录格式：`len(u32) || crc32(u32) || payload(bytes)`；
   - 刷盘执行 `fdatasync`；重启恢复时按序扫描，尾部遇到不完整或 CRC 失败的截断记录安全丢弃并截断至最后一条合法记录。

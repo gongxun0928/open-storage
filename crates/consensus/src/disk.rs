@@ -1,8 +1,36 @@
+use bincode::Options;
+use serde::{Serialize, de::DeserializeOwned};
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
     path::{Path, PathBuf},
 };
+
+// The last byte is the binary format version. Validate the tag before
+// interpreting any enum discriminants, including in the final WAL record.
+pub(crate) struct Format(&'static [u8; 4]);
+pub(crate) const WAL: Format = Format(b"OSW\x01");
+pub(crate) const SNAPSHOT: Format = Format(b"OSS\x01");
+
+impl Format {
+    pub fn encode(&self, value: &impl Serialize) -> io::Result<Vec<u8>> {
+        bincode::serialize(&(self.0, value)).map_err(io::Error::other)
+    }
+
+    pub fn decode<T: DeserializeOwned>(&self, bytes: &[u8]) -> io::Result<T> {
+        let payload = bytes.strip_prefix(self.0).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unexpected Raft format, expected {:?}", self.0),
+            )
+        })?;
+        bincode::options()
+            .with_fixint_encoding()
+            .reject_trailing_bytes()
+            .deserialize(payload)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CrashPoint {

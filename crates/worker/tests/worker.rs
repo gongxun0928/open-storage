@@ -802,7 +802,7 @@ async fn run_tasks() {
 }
 
 #[tokio::test]
-async fn closed_connections_release_foreground_slots_and_half_close_preserves_response() {
+async fn disconnect_releases_slots_without_cancelling_other_readers() {
     use tokio::io::AsyncWriteExt;
     let master = Master::default();
     *master.0.lock() = ClusterView {
@@ -846,11 +846,11 @@ async fn closed_connections_release_foreground_slots_and_half_close_preserves_re
     .await
     .unwrap();
     let addr = worker.data_addr();
-    let start = |req, flags| async move {
+    let start = |req| async move {
         let mut stream = TcpStream::connect(addr).await.unwrap();
         Frame {
             request_id: 1,
-            flags,
+            flags: 0,
             payload: Payload::ReadBlockReq(req),
         }
         .write_to(&mut stream)
@@ -887,16 +887,13 @@ async fn closed_connections_release_foreground_slots_and_half_close_preserves_re
     let mut clients = vec![];
     for inode_id in 1..=64 {
         clients.push(
-            start(
-                ReadBlockReq {
-                    block: BlockMeta {
-                        inode_id,
-                        ..slow.block.clone()
-                    },
-                    ..slow.clone()
+            start(ReadBlockReq {
+                block: BlockMeta {
+                    inode_id,
+                    ..slow.block.clone()
                 },
-                FLAG_CANCEL_ON_EOF,
-            )
+                ..slow.clone()
+            })
             .await,
         );
     }
@@ -912,23 +909,20 @@ async fn closed_connections_release_foreground_slots_and_half_close_preserves_re
         },
         ..slow.clone()
     };
-    let mut stream = start(healthy, FLAG_CANCEL_ON_EOF).await;
+    let mut stream = start(healthy).await;
     assert_eq!(
         read_block(&mut stream, 1, 4).await.unwrap().unwrap(),
         "good"
     );
 
-    let mut timed = start(
-        ReadBlockReq {
-            block: BlockMeta {
-                inode_id: 66,
-                ..slow.block.clone()
-            },
-            timeout_ms: 100,
-            ..slow.clone()
+    let mut timed = start(ReadBlockReq {
+        block: BlockMeta {
+            inode_id: 66,
+            ..slow.block.clone()
         },
-        0,
-    )
+        timeout_ms: 100,
+        ..slow.clone()
+    })
     .await;
     wait_active(1).await;
     assert_eq!(
@@ -937,40 +931,31 @@ async fn closed_connections_release_foreground_slots_and_half_close_preserves_re
     );
     wait_active(0).await;
 
-    // Legacy clients may pipeline and half-close while the first read is suspended.
-    let mut half = start(
-        ReadBlockReq {
-            block: BlockMeta {
-                inode_id: 67,
-                ..slow.block.clone()
-            },
-            ..slow.clone()
-        },
-        0,
-    )
-    .await;
-    Frame {
-        request_id: 2,
-        flags: 0,
-        payload: Payload::Ping,
-    }
-    .write_to(&mut half)
-    .await
-    .unwrap();
+    // Half-closing a connection cancels its pending read, too.
+    let mut half = start(slow.clone()).await;
+    wait_active(1).await;
     half.shutdown().await.unwrap();
+    wait_active(0).await;
+
+    // A timeout on a second connection must leave the first reader alive.
+    let mut first = start(ReadBlockReq {
+        block: BlockMeta {
+            inode_id: 67,
+            ..slow.block.clone()
+        },
+        ..slow.clone()
+    })
+    .await;
     wait_active(1).await;
     let calls = store.gets.load(Ordering::SeqCst);
-    let mut second = start(
-        ReadBlockReq {
-            block: BlockMeta {
-                inode_id: 67,
-                ..slow.block.clone()
-            },
-            timeout_ms: 100,
-            ..slow
+    let mut second = start(ReadBlockReq {
+        block: BlockMeta {
+            inode_id: 67,
+            ..slow.block.clone()
         },
-        FLAG_CANCEL_ON_EOF,
-    )
+        timeout_ms: 100,
+        ..slow
+    })
     .await;
     assert_eq!(
         read_block(&mut second, 1, 4).await.unwrap(),
@@ -979,11 +964,7 @@ async fn closed_connections_release_foreground_slots_and_half_close_preserves_re
     assert_eq!(store.active.load(Ordering::SeqCst), 1);
     assert_eq!(store.gets.load(Ordering::SeqCst), calls);
     store.gate.add_permits(1);
-    assert_eq!(read_block(&mut half, 1, 4).await.unwrap().unwrap(), "slow");
-    assert_eq!(
-        Frame::read_from(&mut half).await.unwrap().payload,
-        Payload::Pong
-    );
+    assert_eq!(read_block(&mut first, 1, 4).await.unwrap().unwrap(), "slow");
     worker.shutdown().await.unwrap();
     server.abort();
 }
