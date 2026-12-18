@@ -27,7 +27,7 @@ fn asked(worker: &MockWorker) -> Vec<(u64, u32)> {
     worker
         .requests()
         .iter()
-        .map(|request| (request.file_version, request.block_idx))
+        .map(|request| (request.block.file_version, request.block.block_idx))
         .collect()
 }
 
@@ -36,7 +36,13 @@ fn asked(worker: &MockWorker) -> Vec<(u64, u32)> {
 fn since(worker: &MockWorker, seen: usize) -> Vec<(u32, u32, u32)> {
     worker.requests()[seen..]
         .iter()
-        .map(|request| (request.block_idx, request.offset_in_block, request.length))
+        .map(|request| {
+            (
+                request.block.block_idx,
+                request.offset_in_block,
+                request.length,
+            )
+        })
         .collect()
 }
 

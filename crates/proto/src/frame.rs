@@ -1,9 +1,11 @@
-//! Version 1 data-plane frames. A TCP EOF never terminates a successful read.
+//! Version 2 data-plane frames. A TCP EOF never terminates a successful read.
+use crate::rpc::pb::worker::v1::BlockMeta;
 use bytes::{Bytes, BytesMut};
 use prost::Message;
 use std::io::{self, ErrorKind};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
+const VERSION: u8 = 2;
 pub const FLAG_LOCAL_ONLY: u8 = 1;
 pub const FLAG_CRC32: u8 = 2;
 /// Sequential request: closing the write side cancels this read. Clients using
@@ -37,29 +39,19 @@ pub enum FrameType {
 
 #[derive(Clone, PartialEq, Eq, Message)]
 pub struct ReadBlockReq {
-    #[prost(uint32, tag = "1")]
-    pub mount_id: u32,
-    #[prost(uint64, tag = "2")]
-    pub mount_rev: u64,
-    #[prost(uint64, tag = "3")]
-    pub inode_id: u64,
-    #[prost(uint64, tag = "4")]
-    pub file_version: u64,
-    #[prost(uint32, tag = "5")]
-    pub block_idx: u32,
-    #[prost(uint32, tag = "6")]
-    pub block_size: u32,
-    #[prost(uint32, tag = "7")]
+    #[prost(message, required, tag = "1")]
+    pub block: BlockMeta,
+    #[prost(uint32, tag = "2")]
     pub offset_in_block: u32,
-    #[prost(uint32, tag = "8")]
+    #[prost(uint32, tag = "3")]
     pub length: u32,
-    #[prost(string, tag = "9")]
-    pub ufs_rel_path: String,
-    #[prost(string, tag = "10")]
-    pub etag: String,
     /// Relative deadline from receipt. Zero uses the worker limit.
-    #[prost(uint64, tag = "11")]
+    #[prost(uint64, tag = "4")]
     pub timeout_ms: u64,
+    /// Peers must agree on the backing store even if their mount IDs were reused.
+    /// This is checked against the receiving worker's own key, never used as the key.
+    #[prost(bytes = "bytes", tag = "5")]
+    pub expected_content_id: Bytes,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Payload {
@@ -130,7 +122,7 @@ impl Frame {
             return Err(invalid("oversize frame"));
         }
         let mut h = [0; HEADER_LEN];
-        h[..5].copy_from_slice(&[0x4f, 0x53, 1, kind as u8, self.flags]);
+        h[..5].copy_from_slice(&[0x4f, 0x53, VERSION, kind as u8, self.flags]);
         h[5..13].copy_from_slice(&self.request_id.to_be_bytes());
         h[13..17].copy_from_slice(&(body.len() as u32).to_be_bytes());
         out.write_all(&h).await?;
@@ -144,7 +136,7 @@ impl Frame {
     pub async fn read_from(input: &mut (impl AsyncRead + Unpin)) -> io::Result<Self> {
         let mut h = [0; HEADER_LEN];
         input.read_exact(&mut h).await?;
-        if h[..3] != [0x4f, 0x53, 1] {
+        if h[..3] != [0x4f, 0x53, VERSION] {
             return Err(invalid("bad magic or version"));
         }
         let kind =
@@ -222,8 +214,8 @@ pub async fn read_block(
     if status != FrameStatus::Ok {
         return Ok(Err(status));
     }
-    if expected_len > requested_len {
-        return Err(invalid("response exceeds requested range"));
+    if expected_len != requested_len {
+        return Err(invalid("response length differs from pinned range"));
     }
     let mut single: Option<Bytes> = None;
     let mut multi: Option<Vec<u8>> = None;
@@ -273,11 +265,25 @@ pub async fn read_block(
 mod tests {
     use super::*;
     #[tokio::test]
+    async fn reject_unpinned_v1_frames() {
+        let mut wire = [0; HEADER_LEN];
+        wire[..4].copy_from_slice(&[0x4f, 0x53, 1, FrameType::Ping as u8]);
+        assert_eq!(
+            Frame::read_from(&mut &wire[..]).await.unwrap_err().kind(),
+            ErrorKind::InvalidData
+        );
+    }
+    #[tokio::test]
     async fn wire_roundtrip() {
         for (i, payload) in [
             Payload::ReadBlockReq(ReadBlockReq {
-                mount_id: 7,
-                etag: "abc".into(),
+                block: BlockMeta {
+                    mount_id: 7,
+                    etag: "abc".into(),
+                    file_size: 1234,
+                    ..Default::default()
+                },
+                expected_content_id: Bytes::from_static(&[1; 32]),
                 ..Default::default()
             }),
             Payload::DataChunk(Bytes::from_static(b"hello")),
@@ -302,7 +308,7 @@ mod tests {
             };
             let mut wire = vec![];
             frame.write_to(&mut wire).await.unwrap();
-            assert_eq!(&wire[..5], &[0x4f, 0x53, 1, [1, 3, 2, 4, 5, 6][i], 3]);
+            assert_eq!(&wire[..5], &[0x4f, 0x53, 2, [1, 3, 2, 4, 5, 6][i], 3]);
             assert_eq!(Frame::read_from(&mut &wire[..]).await.unwrap(), frame);
             wire[5] ^= 1;
             assert_eq!(
@@ -344,6 +350,15 @@ mod tests {
                 .write_to(&mut wire)
                 .await
                 .unwrap();
+            }
+            for requested in [1, 3] {
+                assert_eq!(
+                    read_block(&mut &wire[..], 7, requested)
+                        .await
+                        .unwrap_err()
+                        .kind(),
+                    ErrorKind::InvalidData
+                );
             }
             let result = read_block(&mut &wire[..], 7, 2).await;
             if status != FrameStatus::Ok {

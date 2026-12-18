@@ -24,23 +24,13 @@ impl UfsSource {
 }
 #[async_trait]
 impl FetchSource for UfsSource {
-    async fn file_size(&self, meta: &FetchBlockMeta) -> Result<u64> {
-        let obj = self.0.stat(&meta.ufs_rel_path).await?;
-        if obj.etag != meta.etag {
-            return Err(Error::StaleVersion(meta.ufs_rel_path.clone()));
-        }
-        Ok(obj.size)
-    }
-
     async fn fetch(&self, meta: &FetchBlockMeta) -> Result<Bytes> {
-        let len = meta.expected_block_len()?;
-        if meta.etag.is_empty() {
-            return Err(Error::InvalidArgument("missing If-Match ETag".into()));
-        }
-        let offset = u64::from(meta.block_size) * u64::from(meta.key.block_idx);
+        let len = meta.logical_len();
+        let block = meta.block();
+        let offset = u64::from(block.block_size) * u64::from(block.block_idx);
         let data = self
             .0
-            .range_read(&meta.ufs_rel_path, offset, len.into(), &meta.etag)
+            .range_read(&block.ufs_rel_path, offset, len.into(), &block.etag)
             .await?;
         check_len(data, len)
     }
@@ -64,9 +54,9 @@ struct FilledBlock {
 
 const READAHEAD_CAPACITY: u32 = 8;
 
-type Flights = Mutex<HashMap<BlockKey, Weak<Flight>>>;
+type Flights = Mutex<HashMap<CacheKey, Weak<Flight>>>;
 struct Flight {
-    key: BlockKey,
+    key: CacheKey,
     promote: tokio::sync::watch::Sender<bool>,
     flights: Arc<Flights>,
     read: Shared<BoxFuture<'static, std::result::Result<FilledBlock, Arc<Error>>>>,
@@ -219,20 +209,19 @@ impl P0FetchEngine {
             let _slot = slot;
             let mut stop = engine.stop_readahead.subscribe();
             let prefetch = async {
-                if engine.local.contains(&meta.key).await {
+                if engine.local.contains(&meta.key()).await {
                     engine
                         .stats
                         .index_hint_skipped
                         .fetch_add(1, Ordering::Relaxed);
                     return;
                 }
-                let unknown_size = meta.file_size == 0;
                 let request = FetchRequest {
                     meta,
                     policy,
                     priority: FetchPriority::Readahead,
                 };
-                let _ = engine.read(request, unknown_size).await;
+                let _ = engine.fetch(request).await;
             };
             tokio::select! {
                 biased;
@@ -276,29 +265,25 @@ impl P0FetchEngine {
             tokio::time::sleep(wait).await;
         }
     }
-    /// The wire protocol omits file size. Resolve it once, only on a shared miss.
-    pub async fn fetch_without_file_size(&self, req: FetchRequest) -> Result<Bytes> {
-        self.read(req, true).await
-    }
-
-    async fn read(&self, req: FetchRequest, resolve_size: bool) -> Result<Bytes> {
+    /// Local-only reads never wait for a fill or start one themselves.
+    pub async fn fetch(&self, req: FetchRequest) -> Result<Bytes> {
         if req.policy == FetchPolicy::LocalOnly
             && self
                 .flights
                 .lock()
-                .get(&req.meta.key)
+                .get(&req.meta.key())
                 .is_some_and(|flight| flight.strong_count() > 0)
         {
             return Err(Error::NotFound("block fetch in progress".into()));
         }
-        if let Some(data) = self.local.get(&req.meta.key).await? {
+        if let Some(data) = self.local.get(&req.meta.key()).await? {
             self.stats.verified_hit.fetch_add(1, Ordering::Relaxed);
-            return Ok(data);
+            return check_len(data, req.meta.logical_len());
         }
         if req.policy == FetchPolicy::LocalOnly {
             return Err(Error::NotFound("uncached block".into()));
         }
-        let key = req.meta.key;
+        let key = req.meta.key();
         let priority = req.priority;
         let flight = {
             let mut flights = self.flights.lock();
@@ -313,12 +298,7 @@ impl P0FetchEngine {
             } else {
                 let engine = self.clone();
                 let (promote, priority) = tokio::sync::watch::channel(false);
-                let read = async move {
-                    engine
-                        .fill(req, resolve_size, priority)
-                        .await
-                        .map_err(Arc::new)
-                };
+                let read = async move { engine.fill(req, priority).await.map_err(Arc::new) };
                 let flight = Arc::new(Flight {
                     key,
                     promote,
@@ -343,14 +323,13 @@ impl P0FetchEngine {
     async fn fill(
         &self,
         req: FetchRequest,
-        resolve_size: bool,
         mut promotion: tokio::sync::watch::Receiver<bool>,
     ) -> Result<FilledBlock> {
-        let mut meta = req.meta;
-        if let Some(data) = self.local.get(&meta.key).await? {
+        let meta = req.meta;
+        if let Some(data) = self.local.get(&meta.key()).await? {
             self.stats.verified_hit.fetch_add(1, Ordering::Relaxed);
             return Ok(FilledBlock {
-                bytes: data,
+                bytes: check_len(data, meta.logical_len())?,
                 write_error: None,
             });
         }
@@ -372,14 +351,7 @@ impl P0FetchEngine {
         } else {
             None
         };
-        if resolve_size && peer.is_none() {
-            meta.file_size = self.source.file_size(&meta).await?;
-        }
-        let len = if resolve_size && peer.is_some() {
-            meta.block_size
-        } else {
-            meta.expected_block_len()?
-        };
+        let len = meta.logical_len();
         if len as usize > self.limit {
             return Err(Error::InvalidArgument(
                 "block exceeds in-flight byte budget".into(),
@@ -420,12 +392,7 @@ impl P0FetchEngine {
             self.stats.peer_fetch_latency.observe(started.elapsed());
             match peer_res {
                 Ok(Some(bytes)) => {
-                    let checked = if resolve_size && !bytes.is_empty() && bytes.len() <= len as usize
-                    {
-                        bytes
-                    } else {
-                        check_len(bytes, len)?
-                    };
+                    let checked = check_len(bytes, len)?;
                     self.stats.peer_hit.fetch_add(1, Ordering::Relaxed);
                     self.stats.peer_bytes_by_priority[p_idx]
                         .fetch_add(checked.len() as u64, Ordering::Relaxed);
@@ -438,10 +405,6 @@ impl P0FetchEngine {
         let data = match hit {
             Some(bytes) => bytes,
             None => {
-                if resolve_size && peer.is_some() {
-                    meta.file_size = self.source.file_size(&meta).await?;
-                }
-                let len = meta.expected_block_len()?;
                 self.stats.ufs_fetch.fetch_add(1, Ordering::Relaxed);
                 let started = Instant::now();
                 let ufs_res = self.source.fetch(&meta).await;
@@ -452,12 +415,12 @@ impl P0FetchEngine {
                 checked
             }
         };
-        let write_error = self.local.put(meta.key, data.clone()).await.err();
+        let write_error = self.local.put(meta.key(), data.clone()).await.err();
         if let Some(error) = &write_error {
             self.stats
                 .cache_write_failed
                 .fetch_add(1, Ordering::Relaxed);
-            tracing::warn!(%error,key=?meta.key,"cache write failed");
+            tracing::warn!(%error,key=?meta.key(),"cache write failed");
         } else {
             self.stats.fetched_written.fetch_add(1, Ordering::Relaxed);
         }
@@ -468,13 +431,6 @@ impl P0FetchEngine {
             }),
             write_error: write_error.map(Arc::new),
         })
-    }
-}
-
-#[async_trait]
-impl FetchEngine for P0FetchEngine {
-    async fn fetch(&self, req: FetchRequest) -> Result<Option<Bytes>> {
-        self.read(req, false).await.map(Some)
     }
 }
 
@@ -499,30 +455,31 @@ fn copy_error(e: &Error) -> Error {
 mod tests {
     use super::*;
     use futures::poll;
+    use open_proto::rpc::pb::worker::v1::BlockMeta;
     use std::sync::atomic::{AtomicBool, AtomicUsize};
 
     #[derive(Default)]
     struct Store {
-        blocks: Mutex<HashMap<BlockKey, Bytes>>,
+        blocks: Mutex<HashMap<CacheKey, Bytes>>,
         full: AtomicBool,
     }
     #[async_trait]
     impl LocalBlockStore for Store {
-        async fn get(&self, k: &BlockKey) -> Result<Option<Bytes>> {
+        async fn get(&self, k: &CacheKey) -> Result<Option<Bytes>> {
             Ok(self.blocks.lock().get(k).cloned())
         }
-        async fn put(&self, k: BlockKey, v: Bytes) -> Result<()> {
+        async fn put(&self, k: CacheKey, v: Bytes) -> Result<()> {
             if self.full.load(Ordering::Relaxed) {
                 return Err(std::io::Error::other("disk full").into());
             }
             self.blocks.lock().insert(k, v);
             Ok(())
         }
-        async fn remove(&self, k: &BlockKey) -> Result<()> {
+        async fn remove(&self, k: &CacheKey) -> Result<()> {
             self.blocks.lock().remove(k);
             Ok(())
         }
-        async fn contains(&self, k: &BlockKey) -> bool {
+        async fn contains(&self, k: &CacheKey) -> bool {
             self.blocks.lock().contains_key(k)
         }
     }
@@ -543,9 +500,13 @@ mod tests {
             self.calls.fetch_add(1, Ordering::Relaxed);
             self.active.fetch_add(1, Ordering::Relaxed);
             let _active = Active(&self.active);
+            if m.block().etag == "C" {
+                return Ok(Bytes::from_static(b"CCC"));
+            }
             self.gate.acquire().await.unwrap().forget();
-            match m.etag.as_str() {
-                "old" => Err(Error::StaleVersion(m.etag.clone())),
+            match m.block().etag.as_str() {
+                "B" => Ok(Bytes::from_static(b"BBB")),
+                "old" => Err(Error::StaleVersion(m.block().etag.clone())),
                 "short" => Ok(Bytes::from_static(b"x")),
                 _ => Ok(Bytes::from_static(b"xyz")),
             }
@@ -565,16 +526,25 @@ mod tests {
         )
     }
     fn request(id: u64) -> FetchRequest {
+        request_with_tag(id, "ok")
+    }
+    fn request_with_tag(id: u64, tag: &str) -> FetchRequest {
         FetchRequest {
-            meta: FetchBlockMeta {
-                key: BlockKey::new(id, 1, 0),
-                mount_id: 1,
-                mount_rev: 1,
-                block_size: 65536,
-                file_size: 3,
-                etag: "ok".into(),
-                ufs_rel_path: "x".into(),
-            },
+            meta: FetchBlockMeta::new(
+                BlockMeta {
+                    inode_id: id,
+                    file_version: 1,
+                    mount_id: 1,
+                    mount_rev: 1,
+                    block_size: 65536,
+                    file_size: 3,
+                    etag: tag.into(),
+                    ufs_rel_path: "x".into(),
+                    block_idx: 0,
+                },
+                SourceId::of(&Default::default()),
+            )
+            .unwrap(),
             priority: FetchPriority::Foreground,
             policy: FetchPolicy::UfsOnly,
         }
@@ -588,10 +558,10 @@ mod tests {
             let engine = engine.clone();
             let ready = ready.clone();
             waiters.push(tokio::spawn(async move {
-                let mut f = engine.fetch(request(1));
+                let mut f = Box::pin(engine.fetch(request(1)));
                 assert!(poll!(&mut f).is_pending());
                 ready.send(()).unwrap();
-                f.await.unwrap().unwrap()
+                f.await.unwrap()
             }));
             // Start the followers after the first reader is inside the source.
             if i == 0 {
@@ -612,10 +582,7 @@ mod tests {
         for task in waiters {
             assert_eq!(task.await.unwrap(), &b"xyz"[..]);
         }
-        assert_eq!(
-            engine.fetch(request(1)).await.unwrap().unwrap(),
-            &b"xyz"[..]
-        );
+        assert_eq!(engine.fetch(request(1)).await.unwrap(), &b"xyz"[..]);
         assert_eq!(src.calls.load(Ordering::Relaxed), 1);
         assert_eq!(engine.stats.singleflight_dedup.load(Ordering::Relaxed), 63);
         assert_eq!(
@@ -625,17 +592,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn restored_version_is_independent_of_old_flight_and_late_fill() {
+        let (_, store, src) = setup();
+        let engine = P0FetchEngine::new(store.clone(), src.clone(), 6);
+        let b = request_with_tag(1, "B");
+        let c = request_with_tag(1, "C");
+        let mut delayed = Box::pin(engine.fetch(b.clone()));
+        assert!(poll!(&mut delayed).is_pending());
+        let mut fresh = Box::pin(engine.fetch(c.clone()));
+        assert!(matches!(poll!(&mut fresh),std::task::Poll::Ready(Ok(bytes)) if bytes=="CCC"));
+        assert_eq!(engine.stats.singleflight_dedup.load(Ordering::Relaxed), 0);
+        src.gate.add_permits(1);
+        assert_eq!(delayed.await.unwrap(), "BBB");
+        assert_eq!(engine.fetch(c.clone()).await.unwrap(), "CCC");
+        assert_eq!(engine.fetch(b.clone()).await.unwrap(), "BBB");
+        assert_eq!(src.calls.load(Ordering::Relaxed), 2);
+        store.remove(&b.meta.key()).await.unwrap();
+        assert_eq!(engine.fetch(c).await.unwrap(), "CCC");
+        assert_eq!(src.calls.load(Ordering::Relaxed), 2);
+    }
+
+    #[tokio::test]
     async fn ufs_source_reads_conditional_tail() {
         let ufs = Arc::new(open_ufs::MockUfs::new());
-        let mut meta = request(1).meta;
+        let mut block = request(1).meta.block().clone();
         let mut data = vec![0; 65536];
         data.extend_from_slice(b"tail");
-        meta.key.block_idx = 1;
-        meta.file_size = data.len() as u64;
-        meta.etag = ufs.put(&meta.ufs_rel_path, data);
+        block.block_idx = 1;
+        block.file_size = data.len() as u64;
+        block.etag = ufs.put(&block.ufs_rel_path, data);
+        let meta = FetchBlockMeta::new(block, SourceId::of(&Default::default())).unwrap();
         let source = UfsSource::new(ufs.clone());
         assert_eq!(source.fetch(&meta).await.unwrap(), &b"tail"[..]);
-        ufs.put(&meta.ufs_rel_path, vec![1; 65540]);
+        ufs.put(&meta.block().ufs_rel_path, vec![1; 65540]);
         assert!(matches!(
             source.fetch(&meta).await,
             Err(Error::StaleVersion(_))
@@ -644,8 +633,8 @@ mod tests {
     #[tokio::test]
     async fn last_cancellation_releases_upstream_and_budget() {
         let (engine, store, src) = setup();
-        let mut a = engine.fetch(request(2));
-        let mut b = engine.fetch(request(2));
+        let mut a = Box::pin(engine.fetch(request(2)));
+        let mut b = Box::pin(engine.fetch(request(2)));
         assert!(poll!(&mut a).is_pending() && poll!(&mut b).is_pending());
         assert_eq!(src.active.load(Ordering::Relaxed), 1);
         drop(a);
@@ -660,22 +649,21 @@ mod tests {
         let (engine, store, src) = setup();
         store.full.store(true, Ordering::Relaxed);
         src.gate.add_permits(2);
-        let first = engine.fetch(request(1)).await.unwrap().unwrap();
-        let mut second = engine.fetch(request(2));
+        let first = engine.fetch(request(1)).await.unwrap();
+        let mut second = Box::pin(engine.fetch(request(2)));
         assert!(poll!(&mut second).is_pending());
         assert_eq!(src.calls.load(Ordering::Relaxed), 1);
         drop(first);
-        assert_eq!(second.await.unwrap().unwrap(), &b"xyz"[..]);
+        assert_eq!(second.await.unwrap(), &b"xyz"[..]);
         assert_eq!(engine.cache_write_failed(), 2);
     }
     #[tokio::test]
     async fn shared_errors_never_commit() {
         for tag in ["old", "short"] {
             let (engine, store, src) = setup();
-            let mut r = request(1);
-            r.meta.etag = tag.into();
-            let mut a = engine.fetch(r.clone());
-            let mut b = engine.fetch(r);
+            let r = request_with_tag(1, tag);
+            let mut a = Box::pin(engine.fetch(r.clone()));
+            let mut b = Box::pin(engine.fetch(r));
             assert!(poll!(&mut a).is_pending() && poll!(&mut b).is_pending());
             src.gate.add_permits(1);
             for error in [a.await.unwrap_err(), b.await.unwrap_err()] {
@@ -713,14 +701,13 @@ mod tests {
             let short = matches!(peer, Peer::Short);
             engine.peer = Some(Arc::new(peer));
             source.gate.add_permits(1);
-            let mut req = request(1);
-            req.meta.etag = "old".into();
+            let mut req = request_with_tag(1, "old");
             req.policy = FetchPolicy::PeerThenUfs {
                 peer_addr: "old-primary".into(),
             };
             let result = engine.fetch(req).await;
             if hit {
-                assert_eq!(result.unwrap().unwrap(), "xyz");
+                assert_eq!(result.unwrap(), "xyz");
                 assert_eq!(engine.stats.verified_hit.load(Ordering::Relaxed), 0);
                 assert_eq!(engine.stats.peer_hit.load(Ordering::Relaxed), 1);
                 assert_eq!(store.blocks.lock().len(), 1);
@@ -762,8 +749,8 @@ mod tests {
             priority: FetchPriority::Background,
             ..request(id)
         };
-        let mut paced = engine.fetch(background(1));
-        let mut queued = engine.fetch(background(2));
+        let mut paced = Box::pin(engine.fetch(background(1)));
+        let mut queued = Box::pin(engine.fetch(background(2)));
         assert!(poll!(&mut paced).is_pending() && poll!(&mut queued).is_pending());
         assert_eq!(src.calls.load(Ordering::Relaxed), 0);
         src.gate.add_permits(2);
@@ -774,10 +761,10 @@ mod tests {
             )
             .await
             .unwrap();
-            assert_eq!(result.unwrap().unwrap(), "xyz");
+            assert_eq!(result.unwrap(), "xyz");
         }
-        assert_eq!(paced.await.unwrap().unwrap(), "xyz");
-        assert_eq!(queued.await.unwrap().unwrap(), "xyz");
+        assert_eq!(paced.await.unwrap(), "xyz");
+        assert_eq!(queued.await.unwrap(), "xyz");
         assert_eq!(src.calls.load(Ordering::Relaxed), 2);
         assert_eq!(engine.stats.ufs_fetch_latency.count(), 2);
     }

@@ -9,6 +9,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for proto in &protos {
         println!("cargo:rerun-if-changed={proto}");
     }
-    tonic_build::configure().compile_protos(&protos, &[Path::new("proto")])?;
+    tonic_build::configure()
+        .type_attribute(".open.worker.v1.BlockMeta", "#[derive(Eq)]")
+        .compile_protos(&protos, &[Path::new("proto")])?;
     Ok(())
 }

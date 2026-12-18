@@ -1879,6 +1879,7 @@ dependencies = [
  "open-proto",
  "open-ufs",
  "parking_lot",
+ "sha2 0.10.9",
  "tempfile",
  "tokio",
  "tracing",

@@ -5,7 +5,7 @@ package open.worker.v1;
 
 import "master.proto";
 
-// The Master pins the size and ETag together with the file version.
+// SDK reads, peer reads and Master tasks pin the same file attributes.
 message BlockMeta {
   uint32 mount_id = 1;
   uint64 mount_rev = 2;

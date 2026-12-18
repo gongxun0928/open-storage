@@ -1099,12 +1099,12 @@ impl MockWorker {
         request: &ReadBlockReq,
         stream: &mut TcpStream,
     ) -> io::Result<()> {
-        let key = (request.inode_id, request.file_version);
+        let key = (request.block.inode_id, request.block.file_version);
         let stumble = self
             .0
             .stumbles
             .lock()
-            .get(&(key.0, key.1, request.block_idx))
+            .get(&(key.0, key.1, request.block.block_idx))
             .copied();
         if let Some(Stumble::Status(status)) = stumble {
             return refuse(stream, request_id, status).await;
@@ -1114,12 +1114,12 @@ impl MockWorker {
             return refuse(stream, request_id, FrameStatus::StaleVersion).await;
         };
         // The slice of the block the request names, out of the whole object.
-        let block_start = request.block_idx as u64 * request.block_size as u64;
+        let block_start = request.block.block_idx as u64 * request.block.block_size as u64;
         let start = block_start + request.offset_in_block as u64;
         let end = start + request.length as u64;
         let block_len = (content.len() as u64)
             .saturating_sub(block_start)
-            .min(request.block_size as u64);
+            .min(request.block.block_size as u64);
         if end > block_start + block_len {
             return refuse(stream, request_id, FrameStatus::OutOfRange).await;
         }

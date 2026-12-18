@@ -7,7 +7,8 @@ use open_proto::{
             *,
         },
         worker::v1::{
-            GetWorkerStatsRequest, worker_control_service_client::WorkerControlServiceClient,
+            BlockMeta, GetWorkerStatsRequest,
+            worker_control_service_client::WorkerControlServiceClient,
         },
     },
 };
@@ -157,17 +158,21 @@ async fn tcp_reads_and_mount_rotation() {
         Payload::Pong
     );
     let mut req = ReadBlockReq {
+        block: BlockMeta {
+            file_size: 65537,
+            mount_id: 3,
+            mount_rev: 1,
+            inode_id: 42,
+            file_version: 1,
+            block_idx: 0,
+            block_size: 65536,
+            ufs_rel_path: "a".into(),
+            etag: store.put("a", vec![8; 65537]),
+        },
         timeout_ms: 0,
-        mount_id: 3,
-        mount_rev: 1,
-        inode_id: 42,
-        file_version: 1,
-        block_idx: 0,
-        block_size: 65536,
         offset_in_block: 1,
         length: 3,
-        ufs_rel_path: "a".into(),
-        etag: store.put("a", vec![8; 65537]),
+        ..Default::default()
     };
     assert_eq!(
         read(&mut tcp, &req, FLAG_LOCAL_ONLY).await,
@@ -179,27 +184,52 @@ async fn tcp_reads_and_mount_rotation() {
         read(&mut tcp, &req, FLAG_LOCAL_ONLY).await.unwrap(),
         &[8; 3][..]
     );
+
+    // A peer with a different binding cannot borrow this Worker's local bytes.
+    let mut other = req.clone();
+    other.expected_content_id = bytes::Bytes::from_static(&[1; 32]);
+    assert_eq!(
+        read(&mut tcp, &other, FLAG_LOCAL_ONLY).await,
+        Err(FrameStatus::Miss)
+    );
+    // Even a shortened request with a valid ETag cannot seed the real tail.
+    other = req.clone();
+    other.block.file_size = 4;
+    assert_eq!(
+        read(&mut tcp, &other, FLAG_LOCAL_ONLY).await,
+        Err(FrameStatus::Miss)
+    );
+    assert_eq!(read(&mut tcp, &other, 0).await.unwrap(), &[8; 3][..]);
+    other = req.clone();
+    other.offset_in_block = 65535;
+    other.length = 1;
+    assert_eq!(
+        read(&mut tcp, &other, FLAG_LOCAL_ONLY).await.unwrap(),
+        &[8][..]
+    );
+
     let mut large = req.clone();
-    large.inode_id += 1;
-    large.ufs_rel_path = "large".into();
+    large.block.inode_id += 1;
+    large.block.ufs_rel_path = "large".into();
     large.offset_in_block = 0;
     large.length = MAX_PAYLOAD as u32 + 1;
-    large.block_size = 8 << 20;
+    large.block.block_size = 8 << 20;
+    large.block.file_size = u64::from(large.length);
     let mut payload = vec![42; MAX_PAYLOAD];
     payload.push(99);
-    large.etag = store.put("large", payload.clone());
+    large.block.etag = store.put("large", payload.clone());
     assert_eq!(read(&mut tcp, &large, 0).await.unwrap(), payload);
 
     let new_tag = store.put("a", vec![9; 65537]);
-    req.block_idx = 1;
+    req.block.block_idx = 1;
     req.offset_in_block = 0;
     req.length = 1;
     assert_eq!(
         read(&mut tcp, &req, 0).await,
         Err(FrameStatus::StaleVersion)
     );
-    req.etag = new_tag;
-    req.file_version = 2;
+    req.block.etag = new_tag;
+    req.block.file_version = 2;
     assert_eq!(read(&mut tcp, &req, 0).await.unwrap(), &[9][..]);
     req.length = 2;
     assert_eq!(read(&mut tcp, &req, 0).await, Err(FrameStatus::OutOfRange));
@@ -220,8 +250,8 @@ async fn tcp_reads_and_mount_rotation() {
         read(&mut tcp, &req, 0).await,
         Err(FrameStatus::InvalidMount)
     );
-    req.mount_rev = 2;
-    req.file_version = 3;
+    req.block.mount_rev = 2;
+    req.block.file_version = 3;
     assert_eq!(read(&mut tcp, &req, 0).await.unwrap(), &[9][..]);
     assert_eq!(creates.load(Ordering::Relaxed), 2);
     {
@@ -347,17 +377,21 @@ async fn metrics_endpoint_reports_what_the_worker_did() {
 
     let mut tcp = TcpStream::connect(worker.data_addr()).await.unwrap();
     let mut req = ReadBlockReq {
+        block: BlockMeta {
+            file_size: 65537,
+            mount_id: 3,
+            mount_rev: 1,
+            inode_id: 42,
+            file_version: 1,
+            block_idx: 0,
+            block_size: 65536,
+            ufs_rel_path: "a".into(),
+            etag: ufs.put("a", vec![8; 65537]),
+        },
         timeout_ms: 0,
-        mount_id: 3,
-        mount_rev: 1,
-        inode_id: 42,
-        file_version: 1,
-        block_idx: 0,
-        block_size: 65536,
         offset_in_block: 0,
         length: 3,
-        ufs_rel_path: "a".into(),
-        etag: ufs.put("a", vec![8; 65537]),
+        ..Default::default()
     };
     // A cold read fetches the whole block from UFS and writes it to the disk.
     assert_eq!(read(&mut tcp, &req, 0).await.unwrap(), &[8; 3][..]);
@@ -420,7 +454,8 @@ async fn metrics_endpoint_reports_what_the_worker_did() {
 
     // The object overwritten in UFS: the stale block is refused and counted.
     ufs.put("a", vec![9; 65537]);
-    req.block_idx = 1;
+    req.block.block_idx = 1;
+    req.length = 1;
     assert_eq!(
         read(&mut tcp, &req, 0).await,
         Err(FrameStatus::StaleVersion)
@@ -501,7 +536,7 @@ async fn tasks_migration_and_cancellation() {
         .unwrap()
 }
 async fn run_tasks() {
-    use open_proto::rpc::pb::worker::v1::{BlockMeta, CancelJobRequest, SubmitTaskRequest};
+    use open_proto::rpc::pb::worker::v1::{CancelJobRequest, SubmitTaskRequest};
     let master = Master::default();
     let view = master.0.clone();
     let versions = master.1.clone();
@@ -558,27 +593,21 @@ async fn run_tasks() {
     let mut object = vec![0u8; 2 << 20];
     object[..4].copy_from_slice(b"test");
     let mut req = ReadBlockReq {
-        inode_id: 33,
-        file_version: 1,
-        mount_id: 1,
-        mount_rev: 1,
-        block_size: 2 << 20,
+        block: BlockMeta {
+            file_size: 2 << 20,
+            inode_id: 33,
+            file_version: 1,
+            mount_id: 1,
+            mount_rev: 1,
+            block_size: 2 << 20,
+            etag: store.ufs.put("p", object),
+            ufs_rel_path: "p".into(),
+            ..Default::default()
+        },
         length: 4,
-        etag: store.ufs.put("p", object),
-        ufs_rel_path: "p".into(),
         ..Default::default()
     };
-    let block = BlockMeta {
-        file_size: 2 << 20,
-        mount_id: 1,
-        mount_rev: 1,
-        inode_id: 33,
-        file_version: 1,
-        block_size: 2 << 20,
-        etag: req.etag.clone(),
-        ufs_rel_path: "p".into(),
-        ..Default::default()
-    };
+    let block = req.block.clone();
     let task = |kind: JobKind| SubmitTaskRequest {
         job_id: 1,
         task_id: 2,
@@ -642,12 +671,34 @@ async fn run_tasks() {
     assert_eq!(stats.peer_priority_bytes[2].load(Ordering::SeqCst), 2 << 20);
     assert_eq!(stats.ufs_fetch_bytes.load(Ordering::SeqCst), 0);
     assert_eq!(stats.cache_misses.load(Ordering::SeqCst), 2);
+    // A previous primary still has the same block address, but the new
+    // publication must miss that peer and issue its own conditional GET.
+    let mut changed = req.clone();
+    changed.block.etag = store.ufs.put("p", vec![7; 2 << 20]);
+    store.gate.add_permits(1);
+    assert_eq!(read(&mut tcp, &changed, 0).await.unwrap(), &[7; 4][..]);
+    assert_eq!(store.gets.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        read(&mut old_tcp, &changed, FLAG_LOCAL_ONLY).await,
+        Err(FrameStatus::Miss)
+    );
+    assert_eq!(
+        read(&mut old_tcp, &req, FLAG_LOCAL_ONLY).await.unwrap(),
+        "test"
+    );
+    let mut free = task(JobKind::Free);
+    free.blocks[0] = changed.block;
+    b.submit_task(internal_request(free, &token)).await.unwrap();
+    assert_eq!(read(&mut tcp, &req, FLAG_LOCAL_ONLY).await.unwrap(), "test");
+    let mut original = vec![0u8; 2 << 20];
+    original[..4].copy_from_slice(b"test");
+    assert_eq!(store.ufs.put("p", original), req.block.etag);
     old.shutdown().await.unwrap();
     b.submit_task(internal_request(task(JobKind::Free), &token))
         .await
         .unwrap();
     assert_eq!(read(&mut tcp, &req, 0).await.unwrap(), "test");
-    assert_eq!(store.gets.load(Ordering::SeqCst), 2);
+    assert_eq!(store.gets.load(Ordering::SeqCst), 3);
     // Two more cold blocks: one can finish, the next must wait in UFS.
     let mut load = task(JobKind::Load);
     load.blocks[0].inode_id = 34;
@@ -658,7 +709,7 @@ async fn run_tasks() {
     let load = internal_request(load, &token);
     let mut runner = b.clone();
     let pending = tokio::spawn(async move { runner.submit_task(load).await });
-    while store.gets.load(Ordering::SeqCst) < 4 {
+    while store.gets.load(Ordering::SeqCst) < 5 {
         tokio::task::yield_now().await;
     }
     assert_eq!(
@@ -681,7 +732,7 @@ async fn run_tasks() {
         pending.await.unwrap().unwrap_err().code(),
         tonic::Code::Cancelled
     );
-    req.inode_id = 35;
+    req.block.inode_id = 35;
     assert_eq!(
         read(&mut tcp, &req, FLAG_LOCAL_ONLY).await,
         Err(FrameStatus::Miss)
@@ -711,10 +762,11 @@ async fn run_tasks() {
     b.submit_task(internal_request(tail.clone(), &token))
         .await
         .unwrap();
-    req.inode_id = 36;
-    req.block_idx = 1;
-    req.ufs_rel_path = "healthy".into();
-    req.etag = tag;
+    req.block.inode_id = 36;
+    req.block.block_idx = 1;
+    req.block.ufs_rel_path = "healthy".into();
+    req.block.etag = tag;
+    req.block.file_size = tail.blocks[0].file_size;
     assert_eq!(read(&mut tcp, &req, FLAG_LOCAL_ONLY).await.unwrap(), "tail");
     tail.blocks[0].file_size = 2 << 20;
     assert_eq!(
@@ -729,7 +781,7 @@ async fn run_tasks() {
     // must fail the conditional GET and leave the stale cache key absent.
     tail.blocks[0].file_size += 4;
     tail.blocks[0].inode_id = 37;
-    req.inode_id = 37;
+    req.block.inode_id = 37;
     store.ufs.put("healthy", vec![1; (2 << 20) + 4]);
     let gets = store.gets.load(Ordering::SeqCst);
     assert_eq!(
@@ -819,13 +871,17 @@ async fn closed_connections_release_foreground_slots_and_half_close_preserves_re
         }
     };
     let slow = ReadBlockReq {
-        mount_id: 1,
-        mount_rev: 1,
-        file_version: 1,
-        block_size: 65536,
+        block: BlockMeta {
+            file_size: 4,
+            mount_id: 1,
+            mount_rev: 1,
+            file_version: 1,
+            block_size: 65536,
+            ufs_rel_path: "slow".into(),
+            etag: store.ufs.put("slow", b"slow"),
+            ..Default::default()
+        },
         length: 4,
-        ufs_rel_path: "slow".into(),
-        etag: store.ufs.put("slow", b"slow"),
         ..Default::default()
     };
     let mut clients = vec![];
@@ -833,7 +889,10 @@ async fn closed_connections_release_foreground_slots_and_half_close_preserves_re
         clients.push(
             start(
                 ReadBlockReq {
-                    inode_id,
+                    block: BlockMeta {
+                        inode_id,
+                        ..slow.block.clone()
+                    },
                     ..slow.clone()
                 },
                 FLAG_CANCEL_ON_EOF,
@@ -845,9 +904,12 @@ async fn closed_connections_release_foreground_slots_and_half_close_preserves_re
     drop(clients);
     wait_active(0).await;
     let healthy = ReadBlockReq {
-        inode_id: 65,
-        ufs_rel_path: "healthy".into(),
-        etag: store.ufs.put("healthy", b"good"),
+        block: BlockMeta {
+            inode_id: 65,
+            ufs_rel_path: "healthy".into(),
+            etag: store.ufs.put("healthy", b"good"),
+            ..slow.block.clone()
+        },
         ..slow.clone()
     };
     let mut stream = start(healthy, FLAG_CANCEL_ON_EOF).await;
@@ -858,7 +920,10 @@ async fn closed_connections_release_foreground_slots_and_half_close_preserves_re
 
     let mut timed = start(
         ReadBlockReq {
-            inode_id: 66,
+            block: BlockMeta {
+                inode_id: 66,
+                ..slow.block.clone()
+            },
             timeout_ms: 100,
             ..slow.clone()
         },
@@ -875,7 +940,10 @@ async fn closed_connections_release_foreground_slots_and_half_close_preserves_re
     // Legacy clients may pipeline and half-close while the first read is suspended.
     let mut half = start(
         ReadBlockReq {
-            inode_id: 67,
+            block: BlockMeta {
+                inode_id: 67,
+                ..slow.block.clone()
+            },
             ..slow.clone()
         },
         0,
@@ -894,7 +962,10 @@ async fn closed_connections_release_foreground_slots_and_half_close_preserves_re
     let calls = store.gets.load(Ordering::SeqCst);
     let mut second = start(
         ReadBlockReq {
-            inode_id: 67,
+            block: BlockMeta {
+                inode_id: 67,
+                ..slow.block.clone()
+            },
             timeout_ms: 100,
             ..slow
         },

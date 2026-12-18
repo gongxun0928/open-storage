@@ -19,7 +19,7 @@
 
 写入时[热点缓存](../crates/metastore/src/hot.rs)先失效受影响的键，并在回填前检查缓存的更新序号，防止并发读取把旧值重新写回缓存。跨越[快照安装](snapshot-install.md)的读会被拒绝，调用方需要重试。
 
-[SDK 按路径打开](../crates/client/src/fs.rs)取得文件属性，并在这个句柄上固定版本、大小和 ETag。Worker 用 `(inode_id, file_version, block_idx)` 查找缓存。缺块时，[回源读取](../crates/fetch/src/engine.rs)携带该版本的 ETag 执行条件 Range GET，依赖底层正确实现 `If-Match`。
+[SDK 按路径打开](../crates/client/src/fs.rs)取得文件属性，并在这个句柄上固定版本、大小和 ETag。Worker 根据挂载来源、对象路径、ETag、大小和分块规格生成内容标识，连同 `(inode_id, file_version, block_idx)` 一起查找缓存和合并下载。即使[恢复旧备份后重新使用版本号](cache-identity.md)，不同内容也有独立的缓存键。缺块时，[回源读取](../crates/fetch/src/engine.rs)携带该版本的 ETag 执行条件 Range GET，依赖底层正确实现 `If-Match`。
 
 - 打开时已绑定 v1 的句柄，在旧块齐全时可以继续读完 v1。缺块且 UFS 只剩 v2 时会收到版本冲突。流已经交付的前缀也要丢弃，核对发布状态后重新打开。
 - 和发布重叠的打开可能拿到 v1 或 v2。发布确认后，重新向 MetaStore 查询应得到 v2 或更新版本。使用已有属性的 `open_attr` 会沿用传入版本，外部属性缓存和内核缓存也有各自的失效边界。

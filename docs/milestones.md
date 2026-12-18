@@ -16,7 +16,7 @@
    - **POSIX FUSE**（`open-fuse`，基于 `fuser`，支持 Linux / macOS 只读挂载）
    - **S3 Gateway**（`open-s3-gateway`，基于 `s3s`，兼容 `GetObject` / `HeadObject` / `ListObjectsV2` / `ListBuckets`）
 2. **100% 纯只读缓存（对象存储 UFS 是唯一数据源）**：
-   - 缓存块不可变：`BlockKey = (inode_id, file_version, block_idx)`，与对象存储 `ETag` 绑定，回源强制带 `If-Match`。
+   - 缓存以[逻辑地址和内容标识](architecture.md#12-逻辑块地址-blockkey-与缓存键-cachekey)区分不可变块，回源强制带 `If-Match`。
    - Worker 完全无状态，随时可杀、重启、扩缩容，零脏数据风险。
 3. **统一回源框架与通用轻量 Job 框架（`open-fetch` + `open-job`）**：
    - 零外部数据库依赖（无 MySQL / Postgres / SQLite），统一承载 **P0 前台 Miss 回源**、**P1 流式顺序预读**、**P2 异步集群任务（`Load` 预热 / `Free` 释放缓存 / `Replicate` 多副本内网复制等）** 与 **跨节点内网回源（`PeerSource`）**。
@@ -62,7 +62,7 @@
 
 1. **版本一致性（极简 `file_version + etag` 规则）**：
    - 打开文件或发起逻辑读时，从 `open-metastore` 获取 `(mount_id, ufs_rel_path, inode_id, file_version, etag, size, block_size)`。
-   - 后续读每一块都携带 `(mount_id, ufs_rel_path, inode_id, file_version, etag, block_idx)`：
+   - 每次读块都携带挂载修订号、上述文件属性和块号。
      - **全缓存热读**：未触发刷新且块全命中时，直接读缓存（0 S3 请求）；`import`/`refresh` 提交后新打开立即看到新 `file_version`。
      - **回源遇 `412 PreconditionFailed`**。读取返回版本冲突，不自动刷新或重试。业务显式发布新版本后重新打开文件。
 2. **Worker 回源凭据**：

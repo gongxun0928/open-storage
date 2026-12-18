@@ -14,7 +14,7 @@ use open_common::{
     BlockIdx, ClientConfig, Error, FileVersion, InodeId, MountConfig, MountId, ROOT_INODE_ID,
     Result, UfsCredentials,
 };
-use open_proto::frame::ReadBlockReq;
+use open_proto::{frame::ReadBlockReq, rpc::pb::worker::v1::BlockMeta};
 use parking_lot::RwLock;
 use tonic::transport::Channel;
 
@@ -204,16 +204,20 @@ impl Inner {
             addresses.sort_by_key(|addr| failed.get(*addr).is_some_and(|until| *until > now));
         }
         let request = ReadBlockReq {
-            mount_id: file.mount_id,
-            mount_rev: file.mount_rev,
-            inode_id: file.inode_id,
-            file_version: file.file_version,
-            block_idx: span.block_idx,
-            block_size: file.block_size,
+            block: BlockMeta {
+                file_size: file.size,
+                mount_id: file.mount_id,
+                mount_rev: file.mount_rev,
+                inode_id: file.inode_id,
+                file_version: file.file_version,
+                block_idx: span.block_idx,
+                block_size: file.block_size,
+                ufs_rel_path: file.ufs_rel_path.clone(),
+                etag: file.etag.clone(),
+            },
             offset_in_block: span.offset_in_block,
             length: span.length,
-            ufs_rel_path: file.ufs_rel_path.clone(),
-            etag: file.etag.clone(),
+            expected_content_id: Bytes::new(),
             timeout_ms: self.data.read_timeout_ms(),
         };
         let mut last_error = None;

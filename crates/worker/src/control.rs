@@ -1,8 +1,7 @@
 use super::{ShardedFoyerStore, mounts::Mounts};
-use open_common::{BlockKey, config::InternalToken};
+use open_common::config::InternalToken;
 use open_fetch::{
-    FetchBlockMeta, FetchEngine, FetchPolicy, FetchPriority, FetchRequest, LocalBlockStore,
-    P0FetchEngine,
+    FetchBlockMeta, FetchPolicy, FetchPriority, FetchRequest, LocalBlockStore, P0FetchEngine,
 };
 use open_proto::rpc::pb::{
     master::v1::JobKind,
@@ -58,29 +57,15 @@ impl Control {
             FetchPolicy::UfsOnly
         };
         for b in req.blocks {
-            self.mounts.validate(b.mount_id, b.mount_rev)?;
-            let key = BlockKey::new(b.inode_id, b.file_version, b.block_idx);
+            let source = self.mounts.source_id(b.mount_id, b.mount_rev)?;
+            let meta = FetchBlockMeta::new(b, source)?;
             if kind == JobKind::Free {
-                self.store.remove(&key).await?;
+                self.store.remove(&meta.key()).await?;
                 continue;
             }
-            // The authenticated Master read size and ETag from the same
-            // inode version. Validate the range even on a cache hit. A miss
-            // still requires an exact-length If-Match read or a verified peer.
-            open_common::block_len(b.file_size, b.block_size, b.block_idx)?;
-            self.mounts
-                .remember_size(b.inode_id, b.file_version, b.file_size);
             self.engine
                 .fetch(FetchRequest {
-                    meta: FetchBlockMeta {
-                        key,
-                        mount_id: b.mount_id,
-                        mount_rev: b.mount_rev,
-                        block_size: b.block_size,
-                        file_size: b.file_size,
-                        etag: b.etag,
-                        ufs_rel_path: b.ufs_rel_path,
-                    },
+                    meta,
                     policy: policy.clone(),
                     priority: FetchPriority::Background,
                 })

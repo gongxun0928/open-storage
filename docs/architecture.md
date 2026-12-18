@@ -20,7 +20,7 @@
 | `DiskId` | `[u8; 16]` (UUID v4) | 持久化在盘根目录 `disk.meta` 的物理盘身份，与挂载顺序无关 |
 | `JobId` | `u64` | `open-job` 集群异步任务 ID |
 
-### 1.2 不可变缓存键 `BlockKey`
+### 1.2 逻辑块地址 `BlockKey` 与缓存键 `CacheKey`
 ```rust
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct BlockKey {
@@ -29,8 +29,14 @@ pub struct BlockKey {
     pub block_idx: BlockIdx,
 }
 ```
-- **规范字节编码（固定 20 字节，大端序，全仓统一用于哈希、存储索引与网络传输）**：
+- HRW 选盘沿用 20 字节的大端逻辑地址。
   `inode_id.to_be_bytes()[0..8] || file_version.to_be_bytes()[0..8] || block_idx.to_be_bytes()[0..4]`
+
+元数据回退后，两个不同的对象版本可能共用同一个逻辑地址。[Worker 缓存键](../crates/fetch/src/identity.rs)在逻辑地址后追加 32 字节内容标识。磁盘布局 2 的键共 52 字节，内存缓存、落盘、并发回源合并、预读、复制与 Free 均使用完整键。
+
+- Worker 根据挂载表中的挂载 ID、endpoint、region、bucket 和 prefix 计算来源摘要。凭据不参与摘要，挂载修订号在读前单独验证。
+- 内容标识以 SHA-256 覆盖来源摘要、相对对象路径、ETag、文件长度和块大小。两层摘要各有域标记，整数使用大端编码，字符串带 8 字节长度。该标识依赖 UFS 的 ETag 语义，不对文件正文做哈希。
+- 所有请求都用同一份文件属性计算尾块范围。回源仍须通过条件 GET 和长度校验。详见[恢复实验](cache-identity.md)。
 
 ### 1.3 `BlockSize` 与尾块规则
 - **作用域**：按 `Mount` 配置默认 `block_size`（默认 `4 MiB = 4 * 1024 * 1024`，范围 `[64 KiB, 64 MiB]`，须为 `4096` 的整数倍）；文件创建/导入时将 `block_size` 固化在文件元数据中。若未来修改文件的 `block_size`，必须递增 `file_version`。
@@ -72,7 +78,7 @@ pub struct BlockKey {
 
 ## 3. 版本一致性与回源凭据契约
 
-1. **版本一致性（极简 `file_version + etag`）**：
+1. **单文件版本一致性**
    - Client 打开文件/发起逻辑读时从 `open-metastore` 获取 `(mount_id, mount_rev, ufs_rel_path, inode_id, file_version, etag, size, block_size)`。
    - 后续每块请求直接携带上述字段；UFS 回源强制带 `If-Match: etag`。
    - **版本冲突**。全缓存命中可能读到旧版。回源发现版本冲突时，读取立即失败，即使尚未交付字节也不自动刷新。调用方应丢弃失败流的全部内容。
@@ -94,7 +100,7 @@ pub struct BlockKey {
  0      2      3      4      5            13           17           20
 +------+------+------+------+------------+------------+------------+
 |Magic | Ver  | Type |Flags | RequestId  | PayloadLen |  Reserved  |
-|0x4F53| 0x01 |  u8  |  u8  |    u64     |    u32     |  3 bytes   |
+|0x4F53| 0x02 |  u8  |  u8  |    u64     |    u32     |  3 bytes   |
 +------+------+------+------+------------+------------+------------+
 |                       Payload (PayloadLen bytes)                 |
 +------------------------------------------------------------------+
@@ -105,7 +111,7 @@ pub struct BlockKey {
   - `FLAG_LOCAL_ONLY = 0x01`：Peer 跨节点回源强制携带；服务端**仅查本地已提交块**，若未命中或同 key 有在途回源 flight，必须立即返回 `Status::Miss`（彻底杜绝 A↔B 互等死锁）。
   - `FLAG_CRC32 = 0x02`：帧尾附带 4 字节 IEEE CRC32（覆盖帧头 + Payload）。
 - **FrameType**：
-  - `1 = ReadBlockReq`：请求体（使用 `prost` 或紧凑二进制编码）包含 `mount_id, mount_rev, inode_id, file_version, block_idx, block_size, offset_in_block, length, ufs_rel_path, etag, timeout_ms`。超时由请求时限与 Worker 上限共同决定。SDK 和 Peer 的串行读设置 `FLAG_CANCEL_ON_EOF`，写端关闭即取消当前请求。允许流水线或半关闭写端后等待响应的客户端须清除此标志，Worker 按请求顺序响应。
+  - `1 = ReadBlockReq` 使用 `prost` 编码，携带与后台任务共用的 [BlockMeta](../crates/proto/proto/worker.proto)，以及块内偏移、请求长度、超时和 `expected_content_id`。SDK 将该标识留空。Peer 发送自己计算的标识，接收端独立计算并核对，不一致时返回 Miss。成功响应必须与请求等长。超时由请求时限与 Worker 上限共同决定。SDK 和 Peer 的串行读设置 `FLAG_CANCEL_ON_EOF`，写端关闭即取消当前请求。允许流水线或半关闭写端后等待响应的客户端须清除此标志，Worker 按请求顺序响应。
   - `2 = ReadBlockRespHeader`：包含 `status: FrameStatus`、`expected_len: u32`。
   - `3 = DataChunk`：原始字节块（零拷贝 `Bytes`，单帧 Payload 上限 `4 MiB`）。
   - `4 = ReadBlockEnd`：明确终止帧，包含 `final_status: FrameStatus` 与 `total_bytes_sent: u32`。**接收方只有收到 `ReadBlockEnd(Ok)` 且字节数等于 `expected_len` 才视为成功完成**，防止 TCP 连接提前断开被误判为成功 EOF。
@@ -135,12 +141,12 @@ M0 冻结 3 份 `.proto` 文件（package 分别为 `open.master.v1`、`open.met
 ## 6. 统一回源框架窄 Trait 契约（`crates/fetch/`）
 
 `open-fetch` 不依赖 `open-worker` / `open-client` / `open-master`，通过以下窄 Trait 实现依赖反转：
-- `LocalBlockStore`：`get(&BlockKey) -> Result<Option<Bytes>>`、`put(BlockKey, Bytes) -> Result<()>`、`remove(&BlockKey) -> Result<()>`、`contains(&BlockKey) -> bool`（注意：`contains` 仅作提示，不作为强保证）。
+- `LocalBlockStore` 用 `CacheKey` 执行 `get`、`put`、`remove` 和 `contains`。后者只提供预读提示。
 - `PeerBlockReader`：`read_from_peer(peer_addr, &FetchBlockMeta) -> Result<Option<Bytes>>`（底层走 `FLAG_LOCAL_ONLY` TCP 帧）。
-- `FetchSource`：`fetch(&FetchBlockMeta) -> Result<Bytes>`（实现类：`UfsSource`、`PeerSource`）。
+- `FetchSource::fetch` 从对应挂载读取指定块，返回 `Result<Bytes>`。
 - `FetchPriority`：`Foreground (P0)` / `Readahead (P1)` / `Background (P2)`。
 - `FetchPolicy`：`LocalOnly` / `UfsOnly` / `PeerThenUfs { peer_addr: String }`。
-- `FetchEngine`：M0 冻结 Trait 与核心请求/响应数据结构，M1 落地 `SingleFlight` + P0 背压引擎，M2 补齐 P1/P2 与 `PeerSource`。
+- `P0FetchEngine::fetch` 接受已校验的块元数据，按完整缓存键合并请求，返回完整块或明确错误。
 
 ---
 
