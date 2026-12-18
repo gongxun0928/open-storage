@@ -38,6 +38,53 @@ impl MasterHandle {
 
 /// Start an `open-master` server in the background and return its bound address and handle.
 pub async fn start(config: MasterConfig) -> Result<MasterHandle> {
+    start_inner(config, None).await
+}
+
+/// In a single-process cluster the launcher owns the full set of local workers.
+/// Keys are scoped to this Master's data directory, independent of TCP ports.
+pub async fn start_embedded(
+    config: MasterConfig,
+    workers: &mut [open_common::WorkerConfig],
+) -> Result<MasterHandle> {
+    if workers.is_empty() || config.raft.peers.len() != 1 {
+        return Err(Error::InvalidArgument(
+            "embedded cluster requires workers and one voter".into(),
+        ));
+    }
+    for (index, w) in workers.iter_mut().enumerate() {
+        w.worker_key = format!("{LOCAL_PREFIX}{index}");
+    }
+    start_inner(config, Some(workers.len())).await
+}
+
+const LOCAL_PREFIX: &str = "all-in-one/worker-";
+
+async fn reconcile_workers(
+    svc: &service::Service,
+    count: usize,
+) -> std::result::Result<(), tonic::Status> {
+    // Wait for committed registrations to be applied before deciding which
+    // ordinals the operator removed. An offline worker is still a member.
+    svc.read().await?;
+    let removed = svc.store.inspect(|_, state| {
+        state
+            .placement
+            .keys
+            .iter()
+            .filter_map(|(key, &id)| {
+                let index = key.strip_prefix(LOCAL_PREFIX)?.parse::<usize>().ok()?;
+                (index >= count).then_some(id)
+            })
+            .collect::<Vec<_>>()
+    });
+    for id in removed {
+        svc.write(state::Command::RemoveWorker(id)).await?;
+    }
+    Ok(())
+}
+
+async fn start_inner(config: MasterConfig, local_workers: Option<usize>) -> Result<MasterHandle> {
     use open_proto::rpc::pb::master::v1::{
         cluster_service_server::ClusterServiceServer, job_service_server::JobServiceServer,
         mount_service_server::MountServiceServer,
@@ -59,6 +106,13 @@ pub async fn start(config: MasterConfig) -> Result<MasterHandle> {
         node: node.clone(),
         store,
     };
+    if let Some(count) = local_workers
+        && let Err(err) = reconcile_workers(&svc, count).await
+    {
+        transport.abort();
+        let _ = node.shutdown().await;
+        return Err(Error::Consensus(err.to_string()));
+    }
     let scheduler = tokio::spawn(jobs::run(svc.clone()));
     let monitor = svc.clone();
     let expiry = tokio::spawn(async move {

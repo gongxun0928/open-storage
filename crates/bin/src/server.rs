@@ -176,7 +176,8 @@ pub async fn all_in_one(args: AllInOneArgs) -> anyhow::Result<()> {
     }
     // The Master goes first: the MetaStore syncs the mount table from it, and
     // the workers register with it.
-    let master = open_master::start(http_config(layout.master)?).await?;
+    let master =
+        open_master::start_embedded(http_config(layout.master)?, &mut layout.workers).await?;
     let metastore = open_metastore::start(layout.metastore).await?;
     let mut workers = Vec::new();
     for config in layout.workers {
