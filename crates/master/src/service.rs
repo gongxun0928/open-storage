@@ -76,13 +76,12 @@ impl Service {
             .map(|(i, address)| MetaRoute {
                 inode_id_start: boundary(i) + 1,
                 inode_id_end: boundary(i + 1),
-                address: address
+                replicas: address
                     .split(',')
-                    .next()
-                    .unwrap_or_default()
-                    .trim()
-                    .to_owned(),
-                replica_addresses: address.split(',').map(|s| s.trim().to_owned()).collect(),
+                    .map(str::trim)
+                    .filter(|addr| !addr.is_empty())
+                    .map(str::to_owned)
+                    .collect(),
             })
             .collect()
     }

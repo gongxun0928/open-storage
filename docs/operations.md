@@ -22,7 +22,7 @@
 | 谁连谁 | 走哪个地址 | 做什么 |
 | :--- | :--- | :--- |
 | Gateway / FUSE / SDK → Master | `--master`，须指向 Leader（VIP/LB） | 取集群视图：槽位表、Worker、MetaStore 地址 |
-| Gateway / FUSE / SDK → MetaStore | Master 下发的 `MetaRoute` 地址，须指向 Leader（VIP/LB） | 路径解析、属性、目录列举 |
+| Gateway / FUSE / SDK → MetaStore | Master 下发的分片副本列表 `MetaRoute.replicas` | 路径解析、属性、目录列举 |
 | Gateway / FUSE / SDK → Worker | 槽位表里该块主节点的 `data_addr` | `ReadBlock` |
 | Worker → Master | `master_addr` | 注册、心跳（同步 Mount 表与槽位表）、领取任务 |
 | Worker → 另一 Worker | 旧主的 `data_addr` | 槽位迁移期间单跳拉块（`prev_primary`） |
@@ -81,7 +81,8 @@ data_dir = "/data/open-store/master"           # WAL 与快照
 slot_count = 4096                              # 虚拟槽位数：决定块怎么摊到 Worker，上线后不要改
 replication_factor = 2                         # 每个槽位几份缓存（含主）：每个槽位除主之外的副本 Worker 由它定
 worker_timeout_ms = 30000                      # Worker 这么久没有心跳就标记离线，保留槽位
-metastore_addrs = ["http://10.0.0.101:9100"]   # 下发给客户端的 MetaStore 地址：必须落在 Leader 上（VIP/LB）
+# 一个分片的三个 gRPC 地址放在同一个字符串中
+metastore_addrs = ["http://10.0.0.21:9100,http://10.0.0.22:9100,http://10.0.0.23:9100"]
 
 [master.raft]
 node_id = 1
@@ -389,20 +390,22 @@ Worker、SDK、CLI、Gateway 和 FUSE 统一使用 v1 数据帧。每块缓存�
 - Worker、Gateway、FUSE 无状态，重启只影响在途请求。
 - **Master 不可用期间，读照常**：Worker 用最后一次同步到的 Mount 表和槽位表继续服务，只是新开文件（要查元数据）受影响。
 - **MetaStore 不可用期间，已打开的文件继续读**，新开文件失败。
-- Raft 切主在亚秒级完成（openraft 默认选举超时 150–300 ms），实际不可用时长取决于 Leader 地址切换的速度。
+- MetaStore 发生故障后，恢复时间取决于选举、连接超时和重试时机。若分片失去多数派，切换入口也无法提交写入。
 
 ### 5.2 多地址故障转移与 Leader 探测
 
 当前实现已支持**多地址配置与线性一致 Follower Read**，无需强依赖 VIP/LB：
 
 - **Master**：Worker、MetaStore 与客户端的 `--master` / `master_addr` 均支持逗号分隔的多节点列表（如 `http://10.0.0.1:9000,http://10.0.0.2:9000,http://10.0.0.3:9000`），遇到连接断开或非 Leader 自动切换。如需接入四层 LB，健康检查仍可用 `open-store mount list --master http://127.0.0.1:9000`（仅在 Master Leader 上成功）。
-- **MetaStore**：Master 的 `metastore_addrs` 在单个数组元素内支持逗号分隔副本地址（如 `["http://10.0.0.11:9100,http://10.0.0.12:9100,http://10.0.0.13:9100"]`），客户端对读请求默认在健康副本间轮询（`OPEN_STORE_FOLLOWER_READ=1`，Follower 经合并 `GetReadIndex` 本地完成线性一致读；写请求发往首地址或转发至 Leader）。
+- **MetaStore** 的 `metastore_addrs` 每个数组元素代表一个分片，同一元素中用逗号分隔副本地址。地址顺序不随 Leader 选举改变。SDK、Master 任务和跨分片路径查找都按 inode 确定分片，连接失败时仅在该分片内尝试其他副本。任何副本都可以把写请求转发给 Leader。
+  - SDK 默认轮询健康副本读，Follower 通过合并的 `GetReadIndex` 确认读位置。设置 `OPEN_STORE_FOLLOWER_READ=0` 可关闭轮询和服务端 Follower 本地读，故障切换仍然生效。
+  - `Refresh` 重试沿用原版本，后台导入重试沿用上一检查点的页游标。同步 `Import` 发出后丢失响应，SDK 返回 `OutcomeUnknown`。请先核对目录和文件版本，再决定是否重新导入。需要断点续跑时使用后台导入。
 
   MetaStore 默认在本地请求开始和结束时校验快照安装序号。安装期间或请求跨越快照替换时，服务返回可重试的 `Unavailable`，避免把恢复中的临时缺失报告为文件不存在或空目录。安装失败后，本地读取保持不可用，直到成功重试或重启恢复。普通日志提交和生成快照不会改变安装序号。详见[快照安装隔离选型记录](snapshot-install.md)。
 
-  - **注意**：开启 Follower Read 后，`GetAttr` / `StatPath` 在 Follower 上也会正常返回成功，**不能再用 `GetAttr` 判断 MetaStore Leader**；如需定位 Leader，应检查 `GetReadIndex` RPC（仅 Leader 成功）、节点日志，或在排查节点上设置 `OPEN_STORE_FOLLOWER_READ=0`。
+  - **注意**：开启 Follower Read 后，`GetAttr` / `StatPath` 在 Follower 上也会正常返回成功，**不能再用 `GetAttr` 判断 MetaStore Leader**；如需定位 Leader，应检查 `GetReadIndex` RPC（仅 Leader 成功）或节点日志。
 
-调用方对 `Unavailable` 会自动重试与切换，切主后无需重启任何进程。
+详见[MetaStore 副本路由和故障验证](metastore-failover.md)。
 
 ### 5.3 Worker
 

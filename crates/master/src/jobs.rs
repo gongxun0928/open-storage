@@ -4,6 +4,7 @@ use crate::{
 };
 use open_consensus::openraft::async_runtime::watch::WatchReceiver;
 use open_job::*;
+use open_proto::meta::{MetaRouter, Operation};
 use open_proto::rpc::pb::{master::v1 as m, metastore::v1 as meta, worker::v1 as w};
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use tonic::{
@@ -34,6 +35,7 @@ impl Service {
     fn scheduler(&self) -> JobScheduler {
         let master = Arc::new(self.clone());
         let rpc = Arc::new(RpcClients {
+            meta: MetaRouter::new(Duration::from_secs(5), 1, false),
             token: self.cfg.internal_token.clone(),
             workers: Default::default(),
         });
@@ -281,6 +283,7 @@ impl m::job_service_server::JobService for Service {
     }
 }
 struct RpcClients {
+    meta: MetaRouter,
     token: open_common::config::InternalToken,
     workers: parking_lot::Mutex<BTreeMap<String, (Duration, Channel)>>,
 }
@@ -368,31 +371,6 @@ impl WorkerDispatcher for RpcClients {
     }
 }
 
-struct Listing<'a> {
-    view: &'a View,
-    channels: BTreeMap<String, Channel>,
-}
-impl Listing<'_> {
-    async fn client(
-        &mut self,
-        id: u64,
-    ) -> Result<meta::meta_service_client::MetaServiceClient<Channel>, Status> {
-        let addr = &self
-            .view
-            .meta_routes
-            .iter()
-            .find(|r| (r.inode_id_start..=r.inode_id_end).contains(&id))
-            .ok_or_else(|| Status::unavailable("missing MetaRoute"))?
-            .address;
-        if !self.channels.contains_key(addr) {
-            self.channels
-                .insert(addr.clone(), channel(addr, Duration::from_secs(5)).await?);
-        }
-        Ok(meta::meta_service_client::MetaServiceClient::new(
-            self.channels[addr].clone(),
-        ))
-    }
-}
 #[async_trait::async_trait]
 impl MetaLister for RpcClients {
     async fn import_page(&self, job: &JobRecord, view: &View) -> Result<(Vec<u8>, bool), Status> {
@@ -411,25 +389,26 @@ impl MetaLister for RpcClients {
             job.target_path.as_str()
         };
         let mut cursor = ImportCursor::read(job)?;
-        let mut listing = Listing {
-            view,
-            channels: Default::default(),
+        let request = meta::ImportPageRequest {
+            target: Some(meta::ImportRequest {
+                mount_id: job.mount_id,
+                ufs_rel_path: relative.to_owned(),
+                recursive: job.recursive,
+            }),
+            page_token: cursor.token,
         };
-        let mut client = listing.client(open_common::ROOT_INODE_ID).await?;
-        let page = client
-            .import_page(open_proto::rpc::internal_request(
-                meta::ImportPageRequest {
-                    target: Some(meta::ImportRequest {
-                        mount_id: job.mount_id,
-                        ufs_rel_path: relative.to_owned(),
-                        recursive: job.recursive,
-                    }),
-                    page_token: cursor.token,
+        let page = self
+            .meta
+            .call(
+                &view.meta_routes,
+                open_common::ROOT_INODE_ID,
+                Operation::ImportPage,
+                |mut client| {
+                    let req = open_proto::rpc::internal_request(request.clone(), &self.token);
+                    async move { client.import_page(req).await }
                 },
-                &self.token,
-            ))
-            .await?
-            .into_inner();
+            )
+            .await?;
         cursor.files += page.imported_files;
         cursor.dirs += page.completed_dirs;
         cursor.token = page.next_page_token;
@@ -444,10 +423,6 @@ impl MetaLister for RpcClients {
         // All tasks on this page use a single placement snapshot. Limit
         // the connections to one page so stale workers cannot accumulate.
         self.workers.lock().clear();
-        let mut listing = Listing {
-            view,
-            channels: Default::default(),
-        };
         let name = view
             .mounts
             .get(&job.mount_id)
@@ -459,15 +434,16 @@ impl MetaLister for RpcClients {
             for component in std::iter::once(name.as_str())
                 .chain(job.target_path.split('/').filter(|p| !p.is_empty()))
             {
-                attr = listing
-                    .client(parent)
-                    .await?
-                    .lookup(meta::LookupRequest {
-                        parent_id: parent,
-                        name: component.into(),
+                attr = self
+                    .meta
+                    .call(&view.meta_routes, parent, Operation::Read, |mut client| {
+                        let req = meta::LookupRequest {
+                            parent_id: parent,
+                            name: component.into(),
+                        };
+                        async move { client.lookup(req).await }
                     })
-                    .await?
-                    .into_inner();
+                    .await?;
                 if attr.mount_id != job.mount_id {
                     return Err(Status::failed_precondition("mount rebound"));
                 }
@@ -486,17 +462,18 @@ impl MetaLister for RpcClients {
         let (dir, token) = stack
             .pop()
             .ok_or_else(|| Status::internal("empty listing cursor"))?;
-        let page = listing
-            .client(dir)
-            .await?
-            .read_dir(meta::ReadDirRequest {
-                dir_id: dir,
-                page_token: token,
-                limit: 32,
-                include_attrs: true,
+        let page = self
+            .meta
+            .call(&view.meta_routes, dir, Operation::Read, |mut client| {
+                let req = meta::ReadDirRequest {
+                    dir_id: dir,
+                    page_token: token.clone(),
+                    limit: 32,
+                    include_attrs: true,
+                };
+                async move { client.read_dir(req).await }
             })
-            .await?
-            .into_inner();
+            .await?;
         if !page.next_page_token.is_empty() {
             stack.push((dir, page.next_page_token));
         }

@@ -1447,7 +1447,83 @@ async fn import_and_refresh_go_to_the_meta_store_with_the_arguments_given() {
 }
 
 #[tokio::test]
-async fn shard_reads_rotate_and_recover_while_writes_use_primary() {
+async fn metastore_failover_stays_in_shard_and_preserves_expected_version() {
+    let cluster = Cluster::start(2, workers(1), 16).await;
+    let live = MockMetaStore::new();
+    let file = live.file(ROOT_INODE_ID, "f", MOUNT, "f", 10, 4);
+    live.overwrite(file, 12);
+    live.set_import_result(1, 0);
+    let (address, _task) = live.serve().await;
+    let (other, _other) = cluster.meta[1].serve().await;
+    cluster
+        .master
+        .route(2, &[(1, 100, dead_address().await), (101, u64::MAX, other)]);
+    cluster.master.add_replica(address);
+    let fs = cluster.connect().await;
+    assert_eq!(fs.import(MOUNT, "f", false).await.unwrap().files, 1);
+    let attr = fs.refresh(file, 1).await.unwrap();
+    assert_eq!((attr.file_version, attr.size), (2, 12));
+    live.overwrite(file, 16);
+    assert_eq!(fs.refresh(file, 1).await.unwrap(), attr);
+    assert!(matches!(fs.getattr(80).await, Err(Error::NotFound(_))));
+    assert_eq!(cluster.master.topology_calls(), 1);
+    live.set_down();
+    assert!(matches!(fs.refresh(file, 2).await, Err(Error::Io(_))));
+    assert!(cluster.meta[1].calls().is_empty());
+    assert_eq!(cluster.master.topology_calls(), 2);
+}
+
+#[tokio::test]
+async fn metastore_failover_replays_refresh_only_on_transport_errors() {
+    let cluster = Cluster::start(1, workers(1), 16).await;
+    let first = &cluster.meta[0];
+    let second = MockMetaStore::new();
+    let file = second.file(ROOT_INODE_ID, "f", MOUNT, "f", 10, 4);
+    second.overwrite(file, 12);
+    let (address, _task) = second.serve().await;
+    cluster.master.add_replica(address);
+    let fs = CacheFileSystem::connect(ClientConfig {
+        rpc_timeout_ms: 150,
+        ..cluster.config.clone()
+    })
+    .await
+    .unwrap();
+
+    // The first replica gives a definitive answer. Don't look for the
+    // missing inode on a different replica.
+    assert!(matches!(fs.refresh(file, 1).await, Err(Error::NotFound(_))));
+    assert!(second.calls().is_empty());
+    first.set_delay(Duration::from_secs(30));
+    let attr = fs.refresh(file, 1).await.unwrap();
+    assert_eq!((attr.file_version, attr.size), (2, 12));
+    assert_eq!(first.calls().len(), 2);
+    assert_eq!(second.calls(), [format!("refresh {file} expected=1")]);
+    assert_eq!(cluster.master.topology_calls(), 1);
+}
+
+#[tokio::test]
+async fn metastore_failover_never_restarts_a_dispatched_sync_import() {
+    let cluster = Cluster::start(1, workers(1), 16).await;
+    let first = &cluster.meta[0];
+    first.set_delay(Duration::from_secs(30));
+    let second = MockMetaStore::new();
+    let (address, _task) = second.serve().await;
+    cluster.master.add_replica(address);
+    let fs = CacheFileSystem::connect(ClientConfig {
+        rpc_timeout_ms: 150,
+        ..cluster.config.clone()
+    })
+    .await
+    .unwrap();
+    let error = fs.import(MOUNT, "train", true).await.unwrap_err();
+    assert_eq!(first.calls().len(), 1);
+    assert!(second.calls().is_empty());
+    assert!(matches!(error, Error::OutcomeUnknown(_)), "{error}");
+    assert_eq!(cluster.master.topology_calls(), 1);
+}
+
+#[tokio::test]
+async fn shard_reads_rotate_and_writes_prefer_the_recently_successful_replica() {
     let cluster = Cluster::start(1, workers(1), 16).await;
     let primary = &cluster.meta[0];
     let replica = MockMetaStore::new();
@@ -1462,13 +1538,14 @@ async fn shard_reads_rotate_and_recover_while_writes_use_primary() {
     }
     assert_eq!(primary.calls(), replica.calls());
     fs.import(MOUNT, "f", false).await.unwrap();
-    assert_eq!(primary.calls().len(), 2);
-    assert_eq!(replica.calls().len(), 1);
+    assert_eq!(primary.calls().len(), 1);
+    assert_eq!(replica.calls().len(), 2);
     replica.set_down();
     for _ in 0..2 {
         fs.lookup(ROOT_INODE_ID, "ds").await.unwrap();
     }
-    assert_eq!(cluster.master.topology_calls(), 2);
+    assert_eq!(cluster.master.topology_calls(), 1);
+    assert_eq!(primary.calls().len(), 3);
 }
 
 fn place_replica_pair(cluster: &Cluster) {

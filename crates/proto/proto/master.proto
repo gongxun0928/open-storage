@@ -148,9 +148,8 @@ message MetaRoute {
   // Inclusive `inode_id` range served by this MetaStore shard.
   uint64 inode_id_start = 1;
   uint64 inode_id_end = 2;
-  // Address of the shard's Raft leader.
-  string address = 3;
-  repeated string replica_addresses = 4;
+  // All endpoints of this shard. Any replica can forward to its leader.
+  repeated string replicas = 3;
 }
 
 message ClusterView {

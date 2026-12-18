@@ -446,6 +446,7 @@ fn copy_error(e: &Error) -> Error {
         Cancelled(s) => Cancelled(s.clone()),
         Protocol(s) => Protocol(s.clone()),
         Consensus(s) => Consensus(s.clone()),
+        OutcomeUnknown(s) => OutcomeUnknown(s.clone()),
         Internal(s) => Internal(s.clone()),
         Io(e) => Io(std::io::Error::new(e.kind(), e.to_string())),
     }

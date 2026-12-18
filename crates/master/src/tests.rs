@@ -609,6 +609,7 @@ async fn job_rpc_and_wal_recovery() {
 // The second listing page stays unavailable until the elected leader is shut down.
 #[derive(Clone, Default)]
 struct JobPeers {
+    imports: std::sync::Arc<parking_lot::Mutex<Vec<String>>>,
     release: std::sync::Arc<std::sync::atomic::AtomicBool>,
     loaded: std::sync::Arc<parking_lot::Mutex<Vec<(u64, std::net::SocketAddr)>>>,
 }
@@ -673,9 +674,29 @@ impl meta::meta_service_server::MetaService for JobPeers {
     }
     async fn import_page(
         &self,
-        _: Request<meta::ImportPageRequest>,
+        r: Request<meta::ImportPageRequest>,
     ) -> TestRpc<meta::ImportPageResponse> {
-        unreachable!()
+        open_proto::rpc::authorize_internal(
+            &r,
+            &open_common::config::InternalToken("test".into()),
+        )?;
+        let token = r.into_inner().page_token;
+        self.imports.lock().push(token.clone());
+        if token.is_empty() {
+            Ok(Response::new(meta::ImportPageResponse {
+                imported_files: 2,
+                next_page_token: "next".into(),
+                ..Default::default()
+            }))
+        } else if !self.release.load(std::sync::atomic::Ordering::SeqCst) {
+            Err(Status::unavailable("lost page response"))
+        } else {
+            Ok(Response::new(meta::ImportPageResponse {
+                imported_files: 1,
+                completed_dirs: 1,
+                ..Default::default()
+            }))
+        }
     }
     async fn import(&self, _: Request<meta::ImportRequest>) -> TestRpc<meta::ImportResponse> {
         unreachable!()
@@ -716,6 +737,71 @@ impl worker::worker_control_service_server::WorkerControlService for JobPeers {
         unreachable!()
     }
 }
+#[tokio::test]
+async fn import_retries_only_the_unacknowledged_page_on_a_replica() {
+    use job_service_client::JobServiceClient;
+    let first = JobPeers::default();
+    let second = JobPeers::default();
+    second
+        .release
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let mut addresses = Vec::new();
+    let mut servers = Vec::new();
+    for peer in [&first, &second] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        addresses.push(listener.local_addr().unwrap().to_string());
+        servers.push(tokio::spawn(
+            tonic::transport::Server::builder()
+                .add_service(meta::meta_service_server::MetaServiceServer::new(
+                    peer.clone(),
+                ))
+                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
+        ));
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = config(dir.path());
+    cfg.metastore_addrs = vec![addresses.join(",")];
+    let h = start(cfg).await.unwrap();
+    let url = format!("http://{}", h.addr());
+    MountServiceClient::connect(url.clone())
+        .await
+        .unwrap()
+        .create_mount(create("ds"))
+        .await
+        .unwrap();
+    let mut jobs = JobServiceClient::connect(url).await.unwrap();
+    let job = jobs
+        .submit_job(SubmitJobRequest {
+            kind: JobKind::Import.into(),
+            target_path: "/ds/train".into(),
+            recursive: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let query = GetJobStatusRequest { job_id: job.job_id };
+    let progress = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let info = jobs.get_job_status(query).await.unwrap().into_inner();
+            assert_ne!(info.state(), JobState::Failed, "{}", info.error);
+            if info.state() == JobState::Succeeded {
+                break info.progress.unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!((progress.imported_files, progress.completed_dirs), (3, 1));
+    assert_eq!(*first.imports.lock(), ["", "next"]);
+    assert_eq!(*second.imports.lock(), ["next"]);
+    h.shutdown().await.unwrap();
+    for server in servers {
+        server.abort();
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn elected_successor_finishes_checkpointed_job() {
     tokio::time::timeout(Duration::from_secs(20), async {
@@ -739,8 +825,13 @@ async fn elected_successor_finishes_checkpointed_job() {
         let mut cfg = config(dir.path());
         cfg.http_addr = Some("127.0.0.1:0".parse().unwrap());
         cfg.worker_timeout_ms = 60_000;
+        // The first address in the root shard is unreachable throughout.
+        let unused = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
         cfg.metastore_addrs = vec![
-            addr.clone(),
+            format!("{unused}, {addr}"),
             "meta-2, meta-2b,meta-2c".into(),
             "meta-3".into(),
             "meta-4".into(),
@@ -802,8 +893,7 @@ async fn elected_successor_finishes_checkpointed_job() {
         let mut covered = 0u128;
         for (route, address) in routes.iter().zip(&cfg.metastore_addrs) {
             let replicas: Vec<_> = address.split(',').map(str::trim).collect();
-            assert_eq!(route.address, replicas[0]);
-            assert_eq!(route.replica_addresses, replicas);
+            assert_eq!(route.replicas, replicas);
             assert_eq!(u128::from(route.inode_id_start), covered + 1);
             let width = u128::from(route.inode_id_end) - covered;
             assert!(width.abs_diff(u128::from(u64::MAX) / routes.len() as u128) <= 1);

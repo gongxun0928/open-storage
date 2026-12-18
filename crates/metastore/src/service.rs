@@ -2,6 +2,7 @@ use crate::{backend::*, tree::*};
 use open_common::{Error, ROOT_INODE_ID};
 use open_consensus::RaftNode;
 use open_consensus::openraft::{async_runtime::watch::WatchReceiver, raft::ReadPolicy};
+use open_proto::meta::{MetaRouter, Operation, transport_status};
 use open_proto::rpc::pb::{
     master::v1::{self as master, mount_service_client::MountServiceClient},
     metastore::v1::*,
@@ -94,6 +95,7 @@ pub struct Service {
     pub node: RaftNode<Store>,
     pub internal_token: open_common::config::InternalToken,
     pub masters: Vec<Channel>,
+    pub shards: MetaRouter,
     pub master_idx: std::sync::atomic::AtomicUsize,
     pub factory: UfsFactory,
     pub cache: parking_lot::RwLock<Cache>,
@@ -282,7 +284,7 @@ impl Service {
             }
         }
         let routes = routes.ok_or(last)?;
-        let mut clients = HashMap::new();
+        self.shards.retain(&routes);
         for name in parts {
             if parent.kind != InodeType::Directory as i32 {
                 return Err(Status::invalid_argument(format!(
@@ -290,27 +292,17 @@ impl Service {
                     parent.name
                 )));
             }
-            let route = routes
-                .iter()
-                .find(|r| (r.inode_id_start..=r.inode_id_end).contains(&parent.inode_id))
-                .ok_or_else(|| Status::unavailable("no shard for parent"))?;
-            let client = match clients.entry(&route.address) {
-                std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
-                std::collections::hash_map::Entry::Vacant(e) => {
-                    let channel = tonic::transport::Endpoint::from_shared(route.address.clone())
-                        .map_err(internal)?
-                        .timeout(std::time::Duration::from_secs(5))
-                        .connect_lazy();
-                    e.insert(meta_service_client::MetaServiceClient::new(channel))
-                }
-            };
-            parent = client
-                .lookup(LookupRequest {
-                    parent_id: parent.inode_id,
-                    name: name.to_owned(),
+            let parent_id = parent.inode_id;
+            parent = self
+                .shards
+                .call(&routes, parent_id, Operation::Read, |mut client| {
+                    let req = LookupRequest {
+                        parent_id,
+                        name: name.to_owned(),
+                    };
+                    async move { client.lookup(req).await }
                 })
-                .await?
-                .into_inner();
+                .await?;
         }
         Ok(parent)
     }
@@ -558,7 +550,7 @@ impl meta_service_server::MetaService for Service {
     async fn stat_path(&self, mut r: Request<StatPathRequest>) -> Rpc<InodeAttr> {
         let target = self.route(&mut r, true).await?;
         if let Target::Forward(mut client) = target {
-            return client.stat_path(r).await;
+            return client.stat_path(r).await.map_err(transport_status);
         }
         if matches!(target, Target::Leader) {
             let (index, applied) = self.stat_barrier().await?;
@@ -586,7 +578,7 @@ impl meta_service_server::MetaService for Service {
                 let Target::Follower(mut client) = target else {
                     unreachable!()
                 };
-                client.stat_path(r).await
+                client.stat_path(r).await.map_err(transport_status)
             }
             Err(e) => Err(e),
         };
@@ -595,7 +587,7 @@ impl meta_service_server::MetaService for Service {
     async fn get_attr(&self, mut r: Request<GetAttrRequest>) -> Rpc<InodeAttr> {
         let target = self.target(&mut r, true).await?;
         if let Target::Forward(mut client) = target {
-            return client.get_attr(r).await;
+            return client.get_attr(r).await.map_err(transport_status);
         }
         let local = self.local()?;
         local.finish(local.get_attr(r).await)
@@ -603,7 +595,7 @@ impl meta_service_server::MetaService for Service {
     async fn lookup(&self, mut r: Request<LookupRequest>) -> Rpc<InodeAttr> {
         let target = self.target(&mut r, true).await?;
         if let Target::Forward(mut client) = target {
-            return client.lookup(r).await;
+            return client.lookup(r).await.map_err(transport_status);
         }
         let local = self.local()?;
         local.finish(local.lookup(r, target).await)
@@ -611,7 +603,7 @@ impl meta_service_server::MetaService for Service {
     async fn read_dir(&self, mut r: Request<ReadDirRequest>) -> Rpc<ReadDirResponse> {
         let target = self.target(&mut r, true).await?;
         if let Target::Forward(mut client) = target {
-            return client.read_dir(r).await;
+            return client.read_dir(r).await.map_err(transport_status);
         }
         let local = self.local()?;
         local.finish(local.read_dir(r, target).await)
@@ -619,7 +611,7 @@ impl meta_service_server::MetaService for Service {
     async fn import(&self, mut r: Request<ImportRequest>) -> Rpc<ImportResponse> {
         let target = self.target(&mut r, false).await?;
         if let Target::Forward(mut client) = target {
-            return client.import(r).await;
+            return client.import(r).await.map_err(transport_status);
         }
         let local = self.local()?;
         local.finish(local.import(r).await)
@@ -627,7 +619,7 @@ impl meta_service_server::MetaService for Service {
     async fn import_page(&self, mut r: Request<ImportPageRequest>) -> Rpc<ImportPageResponse> {
         open_proto::rpc::authorize_internal(&r, &self.internal_token)?;
         if let Target::Forward(mut client) = self.target(&mut r, false).await? {
-            return client.import_page(r).await;
+            return client.import_page(r).await.map_err(transport_status);
         }
         let local = self.local()?;
         local.finish(local.import_page(r).await)
@@ -635,7 +627,7 @@ impl meta_service_server::MetaService for Service {
     async fn refresh(&self, mut r: Request<RefreshRequest>) -> Rpc<InodeAttr> {
         let target = self.target(&mut r, false).await?;
         if let Target::Forward(mut client) = target {
-            return client.refresh(r).await;
+            return client.refresh(r).await.map_err(transport_status);
         }
         let local = self.local()?;
         local.finish(local.refresh(r).await)
@@ -746,7 +738,7 @@ impl Local<'_> {
                     .map_err(status)?
                     .filter(|root| root.mount == m.mount_id)
                 else {
-                    return client.clone().lookup(r).await;
+                    return client.clone().lookup(r).await.map_err(transport_status);
                 };
                 (*root).clone()
             } else {
@@ -756,7 +748,7 @@ impl Local<'_> {
             n
         } else {
             if let Target::Follower(mut client) = target {
-                return client.lookup(r).await;
+                return client.lookup(r).await.map_err(transport_status);
             }
             let dir = self.inode(req.parent_id).map_err(status)?;
             if dir.version != 0 {
@@ -800,7 +792,7 @@ impl Local<'_> {
                         .map_err(status)?
                         .filter(|root| root.mount == m.mount_id)
                     else {
-                        return client.clone().read_dir(r).await;
+                        return client.clone().read_dir(r).await.map_err(transport_status);
                     };
                     (*root).clone()
                 } else {
@@ -836,7 +828,7 @@ impl Local<'_> {
                 let Target::Follower(mut client) = target else {
                     unreachable!()
                 };
-                return client.read_dir(r).await;
+                return client.read_dir(r).await.map_err(transport_status);
             }
             crate::lazy::Listing::Ready(bound) => bound,
         };
