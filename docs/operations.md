@@ -150,6 +150,8 @@ open-store fuse --master http://10.0.0.100:9000 --mountpoint /mnt/open-store --a
 
 单进程 `open-store all-in-one` 只用于开发与冒烟：所有角色同进程、单选民 Raft、每 Worker 一块盘。它同样接受 `--metrics-addr`，端点上的指标是进程内所有 Worker 之和。
 
+同一数据目录内，`all-in-one` 按 `worker-N` 目录序号分配稳定的 `all-in-one/worker-N` 注册键。重新启动时 TCP 端口可以改变。减少 `--workers` 会在启动时移除超出数量的本地成员并重排槽位，保留它们的磁盘目录。之后增加数量时，重新加入的成员会获得新的 ID。独立部署的 Worker 仍由运维人员显式移除。验证结果见[一体化重启测试](worker-restart.md#一体化重启与扩缩容)。
+
 ### 2.4 systemd
 
 ```ini

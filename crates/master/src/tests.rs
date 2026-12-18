@@ -313,6 +313,74 @@ async fn mount_revisions_and_cluster_views() {
     h.shutdown().await.unwrap();
 }
 #[tokio::test]
+async fn embedded_workers_follow_their_directory_across_restarts_and_resize() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = config(dir.path());
+    cfg.worker_timeout_ms = 60_000;
+    let mut previous = Vec::new();
+    let mut table = None;
+    for (round, count) in [1, 1, 3, 3, 1, 2].into_iter().enumerate() {
+        let mut workers = vec![open_common::WorkerConfig::default(); count];
+        let h = start_embedded(cfg.clone(), &mut workers).await.unwrap();
+        let mut client = ClusterServiceClient::connect(format!("http://{}", h.addr()))
+            .await
+            .unwrap();
+        let mut ids = Vec::new();
+        for (i, worker) in workers.into_iter().enumerate() {
+            let addr = format!("127.0.0.1:{}", 10000 + 10 * round + i);
+            let response = client
+                .register_worker(open_proto::rpc::internal_request(
+                    RegisterWorkerRequest {
+                        data_addr: addr.clone(),
+                        worker_key: worker.worker_key,
+                        ..Default::default()
+                    },
+                    &cfg.internal_token,
+                ))
+                .await
+                .unwrap()
+                .into_inner();
+            let id = response.worker_id;
+            let view = response.view.unwrap();
+            assert!(
+                view.workers
+                    .iter()
+                    .any(|w| w.worker_id == id && w.data_addr == addr)
+            );
+            ids.push(id);
+        }
+        let members = client
+            .list_workers(ListWorkersRequest {})
+            .await
+            .unwrap()
+            .into_inner()
+            .workers;
+        assert_eq!(members.len(), count);
+        let kept = count.min(previous.len());
+        assert_eq!(ids[..kept], previous[..kept]);
+        let current = client
+            .get_topology(GetTopologyRequest {})
+            .await
+            .unwrap()
+            .into_inner()
+            .slot_table
+            .unwrap();
+        assert!(
+            current
+                .entries
+                .iter()
+                .all(|slot| ids.contains(&slot.primary))
+        );
+        if count == previous.len() {
+            assert_eq!(Some(&current), table.as_ref());
+        }
+        previous = ids;
+        table = Some(current);
+        h.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn snapshot_followed_by_wal_recovery() {
     use open_consensus::{StateStore, openraft::RaftSnapshotBuilder};
     let dir = tempfile::tempdir().unwrap();
