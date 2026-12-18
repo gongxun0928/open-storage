@@ -131,6 +131,7 @@ pub struct BlockKey {
    - `Import` 任务支持绝对路径。Master 在提交时将挂载名解析为固定 ID，按页调用 MetaStore 的内部 `ImportPage`，把游标和计数一起保存到任务检查点。该任务无需 Worker。
 2. **`metastore.proto`**：
    - `MetaService`：`StatPath` / `Lookup` / `GetAttr` / `ReadDir` / `Import` / `ImportPage` / `Refresh(inode_id, expected_version)`
+   - `MetaRoute` 用一个 inode 区间和一份副本列表描述分片。SDK、Master 任务和 MetaStore 共用[副本选择与重试规则](metastore-failover.md)。写入由当前 Leader 提交。
    - SDK 用一次 `StatPath` 查询完整路径。路径离开根分片后，由服务端按父目录所在分片转发 `Lookup`。
    - `ReadDir` 只返回已列举范围内的直接子项。惰性列举与主动导入共享批量写入逻辑，只有主动遍历完成的目录才持久化完成标记。
 3. **`worker.proto`**：

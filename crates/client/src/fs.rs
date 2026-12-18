@@ -14,7 +14,11 @@ use open_common::{
     BlockIdx, ClientConfig, Error, FileVersion, InodeId, MountConfig, MountId, ROOT_INODE_ID,
     Result, UfsCredentials,
 };
-use open_proto::{frame::ReadBlockReq, rpc::pb::worker::v1::BlockMeta};
+use open_proto::{
+    frame::ReadBlockReq,
+    meta::{MetaRouter, Operation},
+    rpc::pb::worker::v1::BlockMeta,
+};
 use parking_lot::RwLock;
 use tonic::transport::Channel;
 
@@ -23,7 +27,6 @@ use crate::{
     MountInfo,
     data::DataPlane,
     master::MasterClient,
-    meta::MetaRouter,
     pb::metastore::v1::{
         self as metastore, GetAttrRequest, ImportRequest, LookupRequest, ReadDirRequest,
         RefreshRequest, meta_service_client::MetaServiceClient,
@@ -57,8 +60,7 @@ impl Inner {
         let topology = Arc::new(self.master.topology().await?);
         self.data
             .retain(|data_addr| topology.names_worker(data_addr));
-        self.meta
-            .retain(|address| topology.names_meta_store(address));
+        self.meta.retain(topology.meta_routes());
         *self.topology.write() = topology;
         Ok(())
     }
@@ -81,79 +83,42 @@ impl Inner {
         Arc::ptr_eq(&*self.topology.read(), topology)
     }
 
-    /// Calls the MetaStore shard serving `inode_id`.
-    ///
-    /// The shard is the one the cached topology names. When it does not answer
-    /// (its leader moved, the shard was split) the topology is loaded afresh
-    /// and the call is repeated against whichever shard is named then.
+    /// Exhaust the shard before asking the Master for a new topology.
+    /// A dispatched synchronous import with an unknown outcome is terminal.
     async fn meta<M>(
         &self,
         inode_id: InodeId,
-        read: bool,
+        op: Operation,
         call: impl Fn(MetaServiceClient<Channel>) -> BoxFuture<'static, Answer<M>>,
     ) -> Result<M> {
-        let topology = self.topology();
-        let mut refreshed = false;
-        for attempt in 0..2 {
-            let view = if attempt == 0 {
-                topology.clone()
-            } else {
-                self.topology()
-            };
-            if let Some(route) = view.meta_routes().iter().find(|r| r.serves(inode_id)) {
-                let addresses =
-                    if read && self.meta.follower_reads && route.replica_addresses.len() > 1 {
-                        route.replica_addresses.as_slice()
-                    } else {
-                        std::slice::from_ref(&route.address)
-                    };
-                let start = if addresses.len() > 1 {
-                    self.meta
-                        .rotation
-                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-                } else {
-                    0
-                };
-                for offset in 0..addresses.len() {
-                    let address = &addresses[start.wrapping_add(offset) % addresses.len()];
-                    match self.meta_shard(address, &call).await {
-                        Err(Error::Io(_)) if attempt == 0 || offset + 1 < addresses.len() => {
-                            if !refreshed {
-                                self.recover_topology(&view).await;
-                                refreshed = true;
-                            }
-                        }
-                        result => return result,
-                    }
-                }
-            } else if !refreshed {
+        let view = self.topology();
+        let result = self
+            .meta
+            .call(view.meta_routes(), inode_id, op, &call)
+            .await;
+        let result = match result {
+            Err(e) if e.code() == tonic::Code::Unavailable => {
                 self.recover_topology(&view).await;
-                refreshed = true;
+                self.meta
+                    .call(self.topology().meta_routes(), inode_id, op, call)
+                    .await
             }
-        }
-        Err(rpc::unreachable(format!(
-            "no MetaStore serves inode {inode_id}"
-        )))
-    }
-
-    async fn meta_shard<M>(
-        &self,
-        address: &str,
-        call: &impl Fn(MetaServiceClient<Channel>) -> BoxFuture<'static, Answer<M>>,
-    ) -> Result<M> {
-        let client = self.meta.client(address).await?;
-        let peer = format!("metastore at {address}");
-        rpc::within(self.meta.limit, &peer, call(client)).await
+            result => result,
+        };
+        result.map_err(|e| match (op, e.code()) {
+            (Operation::Import, tonic::Code::Unknown) => Error::OutcomeUnknown(e.message().into()),
+            _ => rpc::refused(e, "MetaStore"),
+        })
     }
 
     /// One `MetaService` call whose answer describes an inode.
     async fn inode_attr(
         &self,
         inode_id: InodeId,
-        read: bool,
+        op: Operation,
         call: impl Fn(MetaServiceClient<Channel>) -> BoxFuture<'static, Answer<metastore::InodeAttr>>,
     ) -> Result<InodeAttr> {
-        self.meta(inode_id, read, call)
+        self.meta(inode_id, op, call)
             .await
             .and_then(InodeAttr::from_wire)
     }
@@ -162,7 +127,7 @@ impl Inner {
     /// refresh and hands back its attributes, at version `expected_version` or
     /// later.
     async fn refresh(&self, inode_id: InodeId, expected_version: FileVersion) -> Result<InodeAttr> {
-        self.inode_attr(inode_id, false, move |mut client| {
+        self.inode_attr(inode_id, Operation::Refresh, move |mut client| {
             boxed(async move {
                 client
                     .refresh(RefreshRequest {
@@ -267,7 +232,15 @@ impl CacheFileSystem {
         .await?;
         let inner = Inner {
             master,
-            meta: MetaRouter::new(Duration::from_millis(config.rpc_timeout_ms)),
+            meta: MetaRouter::new(
+                Duration::from_millis(config.rpc_timeout_ms),
+                std::env::var("OPEN_STORE_META_CHANNELS")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .filter(|&n| n > 0)
+                    .unwrap_or(4),
+                std::env::var("OPEN_STORE_FOLLOWER_READ").as_deref() != Ok("0"),
+            ),
             // Shared budget for speculative block payloads, in KiB.
             read_ahead: Arc::new(tokio::sync::Semaphore::new(256 * 1024)),
             failed_workers: Default::default(),
@@ -336,7 +309,9 @@ impl CacheFileSystem {
     /// when `recursive` is set.
     ///
     /// The mount's directory hangs off the root, so the request goes to the
-    /// shard serving the root.
+    /// shard serving the root. If the reply is lost, the request may have
+    /// applied multiple pages. Check the namespace on [Error::OutcomeUnknown]
+    /// before starting another import.
     pub async fn import(
         &self,
         mount_id: MountId,
@@ -345,7 +320,7 @@ impl CacheFileSystem {
     ) -> Result<ImportStats> {
         let ufs_rel_path = ufs_rel_path.to_owned();
         self.inner
-            .meta(ROOT_INODE_ID, false, move |mut client| {
+            .meta(ROOT_INODE_ID, Operation::Import, move |mut client| {
                 let ufs_rel_path = ufs_rel_path.clone();
                 boxed(async move {
                     client
@@ -379,7 +354,7 @@ impl CacheFileSystem {
     pub async fn lookup(&self, parent_id: InodeId, name: &str) -> Result<InodeAttr> {
         let name = name.to_owned();
         self.inner
-            .inode_attr(parent_id, true, move |mut client| {
+            .inode_attr(parent_id, Operation::Read, move |mut client| {
                 let name = name.clone();
                 boxed(async move { client.lookup(LookupRequest { parent_id, name }).await })
             })
@@ -388,7 +363,7 @@ impl CacheFileSystem {
 
     pub async fn getattr(&self, inode_id: InodeId) -> Result<InodeAttr> {
         self.inner
-            .inode_attr(inode_id, true, move |mut client| {
+            .inode_attr(inode_id, Operation::Read, move |mut client| {
                 boxed(async move { client.get_attr(GetAttrRequest { inode_id }).await })
             })
             .await
@@ -407,14 +382,12 @@ impl CacheFileSystem {
     /// [`CacheFileSystem::resolve_path`].
     pub async fn stat(&self, path: &str) -> Result<InodeAttr> {
         self.inner
-            .inode_attr(ROOT_INODE_ID, true, |mut client| {
+            .inode_attr(ROOT_INODE_ID, Operation::Read, |mut client| {
                 let path = path.to_owned();
                 let root_shard_end = self
                     .inner
                     .topology()
-                    .meta_routes()
-                    .iter()
-                    .find(|route| route.serves(ROOT_INODE_ID))
+                    .meta_route(ROOT_INODE_ID)
                     .map_or(0, |route| route.inode_id_end);
                 boxed(async move {
                     client
@@ -463,7 +436,7 @@ impl CacheFileSystem {
     ) -> Result<DirPage> {
         let page_token = page_token.to_owned();
         self.inner
-            .meta(dir_id, true, move |mut client| {
+            .meta(dir_id, Operation::Read, move |mut client| {
                 let page_token = page_token.clone();
                 boxed(async move {
                     client
@@ -499,7 +472,7 @@ impl CacheFileSystem {
     ) -> Result<DirPlusPage> {
         let page_token = page_token.to_owned();
         self.inner
-            .meta(dir_id, true, move |mut client| {
+            .meta(dir_id, Operation::Read, move |mut client| {
                 let page_token = page_token.clone();
                 boxed(async move {
                     client

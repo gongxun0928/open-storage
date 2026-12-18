@@ -58,22 +58,7 @@ pub struct WorkerInfo {
     pub data_addr: String,
 }
 
-/// The inode range one MetaStore shard serves.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MetaRoute {
-    /// Both ends inclusive.
-    pub inode_id_start: InodeId,
-    pub inode_id_end: InodeId,
-    /// Address of the shard.
-    pub address: String,
-    pub replica_addresses: Vec<String>,
-}
-
-impl MetaRoute {
-    pub fn serves(&self, inode_id: InodeId) -> bool {
-        self.inode_id_start <= inode_id && inode_id <= self.inode_id_end
-    }
-}
+pub use master::MetaRoute;
 
 /// One `GetTopology` snapshot.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -119,24 +104,14 @@ impl Topology {
         addresses
     }
 
-    /// Address of the MetaStore shard serving `inode_id`.
-    pub fn meta_store(&self, inode_id: InodeId) -> Option<&str> {
-        self.meta_routes
-            .iter()
-            .find(|route| route.serves(inode_id))
-            .map(|route| route.address.as_str())
+    pub fn meta_route(&self, inode_id: InodeId) -> Option<&MetaRoute> {
+        self.meta_routes.iter().find(|route| route.serves(inode_id))
     }
 
     pub(crate) fn names_worker(&self, data_addr: &str) -> bool {
         self.workers
             .values()
             .any(|worker| worker.data_addr == data_addr)
-    }
-
-    pub(crate) fn names_meta_store(&self, address: &str) -> bool {
-        self.meta_routes.iter().any(|route| {
-            route.address == address || route.replica_addresses.iter().any(|a| a == address)
-        })
     }
 }
 
@@ -161,16 +136,7 @@ impl From<master::GetTopologyResponse> for Topology {
                     )
                 })
                 .collect(),
-            meta_routes: response
-                .meta_routes
-                .into_iter()
-                .map(|route| MetaRoute {
-                    inode_id_start: route.inode_id_start,
-                    inode_id_end: route.inode_id_end,
-                    address: route.address,
-                    replica_addresses: route.replica_addresses,
-                })
-                .collect(),
+            meta_routes: response.meta_routes,
         }
     }
 }
@@ -207,10 +173,9 @@ mod tests {
 
     fn route(inode_id_start: InodeId, inode_id_end: InodeId, address: &str) -> master::MetaRoute {
         master::MetaRoute {
-            replica_addresses: Vec::new(),
             inode_id_start,
             inode_id_end,
-            address: address.to_owned(),
+            replicas: vec![address.to_owned()],
         }
     }
 
@@ -280,7 +245,11 @@ mod tests {
             (101, "b:9100"),
             (u64::MAX, "b:9100"),
         ] {
-            assert_eq!(topology.meta_store(inode), Some(address), "inode {inode}");
+            assert_eq!(
+                topology.meta_route(inode).unwrap().replicas,
+                [address],
+                "inode {inode}"
+            );
         }
 
         // A slot whose primary is not a live worker has nobody to read from.
@@ -296,6 +265,6 @@ mod tests {
             }
         }
         assert!(orphans > 0);
-        assert_eq!(topology.meta_store(1), None);
+        assert_eq!(topology.meta_route(1), None);
     }
 }

@@ -34,6 +34,10 @@ pub enum Error {
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
 
+    /// The server may have applied some or all of the operation.
+    #[error("outcome unknown: {0}")]
+    OutcomeUnknown(String),
+
     #[error("internal error: {0}")]
     Internal(String),
 }

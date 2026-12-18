@@ -1386,3 +1386,103 @@ pub(crate) mod snapshot;
 
 #[cfg(target_os = "linux")]
 mod capacity;
+
+#[tokio::test]
+async fn stat_path_fails_over_inside_the_remote_parent_shard() {
+    use cluster_service_server::{ClusterService, ClusterServiceServer};
+    struct Routes(Vec<MetaRoute>);
+    type Rpc<T> = std::result::Result<Response<T>, Status>;
+    #[tonic::async_trait]
+    impl ClusterService for Routes {
+        async fn get_topology(&self, _: Request<GetTopologyRequest>) -> Rpc<GetTopologyResponse> {
+            Ok(Response::new(GetTopologyResponse {
+                meta_routes: self.0.clone(),
+                ..Default::default()
+            }))
+        }
+        async fn list_workers(&self, _: Request<ListWorkersRequest>) -> Rpc<ListWorkersResponse> {
+            unreachable!()
+        }
+        async fn remove_worker(
+            &self,
+            _: Request<RemoveWorkerRequest>,
+        ) -> Rpc<RemoveWorkerResponse> {
+            unreachable!()
+        }
+        async fn register_worker(
+            &self,
+            _: Request<RegisterWorkerRequest>,
+        ) -> Rpc<RegisterWorkerResponse> {
+            unreachable!()
+        }
+        async fn heartbeat(&self, _: Request<HeartbeatRequest>) -> Rpc<ClusterView> {
+            unreachable!()
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut cfg = MetaStoreConfig {
+        listen_addr: "127.0.0.1:0".parse().unwrap(),
+        backend: MetaBackend::Memory,
+        data_dir: dir.path().join("root"),
+        master_addr: format!("http://{}", listener.local_addr().unwrap()),
+        ..Default::default()
+    };
+    cfg.raft.peers.insert(1, cfg.listen_addr);
+    let factory = |bytes: &'static [u8]| -> UfsFactory {
+        let ufs = Arc::new(open_ufs::MockUfs::new());
+        ufs.put("dir/file", bytes);
+        Arc::new(move |_| Ok(ufs.clone()))
+    };
+    let root = start_with_ufs_factory(cfg.clone(), factory(b"root"))
+        .await
+        .unwrap();
+    cfg.data_dir = dir.path().join("remote");
+    let remote = start_with_ufs_factory(cfg, factory(b"remote"))
+        .await
+        .unwrap();
+    let dead = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let routes = Routes(vec![
+        MetaRoute {
+            inode_id_start: 1,
+            inode_id_end: 1,
+            replicas: vec![root.addr().to_string()],
+        },
+        MetaRoute {
+            inode_id_start: 2,
+            inode_id_end: u64::MAX,
+            replicas: vec![dead.to_string(), remote.addr().to_string()],
+        },
+    ]);
+    let server = tokio::spawn(
+        tonic::transport::Server::builder()
+            .add_service(MountServiceServer::new(Registry::default()))
+            .add_service(ClusterServiceServer::new(routes))
+            .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
+    );
+    // Both stores have a mount root at inode 2, with different file contents.
+    let stat = |root_shard_end| StatPathRequest {
+        path: "/models/dir/file".into(),
+        root_shard_end,
+    };
+    let mut high = MetaServiceClient::connect(format!("http://{}", remote.addr()))
+        .await
+        .unwrap();
+    assert_eq!(high.stat_path(stat(0)).await.unwrap().into_inner().size, 6);
+    let mut low = MetaServiceClient::connect(format!("http://{}", root.addr()))
+        .await
+        .unwrap();
+    assert_eq!(low.stat_path(stat(0)).await.unwrap().into_inner().size, 4);
+    assert_eq!(low.stat_path(stat(1)).await.unwrap().into_inner().size, 6);
+    remote.shutdown().await.unwrap();
+    assert_eq!(
+        low.stat_path(stat(1)).await.unwrap_err().code(),
+        tonic::Code::Unavailable
+    );
+    root.shutdown().await.unwrap();
+    server.abort();
+}

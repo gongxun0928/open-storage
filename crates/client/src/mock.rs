@@ -233,10 +233,9 @@ impl MockMaster {
         registry.view.meta_routes = routes
             .iter()
             .map(|&(start, end, ref address)| master::MetaRoute {
-                replica_addresses: Vec::new(),
                 inode_id_start: start,
                 inode_id_end: end,
-                address: address.clone(),
+                replicas: vec![address.clone()],
             })
             .collect();
     }
@@ -244,7 +243,7 @@ impl MockMaster {
     pub fn add_replica(&self, address: String) {
         let mut r = self.0.lock();
         let route = &mut r.view.meta_routes[0];
-        route.replica_addresses = vec![route.address.clone(), address];
+        route.replicas.push(address);
     }
 
     /// How often `GetTopology` was called.

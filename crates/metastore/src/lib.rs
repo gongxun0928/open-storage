@@ -157,6 +157,7 @@ async fn start_configured(
         node: node.clone(),
         db,
         masters,
+        shards: open_proto::meta::MetaRouter::new(Duration::from_secs(5), 1, allow_follower),
         internal_token: config.internal_token,
         master_idx: std::sync::atomic::AtomicUsize::new(0),
         factory,

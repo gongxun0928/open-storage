@@ -24,7 +24,6 @@ mod data;
 mod fs;
 mod job;
 mod master;
-mod meta;
 mod reader;
 mod rpc;
 mod topology;
