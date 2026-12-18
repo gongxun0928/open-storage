@@ -34,7 +34,7 @@ impl PeerBlockReader for PeerClient {
             let mut stream = TcpStream::connect(addr).await?;
             let _ = stream.set_nodelay(true);
             Frame {
-                flags: FLAG_LOCAL_ONLY | FLAG_CRC32 | FLAG_CANCEL_ON_EOF,
+                flags: FLAG_LOCAL_ONLY | FLAG_CRC32,
                 request_id: 1,
                 payload: Payload::ReadBlockReq(ReadBlockReq {
                     block: meta.block().clone(),

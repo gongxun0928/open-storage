@@ -32,7 +32,7 @@ pub struct BlockKey {
 - HRW 选盘沿用 20 字节的大端逻辑地址。
   `inode_id.to_be_bytes()[0..8] || file_version.to_be_bytes()[0..8] || block_idx.to_be_bytes()[0..4]`
 
-元数据回退后，两个不同的对象版本可能共用同一个逻辑地址。[Worker 缓存键](../crates/fetch/src/identity.rs)在逻辑地址后追加 32 字节内容标识。磁盘布局 2 的键共 52 字节，内存缓存、落盘、并发回源合并、预读、复制与 Free 均使用完整键。
+元数据回退后，两个不同的对象版本可能共用同一个逻辑地址。[Worker 缓存键](../crates/fetch/src/identity.rs)在逻辑地址后追加 32 字节内容标识。磁盘布局 v1 的键共 52 字节，内存缓存、落盘、并发回源合并、预读、复制与 Free 均使用完整键。
 
 - Worker 根据挂载表中的挂载 ID、endpoint、region、bucket 和 prefix 计算来源摘要。凭据不参与摘要，挂载修订号在读前单独验证。
 - 内容标识以 SHA-256 覆盖来源摘要、相对对象路径、ETag、文件长度和块大小。两层摘要各有域标记，整数使用大端编码，字符串带 8 字节长度。该标识依赖 UFS 的 ETag 语义，不对文件正文做哈希。
@@ -100,7 +100,7 @@ pub struct BlockKey {
  0      2      3      4      5            13           17           20
 +------+------+------+------+------------+------------+------------+
 |Magic | Ver  | Type |Flags | RequestId  | PayloadLen |  Reserved  |
-|0x4F53| 0x02 |  u8  |  u8  |    u64     |    u32     |  3 bytes   |
+|0x4F53| 0x01 |  u8  |  u8  |    u64     |    u32     |  3 bytes   |
 +------+------+------+------+------------+------------+------------+
 |                       Payload (PayloadLen bytes)                 |
 +------------------------------------------------------------------+
@@ -111,7 +111,7 @@ pub struct BlockKey {
   - `FLAG_LOCAL_ONLY = 0x01`：Peer 跨节点回源强制携带；服务端**仅查本地已提交块**，若未命中或同 key 有在途回源 flight，必须立即返回 `Status::Miss`（彻底杜绝 A↔B 互等死锁）。
   - `FLAG_CRC32 = 0x02`：帧尾附带 4 字节 IEEE CRC32（覆盖帧头 + Payload）。
 - **FrameType**：
-  - `1 = ReadBlockReq` 使用 `prost` 编码，携带与后台任务共用的 [BlockMeta](../crates/proto/proto/worker.proto)，以及块内偏移、请求长度、超时和 `expected_content_id`。SDK 将该标识留空。Peer 发送自己计算的标识，接收端独立计算并核对，不一致时返回 Miss。成功响应必须与请求等长。超时由请求时限与 Worker 上限共同决定。SDK 和 Peer 的串行读设置 `FLAG_CANCEL_ON_EOF`，写端关闭即取消当前请求。允许流水线或半关闭写端后等待响应的客户端须清除此标志，Worker 按请求顺序响应。
+  - `1 = ReadBlockReq` 使用 `prost` 编码，携带与后台任务共用的 [BlockMeta](../crates/proto/proto/worker.proto)，以及块内偏移、请求长度、超时和 `expected_content_id`。SDK 将该标识留空。Peer 发送自己计算的标识，接收端独立计算并核对，不一致时返回 Miss。成功响应必须与请求等长。超时由请求时限与 Worker 上限共同决定。每条连接一次只处理一个请求。SDK 和 Peer 等待读取完成后再发送下一个请求。写端关闭即取消在途读取。
   - `2 = ReadBlockRespHeader`：包含 `status: FrameStatus`、`expected_len: u32`。
   - `3 = DataChunk`：原始字节块（零拷贝 `Bytes`，单帧 Payload 上限 `4 MiB`）。
   - `4 = ReadBlockEnd`：明确终止帧，包含 `final_status: FrameStatus` 与 `total_bytes_sent: u32`。**接收方只有收到 `ReadBlockEnd(Ok)` 且字节数等于 `expected_len` 才视为成功完成**，防止 TCP 连接提前断开被误判为成功 EOF。

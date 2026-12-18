@@ -1,16 +1,13 @@
-//! Version 2 data-plane frames. A TCP EOF never terminates a successful read.
+//! V1 serves one request at a time per connection. EOF cancels an outstanding read.
 use crate::rpc::pb::worker::v1::BlockMeta;
 use bytes::{Bytes, BytesMut};
 use prost::Message;
 use std::io::{self, ErrorKind};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-const VERSION: u8 = 2;
+const VERSION: u8 = 1;
 pub const FLAG_LOCAL_ONLY: u8 = 1;
 pub const FLAG_CRC32: u8 = 2;
-/// Sequential request: closing the write side cancels this read. Clients using
-/// write-half-close to delimit requests, or pipelining frames, leave this unset.
-pub const FLAG_CANCEL_ON_EOF: u8 = 4;
 pub const MAX_PAYLOAD: usize = 4 << 20;
 pub const HEADER_LEN: usize = 20;
 
@@ -142,6 +139,9 @@ impl Frame {
         let kind =
             FrameType::try_from(i32::from(h[3])).map_err(|_| invalid("unknown frame type"))?;
         let flags = h[4];
+        if flags & !(FLAG_LOCAL_ONLY | FLAG_CRC32) != 0 {
+            return Err(invalid("unknown frame flags"));
+        }
         let request_id = u64::from_be_bytes(h[5..13].try_into().unwrap());
         let len = u32::from_be_bytes(h[13..17].try_into().unwrap()) as usize;
         if len > MAX_PAYLOAD {
@@ -265,9 +265,27 @@ pub async fn read_block(
 mod tests {
     use super::*;
     #[tokio::test]
-    async fn reject_unpinned_v1_frames() {
+    async fn read_requires_a_typed_block() {
+        let mut wire = vec![0; HEADER_LEN];
+        wire[..4].copy_from_slice(&[0x4f, 0x53, 1, FrameType::ReadBlockReq as u8]);
+        wire[16] = 2;
+        wire.extend_from_slice(&[0x08, 1]); // field 1 is a message, never a scalar
+        assert_eq!(
+            Frame::read_from(&mut &wire[..]).await.unwrap_err().kind(),
+            ErrorKind::InvalidData
+        );
+    }
+
+    #[tokio::test]
+    async fn reject_unknown_version_and_flags() {
         let mut wire = [0; HEADER_LEN];
-        wire[..4].copy_from_slice(&[0x4f, 0x53, 1, FrameType::Ping as u8]);
+        wire[..4].copy_from_slice(&[0x4f, 0x53, 0xff, FrameType::Ping as u8]);
+        assert_eq!(
+            Frame::read_from(&mut &wire[..]).await.unwrap_err().kind(),
+            ErrorKind::InvalidData
+        );
+        wire[2] = VERSION;
+        wire[4] = 0x80;
         assert_eq!(
             Frame::read_from(&mut &wire[..]).await.unwrap_err().kind(),
             ErrorKind::InvalidData
@@ -308,7 +326,7 @@ mod tests {
             };
             let mut wire = vec![];
             frame.write_to(&mut wire).await.unwrap();
-            assert_eq!(&wire[..5], &[0x4f, 0x53, 2, [1, 3, 2, 4, 5, 6][i], 3]);
+            assert_eq!(&wire[..5], &[0x4f, 0x53, 1, [1, 3, 2, 4, 5, 6][i], 3]);
             assert_eq!(Frame::read_from(&mut &wire[..]).await.unwrap(), frame);
             wire[5] ^= 1;
             assert_eq!(

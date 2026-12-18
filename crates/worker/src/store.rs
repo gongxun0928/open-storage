@@ -20,7 +20,7 @@ use xxhash_rust::xxh3::Xxh3;
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 struct Key(CacheKey);
-const LAYOUT_VERSION: u32 = 2;
+const LAYOUT_VERSION: u32 = 1;
 const KEY_LEN: usize = BlockKey::ENCODED_LEN + 32;
 impl Hash for Key {
     fn hash<H: Hasher>(&self, h: &mut H) {
@@ -74,6 +74,23 @@ impl Code for Value {
 struct Meta {
     disk_id: Uuid,
     layout_version: u32,
+    key_bytes: usize,
+}
+
+impl Meta {
+    fn decode(bytes: &[u8]) -> Result<Self> {
+        let meta: Self = serde_json::from_slice(bytes).map_err(|e| {
+            if e.is_data() {
+                Error::Unsupported(format!("invalid disk.meta: {e}"))
+            } else {
+                Error::InvalidArgument(e.to_string())
+            }
+        })?;
+        if meta.layout_version != LAYOUT_VERSION || meta.key_bytes != KEY_LEN {
+            return Err(Error::Unsupported("unexpected cache format".into()));
+        }
+        Ok(meta)
+    }
 }
 
 fn identity(path: &Path) -> Result<(DiskId, File)> {
@@ -82,12 +99,12 @@ fn identity(path: &Path) -> Result<(DiskId, File)> {
     dir.try_lock().map_err(|e| Error::Io(e.into()))?;
     let path_meta = path.join("disk.meta");
     let meta = match fs::read(&path_meta) {
-        Ok(bytes) => serde_json::from_slice::<Meta>(&bytes)
-            .map_err(|e| Error::InvalidArgument(e.to_string()))?,
+        Ok(bytes) => Meta::decode(&bytes)?,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             let meta = Meta {
                 disk_id: Uuid::new_v4(),
                 layout_version: LAYOUT_VERSION,
+                key_bytes: KEY_LEN,
             };
             let tmp = path.join("disk.meta.tmp");
             let mut file = File::create(&tmp)?;
@@ -99,12 +116,6 @@ fn identity(path: &Path) -> Result<(DiskId, File)> {
         }
         Err(e) => return Err(e.into()),
     };
-    if meta.layout_version != LAYOUT_VERSION {
-        return Err(Error::Unsupported(format!(
-            "cache layout {} requires a fresh cache directory for layout {LAYOUT_VERSION}",
-            meta.layout_version
-        )));
-    }
     Ok((*meta.disk_id.as_bytes(), dir))
 }
 
@@ -260,16 +271,9 @@ impl ShardedFoyerStore {
             }
             let probe = tokio::fs::read(disk.config.path.join("disk.meta"))
                 .await
-                .and_then(|data| {
-                    serde_json::from_slice::<Meta>(&data).map_err(std::io::Error::other)
-                });
+                .and_then(|data| Meta::decode(&data).map_err(std::io::Error::other));
             let reason = match probe {
-                Ok(meta)
-                    if meta.disk_id.as_bytes() == &disk.id
-                        && meta.layout_version == LAYOUT_VERSION =>
-                {
-                    continue;
-                }
+                Ok(meta) if meta.disk_id.as_bytes() == &disk.id => continue,
                 Ok(_) => "cache disk identity changed".to_owned(),
                 Err(error) => error.to_string(),
             };
@@ -359,25 +363,40 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn reject_old_cache_layout_before_opening_foyer() {
+    async fn only_open_v1_disks_with_complete_cache_keys() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("disk.meta");
-        let old = serde_json::to_vec(&Meta {
-            disk_id: Uuid::new_v4(),
-            layout_version: 1,
-        })
-        .unwrap();
-        fs::write(&path, &old).unwrap();
+        let (_, lock) = identity(dir.path()).unwrap();
+        drop(lock);
+        let meta = Meta::decode(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!((meta.layout_version, meta.key_bytes), (1, 52));
         let config = DiskConfig {
             path: dir.path().into(),
             capacity_bytes: 32 << 20,
         };
-        assert!(matches!(
-            ShardedFoyerStore::open(&[config]).await,
-            Err(Error::Unsupported(_))
-        ));
-        assert_eq!(fs::read(path).unwrap(), old);
-        assert!(!dir.path().join("cache").exists());
+        let mut incomplete = serde_json::to_value(&meta).unwrap();
+        incomplete.as_object_mut().unwrap().remove("key_bytes");
+        for invalid in [
+            serde_json::to_vec(&incomplete).unwrap(),
+            serde_json::to_vec(&Meta {
+                key_bytes: BlockKey::ENCODED_LEN,
+                ..meta
+            })
+            .unwrap(),
+            serde_json::to_vec(&Meta {
+                layout_version: 99,
+                ..meta
+            })
+            .unwrap(),
+        ] {
+            fs::write(&path, &invalid).unwrap();
+            assert!(matches!(
+                ShardedFoyerStore::open(std::slice::from_ref(&config)).await,
+                Err(Error::Unsupported(_))
+            ));
+            assert_eq!(fs::read(&path).unwrap(), invalid);
+            assert!(!dir.path().join("cache").exists());
+        }
     }
 
     #[tokio::test]

@@ -137,7 +137,7 @@ async fn connection(
                 let result = tokio::select! {
                     result = fetch => result,
                     _ = tokio::time::sleep(timeout) => Err(Error::Cancelled("read deadline exceeded".into())),
-                    ready = stream.peek(&mut probe), if frame.flags & FLAG_CANCEL_ON_EOF != 0 => {
+                    ready = stream.peek(&mut probe) => {
                         if ready? == 0 {
                             counted.read_block_latency.observe(started.elapsed());
                             return Ok(());

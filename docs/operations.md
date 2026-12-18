@@ -374,24 +374,15 @@ sum(rate(open_store_cache_misses_total[5m]))
 
 ---
 
-## 5. 版本升级
+## 5. 部署与重启
 
-### 数据面 v2 的一次性升级
+### 5.1 数据面与缓存盘
 
-[缓存身份变更](cache-identity.md)同时升级了 TCP 帧与 Worker 磁盘布局。请在维护窗口停止旧读者和缓存任务，统一更新 Worker、SDK、CLI、Gateway 和 FUSE，再恢复服务。新旧数据面不能混用。为每块缓存盘指定新目录，首次读取时按需填充，也可以提前运行 Load。保留 Master 和 MetaStore 数据目录，本次升级没有改动它们的持久化格式。
+Worker、SDK、CLI、Gateway 和 FUSE 统一使用 v1 数据帧。每块缓存盘的 `disk.meta` 记录磁盘 ID、`layout_version = 1` 和 `key_bytes = 52`。缓存键包含逻辑地址和[内容标识](cache-identity.md)。
 
-Worker 遇到旧布局会拒绝启动并保留原目录。不要手动改写或单独删除 `disk.meta`。使用新布局后，正常重启可复用原目录和热块。
+首次部署使用空目录。相同构建正常重启时复用原目录和热块。Worker 在打开缓存引擎前检查盘格式。格式不符时保留原目录，另配空目录后按需回源或运行 Load。不要手动修改或单独删除 `disk.meta`。
 
-
-### 5.1 协议兼容版本之间的滚动升级
-
-> 缓存任务 HTTP API 引入了新的 Master Raft 命令和第 4 版 Placement 快照。新版本可读取旧日志和快照。旧 Master 无法读取新格式，跨这个版本升级时应在维护窗口统一升级 Master，避免混跑和用旧二进制打开新数据目录。
-
-- 新旧版本在线协议兼容（proto 字段只增不删），新版本读得懂旧版本的持久化状态。
-- 一次只动一个节点；每个节点恢复、验证通过后再动下一个。
-- 顺序：**Worker（逐台）→ MetaStore（Follower 先、Leader 最后）→ Master（同上）→ S3 Gateway / FUSE（无状态，随时）**。Worker 无状态、可随时重启，先升它可以用真实流量验证新版本的数据面，再去动控制面。
-
-升级期间读请求的行为，决定了「平滑」能做到什么程度：
+同一构建逐台重启时，先验证当前节点恢复，再操作下一台。读请求受到的影响如下。
 
 - Worker、Gateway、FUSE 无状态，重启只影响在途请求。
 - **Master 不可用期间，读照常**：Worker 用最后一次同步到的 Mount 表和槽位表继续服务，只是新开文件（要查元数据）受影响。
@@ -423,22 +414,13 @@ curl -fsS http://10.0.0.31:9400/healthz
 curl -s   http://10.0.0.31:9400/metrics | grep -E "healthy_disks|unhealthy_disks"
 ```
 
-重启前后会发生什么：
+Worker 以 `worker_key` 注册，未配置时使用规范化的数据地址。保持该键不变时，Master 沿用已有的 `worker_id`。心跳超时只会标记离线，恢复注册后可继续使用原有槽位和缓存。显式移除 Worker 才会删除注册记录并重排槽位。
 
-1. 进程不在线的那几秒，发到它地址上的读失败；客户端重试一次，仍失败就报错。
-2. 起来后它以**新的 `worker_id`** 注册，Master 立刻重排槽位。落到它头上的槽位带着 `prev_primary` 指向旧条目，所以它先去「旧主」拉块（PeerSource），拉不到再回源 S3。
-3. 旧条目要等 `worker_timeout_ms`（默认 30 秒）没有心跳才被剔除，然后再重排一次。在这之前旧条目的地址就是本机地址，所谓「向旧主拉块」其实是自己读自己，会记在 `fetch_bytes_total{source="peer"}` 里。
-4. 盘上的缓存块本身一直有效。但 `worker_id` 变了，槽位按新 id 重新分配，这台机器上大约只有 **1/N** 的缓存块还会被路由到（N 为 Worker 数），其余的成了死数据，等淘汰。
-
-所以每重启一台 Worker，集群命中率会掉一截，然后靠回源补回来。升级前后的注意事项：
-
-- 在低峰期做；一台验证完、命中率回升后（看 4.5 的命中率曲线），再做下一台。
-- 升级完跑一遍预热，把死数据的损失补回来：`open-store load --master http://10.0.0.100:9000 1 train/ --recursive --replicas 2`。
-- 想缩短第 3 步的窗口，可以事先调小 `worker_timeout_ms`（同时把 `heartbeat_interval_ms` 调到它的 1/6 以内），改它要重启 Master，放在 Worker 升级之前做。
+重启期间发往这台 Worker 的读可能失败。逐台检查健康状态、缓存命中率和回源量。使用新缓存目录时，可以提前运行 `open-store load --master http://10.0.0.100:9000 1 train/ --recursive --replicas 2`。
 
 **先扩后缩（希望迁移不碰 S3、且能腾出机器时）：**
 
-1. 把新版本 Worker 作为**额外的**节点起起来：新的 `data_addr` / `control_addr`，新的缓存目录（可以在同一批盘上）。
+1. 用同一构建增加一台 Worker，使用独立的 `worker_key`、地址和缓存目录。
 2. Master 重排后，偏好新节点的槽位迁过去，`prev_primary` 指向还活着的旧 Worker。新主被读到时，从旧主一次内网单跳拉块，不走 S3。在 Prometheus 上看新节点：
 
    ```text
@@ -446,9 +428,8 @@ curl -s   http://10.0.0.31:9400/metrics | grep -E "healthy_disks|unhealthy_disks
    rate(open_store_fetch_bytes_total{source="ufs"}[1m])  == 0
    ```
 
-3. 迁移是按需的：没人读的块不会过去。等一个稳定期（至少 `worker_timeout_ms`，必要时用 `load` 预热）之后，再停旧 Worker。
-4. 停掉旧 Worker。它还占着的槽位要等 `worker_timeout_ms` 后才迁给别人，这段时间里这些槽位上的读会失败；那时它已经不在了，`prev_primary` 被清掉，这些块直接回源 S3。
-5. 删掉旧 Worker 的缓存目录。
+3. 迁移按需进行。检查新节点的命中率，必要时运行 Load 预热。
+4. 确认可以下线后停止原 Worker，通过 `open-store worker remove --master http://10.0.0.100:9000 --id <id>` 移除注册。确认槽位重排和读请求恢复。其余节点未命中的块会按需回源。
 
 ### 5.4 MetaStore
 
@@ -465,7 +446,7 @@ open-store stat --master http://10.0.0.100:9000 /ds
 
 - 重启 Leader 的那一下，新开文件会失败一小段时间，已打开的文件不受影响。
 - 不要同时停两个节点：丢了多数派，整个组不再应答，直到其中一个回来。
-- 回滚：RocksDB 与 WAL 的格式由 MetaStore 自己负责；新版本起不来时换回旧二进制即可，数据目录不要删——那是目录树的唯一副本所在。
+- MetaStore 的 RocksDB、快照和 WAL 共同保存目录树。重启失败时保留完整目录。
 
 ### 5.5 Master
 
@@ -482,16 +463,16 @@ open-store stat --master http://10.0.0.100:9000 /ds
 umount /mnt/open-store && open-store fuse --master http://10.0.0.100:9000 --mountpoint /mnt/open-store --allow-other
 ```
 
-### 5.7 验收与回滚
+### 5.7 验收与恢复
 
 | 检查 | 命令 / 查询 | 期望 |
 | :--- | :--- | :--- |
 | 每台 Worker 存活、盘齐 | `curl :9400/healthz`；`open_store_worker_unhealthy_disks` | `ok`；`0` |
-| 命中率回到基线 | 4.5 的命中率查询 | 不低于升级前 |
+| 命中率回到基线 | 4.5 的命中率查询 | 不低于重启前 |
 | 没有写失败、没有版本拒绝激增 | `rate(open_store_cache_write_failed_total[10m])`、`rate(open_store_stale_version_total[10m])` | `0` |
 | 数据一致 | `open-store cat … \| sha256sum` 对比对象存储侧 | 相同 |
 
-回滚就是用旧二进制再做一遍同样的滚动。唯一的硬约束是缓存盘的布局版本：`disk.meta` 的 `layout_version` 对不上时 Worker 会拒绝打开这块盘（`unknown disk layout`），这时删掉该盘的缓存目录重建即可，缓存丢了可以回源补回来。
+需要恢复开发环境时，使用与备份配套的构建和完整数据目录。恢复元数据后按上表核对数据内容。
 
 ---
 

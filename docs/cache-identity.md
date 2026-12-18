@@ -6,20 +6,20 @@
 
 每个打开的句柄固定一份文件属性。[读协议](../crates/proto/src/frame.rs)和后台任务共用 `BlockMeta`。Worker 先核对挂载修订号，再用本机挂载表和请求中的文件属性[计算缓存键](../crates/fetch/src/identity.rs)。选槽、选盘的规则保持不变。
 
-- 恢复后，B 和 C 都可以是 inode 3 的 v2。两者 ETag 不同，首块会占用不同的缓存项和[在途下载](../crates/fetch/src/engine.rs)。B 的延迟回填仍写入 B 的键。
+- 恢复后，B 和 C 都可以是 inode 3 的第 2 个文件版本。两者 ETag 不同，首块会占用不同的缓存项和[在途下载](../crates/fetch/src/engine.rs)。B 的延迟回填仍写入 B 的键。
 - 同一对象按 1 MiB 和 2 MiB 分块时，编号 1 的块分别从 1 MiB 和 2 MiB 开始。块大小参与内容标识，即使 ETag 相同也不会复用错误的偏移。
 - 文件长度参与标识，Worker 直接计算尾块范围，不再单独缓存长度。短请求不能把截断的数据写进正常读者的缓存项。未命中时，Worker 执行带 If-Match 的 Range GET，检查实际字节数后才允许回填。
 - Peer 查找会核对两端计算的标识。Free 精确移除指定内容的块。回退后没有读者再使用的历史块会随容量压力自然淘汰。
 
-以上依赖对象存储为同一路径提供可靠的 ETag 并正确执行 If-Match。如果旧对象已被覆盖且缺失的块无法获取，旧读者仍可能收到版本冲突。独立的上层属性缓存、内核页缓存和多个文件的原子发布不在本次保证范围内。升级前请阅读[数据面 v2 的一次性升级步骤](operations.md#数据面-v2-的一次性升级)。
+以上依赖对象存储为同一路径提供可靠的 ETag 并正确执行 If-Match。如果旧对象已被覆盖且缺失的块无法获取，旧读者仍可能收到版本冲突。独立的上层属性缓存、内核页缓存和多个文件的原子发布不在本次保证范围内。部署要求见[数据面与缓存盘](operations.md#51-数据面与缓存盘)。
 
 ## 物理机复现与验证
 
-2026-12-18，在单台 Xeon Gold 5218R、NVMe、XFS、RustFS 1.0.4、RocksDB 上对照主干 `0b21113` 和修复版。采用隔离目录和回环端口，独立启动 Master、MetaStore 和 Worker。使用 release 构建，优化级别 2。
+2026-12-18，在单台 Xeon Gold 5218R、NVMe、XFS、RustFS 1.0.4、RocksDB 上对照主干 `0b21113` 和修复版 `3e249eb`。采用隔离目录和回环端口，独立启动 Master、MetaStore 和 Worker。使用 release 构建，优化级别 2。
 
-1. 创建内容全为 A 的 2 MiB 文件，块大小 1 MiB。确认版本为 v1，关闭单节点 MetaStore，备份整个数据目录。保持 Master 和 Worker 在线。
-2. 重启 MetaStore，覆盖成 B，Refresh 至 v2。只读第一个字节，缓存首块。
-3. 停掉 MetaStore 并恢复 v1 的备份。启动后覆盖成 C，Refresh 再次发布 v2。确认 inode、版本号和 B 相同，ETag 对应 C。
+1. 创建内容全为 A 的 2 MiB 文件，块大小 1 MiB。确认文件版本为 1，关闭单节点 MetaStore，备份整个数据目录。保持 Master 和 Worker 在线。
+2. 重启 MetaStore，覆盖成 B，Refresh 至文件版本 2。只读第一个字节，缓存首块。
+3. 停掉 MetaStore 并恢复文件版本 1 的备份。启动后覆盖成 C，Refresh 再次发布文件版本 2。确认 inode、版本号和 B 相同，ETag 对应 C。
 4. 为 CLI、带 C 的 If-Match 的 S3 Gateway、Linux 直读 FUSE 分别准备独立文件。逐字节比对整份响应，避免不同入口的读取互相预热。
 
 | 场景 | 修复前 | 修复后 |
@@ -42,7 +42,7 @@ cargo test --locked --release -p open-fetch -p open-worker -p open-proto
 
 ## 热读开销
 
-对照两个版本的 all-in-one 进程和各自版本的 [SDK 读客户端](../crates/bin/tests/read_paths.rs)。服务端绑定 CPU 22–33，压测端绑定 CPU 34–39、74–79，RustFS 绑定 CPU 2–9。每组 64 个 4 KiB 文件，16 并发。每次启动先预热，按相反顺序启动两轮集群，在每轮内交替测试两个版本和两种读法。下表取每种组合 8 个 4 秒窗口的中位数。[32 个窗口](cache-identity.csv)共 23,559,084 次读取，逐字节校验，命中数与成功数相等，计时期间无回源。
+原始 CSV 的 `v` 列中，1 和 2 分别代表上述主干和修复版两个测试组，`first_started` 记录每轮先启动的组。对照两个版本的 all-in-one 进程和各自版本的 [SDK 读客户端](../crates/bin/tests/read_paths.rs)。服务端绑定 CPU 22–33，压测端绑定 CPU 34–39、74–79，RustFS 绑定 CPU 2–9。每组 64 个 4 KiB 文件，16 并发。每次启动先预热，按相反顺序启动两轮集群，在每轮内交替测试两个版本和两种读法。下表取每种组合 8 个 4 秒窗口的中位数。[32 个窗口](cache-identity.csv)共 23,559,084 次读取，逐字节校验，命中数与成功数相等，计时期间无回源。
 
 | 读法 | 主干请求/秒 | 修复后请求/秒 | 吞吐变化 | 主干 P99 | 修复后 P99 |
 |---|---:|---:|---:|---:|---:|

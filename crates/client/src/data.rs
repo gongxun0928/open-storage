@@ -85,7 +85,7 @@ async fn exchange(
 ) -> io::Result<std::result::Result<Bytes, FrameStatus>> {
     Frame {
         request_id,
-        flags: frame::FLAG_CANCEL_ON_EOF,
+        flags: 0,
         payload: Payload::ReadBlockReq(request.clone()),
     }
     .write_to(stream)
