@@ -165,15 +165,14 @@ async fn refresh_matrix() -> Result<()> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 #[ignore = "opt-in #39 old-handle cache coverage sweep"]
 async fn pinned_cache_coverage() -> Result<()> {
-    let versions = [Version::new(10, 4 * BLOCK), Version::new(80, 4 * BLOCK)];
     println!("coverage,warm_blocks,ok,stale,p99_us,heads,gets,get_412,source_bytes");
     for warm in 0..=4 {
-        let c = Cluster::start(&versions[0]).await?;
+        let mut previous = Version::new(0, 4 * BLOCK);
+        let c = Cluster::start(&previous).await?;
         let mut times = Vec::new();
         let mut ok = 0;
         let mut totals = cluster::Counters::default();
-        for i in 0..100 {
-            let previous = &versions[i % 2];
+        for i in 0..100u8 {
             let old = c.fs.open(PATH).await?;
             let attr = old.attr();
             ensure!(attr.etag == previous.etag && attr.file_version == i as u64 + 1);
@@ -182,8 +181,10 @@ async fn pinned_cache_coverage() -> Result<()> {
                 let pos = block * BLOCK;
                 ensure!(old.read_at(pos as u64, 1).await?[0] == previous.bytes[pos]);
             }
-            let next = &versions[(i + 1) % 2];
-            c.source.put(next);
+            // A parallel GET can outlive the first stale block. Reusing an
+            // ETag would let that GET succeed in a later measurement window.
+            let next = Version::new(i + 1, 4 * BLOCK);
+            c.source.put(&next);
             let published = c.fs.refresh(attr.inode_id, attr.file_version).await?;
             ensure!(published.etag == next.etag && published.file_version == attr.file_version + 1);
             c.source.take_counts();
@@ -203,6 +204,7 @@ async fn pinned_cache_coverage() -> Result<()> {
             totals.gets += counts.gets;
             totals.rejected += counts.rejected;
             totals.bytes += counts.bytes;
+            previous = next;
         }
         ensure!(totals.bytes == 0 && totals.gets == totals.rejected);
         println!(
