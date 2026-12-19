@@ -31,7 +31,10 @@ fn import(path: &str, expected: u64) -> ImportEntry {
         name: "models".into(),
         block: 65536,
         path: path.into(),
-        expected,
+        expected: tree::Revision {
+            version: expected,
+            published_at: expected,
+        },
         object: Some(object(expected + 1)),
     }
 }
@@ -124,6 +127,7 @@ async fn prepared_batch_matches_replay_and_loses_to_an_intervening_writer() {
         assert!(leader.prepared.lock().is_none());
         assert_eq!(rows(&leader), rows(&replay));
         assert_eq!(file(&leader).version, 2);
+        assert_eq!(file(&leader).published_at, 2);
 
         // The second proposal takes the slot but the first wins the log
         // position. Neither the speculative allocator nor its CAS can leak.
@@ -226,6 +230,15 @@ async fn visibility_during_committed_import() {
         root_shard_end: 0,
     };
     let old = c.stat_path(path("f")).await.unwrap().into_inner();
+    let overwrite_file = |version| {
+        let mut entry = import("hot/f", version);
+        let current = fetch::<Inode>(h.store.backend.as_ref(), &inode_key(old.inode_id))
+            .unwrap()
+            .unwrap();
+        assert_eq!(current.version, version);
+        entry.expected = current.revision();
+        entry
+    };
     let gate = h.store.apply_gate.get_or_init(Default::default);
     let write = |request: Vec<u8>| {
         let node = h.node.clone();
@@ -295,7 +308,7 @@ async fn visibility_during_committed_import() {
 
     // A second committed log index is outside the first batch's proof.
     // Its preparation is stale by the time the first commit finishes.
-    let change = Command::ImportBatch(vec![import("hot/x", 0), import("hot/f", 1)]);
+    let change = Command::ImportBatch(vec![import("hot/x", 0), overwrite_file(1)]);
     let overwrite = write(h.store.proposal(change).unwrap());
     timeout(Duration::from_secs(1), async {
         while h
@@ -346,7 +359,7 @@ async fn visibility_during_committed_import() {
     for (version, command) in [
         (
             3,
-            Command::ImportBatch(vec![import("hot/y", 0), import("hot/f", 2)]),
+            Command::ImportBatch(vec![import("hot/y", 0), overwrite_file(2)]),
         ),
         (
             4,

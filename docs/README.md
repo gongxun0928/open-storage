@@ -55,6 +55,7 @@ cargo test --locked --release -p open-master --lib embedded_workers_follow_their
 | --- | --- |
 | 导入另一个目录也拖慢热读 | [分段测量](stat-path.md) → [缓存失效范围](hot-cache-commit.md) → [提案前预计算](import-prepare.md) → [哪些旧文件能提前返回](import-visibility.md) → [读屏障与排队](read-barrier.md) |
 | 4 KiB 热读和后台 Load 互相影响 | [固定句柄与每次打开的差别](read-path.md) → [拆分 HEAD、GET 和下发等待](load-rustfs.md) · [原始数据](load-rustfs.csv) |
+| 重导时覆盖的文件越多，进度越容易停在零 | [LIST 发布、并发 Refresh 与慢源检查点](import-list.md) · [逐轮数据](import-list.csv) |
 | 批量导入受计算还是落盘限制 | [父目录复用、Raft WAL 与 RocksDB 同步写](write-path.md) |
 | 缓存未命中是否意味着物理读盘 | [内存预算、页缓存、磁盘读量与 CLOCK](capacity.md) · [分窗口记录](capacity.csv) |
 

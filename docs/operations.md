@@ -224,6 +224,8 @@ AWS_ACCESS_KEY_ID=x AWS_SECRET_ACCESS_KEY=x aws --endpoint-url http://10.0.0.41:
 
 **后台导入**。原顶层 `import` 命令已迁移至 `job import`，无需挂载 ID。支持挂载根 `/ds`、子目录或文件。Master 在提交前检查挂载，拒绝相对路径、根路径和未挂载路径。挂载内的对象由后台任务检查。任务只导入元数据，预热文件内容可用 `load`。
 
+已知是目录时，使用 `open-store job import /ds/train/ --master "$MASTER"` 可省去单文件探测。正常目录页直接采用 LIST 属性。缺少有效 ETag 或同一文件发生并发发布时，MetaStore 才补查相关文件。源端后续写入由下一次导入或单文件 `refresh` 发布。出现版本冲突时，确认目标内容后再显式发布并重新打开或重新提交 Load。详见[目录导入验证](import-list.md)。
+
 提交成功返回 `job_id`，客户端可退出。用 `job status` 查看已处理文件数 `imported_files` 和遍历完成的目录数 `completed_dirs`。取消会阻止后续页调度，在途页可能完成，已提交的元数据会保留。SDK 对应 `import_async("/ds/train")`、`get_job_status` 和 `cancel_job`。
 
 **调度与重试**。Leader 在创建任务的 Raft 写入成功后通知单个调度循环。空闲时首个通知开启固定 1 ms 合并窗口，后续通知不延长窗口。通知最多积存一个唤醒许可，任务以已提交的记录为准。每轮只遍历活跃任务，每个可运行任务最多处理一页。还有任务成功推进游标且未结束时，调度器让出执行权后继续下一轮。检查点写入不触发通知。

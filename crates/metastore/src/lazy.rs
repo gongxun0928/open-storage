@@ -71,7 +71,7 @@ impl Local<'_> {
         {
             return Ok(root);
         }
-        self.persist(m, "", 0, None).await?;
+        self.persist(m, "", Default::default(), None).await?;
         self.child_buf(ROOT_INODE_ID, &m.name, key)
             .map_err(status)?
             .ok_or_else(|| Status::internal("missing mount root"))
@@ -128,7 +128,7 @@ impl Local<'_> {
             }
             Err(err) => return Err(status(err)),
         };
-        if let Err(e) = self.persist(m, path, 0, object).await {
+        if let Err(e) = self.persist(m, path, Default::default(), object).await {
             // A page may have populated this child while the point lookup
             // was waiting on UFS.
             if e.code() != tonic::Code::FailedPrecondition
@@ -203,7 +203,7 @@ impl Local<'_> {
                 .list_directory(&prefix, token.as_deref())
                 .await
                 .map_err(status)?;
-            let through = match page.next_token {
+            let through = match page.next_token.take() {
                 None => None,
                 Some(raw) => {
                     let end = raw
@@ -238,7 +238,7 @@ impl Local<'_> {
                 &m,
                 u.as_ref(),
                 &prefix,
-                page.entries,
+                &mut page,
                 crate::import::ImportMode::Lazy,
             )
             .await?;

@@ -253,7 +253,7 @@ async fn snapshot_install_replaces_tree_allocator_and_applied_position() {
     for kind in [MetaBackend::Memory, MetaBackend::RocksDb] {
         let source = tempfile::tempdir().unwrap();
         let mut db = backend::Store::open(kind, source.path()).unwrap();
-        let entry = |idx, mount, path: &str, version: Option<u64>| open_consensus::Entry {
+        let entry = |idx, mount, path: &str, revision: Option<(u64, u64)>| open_consensus::Entry {
             log_id: open_consensus::Id::new(open_consensus::LeaderId::new(1, 1), idx),
             payload: EntryPayload::Normal(
                 backend::encode(&tree::Command::Import(tree::ImportEntry {
@@ -262,8 +262,13 @@ async fn snapshot_install_replaces_tree_allocator_and_applied_position() {
                     name: "ds".into(),
                     block: 65536,
                     path: path.into(),
-                    expected: version.unwrap_or_default(),
-                    object: version.map(|v| tree::Object {
+                    expected: revision
+                        .map(|(version, published_at)| tree::Revision {
+                            version,
+                            published_at,
+                        })
+                        .unwrap_or_default(),
+                    object: revision.map(|(v, _)| tree::Object {
                         etag: format!("v{}", v + 1),
                         size: v + 1,
                         mtime: 1,
@@ -280,7 +285,7 @@ async fn snapshot_install_replaces_tree_allocator_and_applied_position() {
         restored
             .apply_entries([
                 entry(1, 1, "extra", None),
-                entry(2, 1, "extra/nested", Some(0)),
+                entry(2, 1, "extra/nested", Some((0, 0))),
             ])
             .await
             .unwrap();
@@ -316,7 +321,7 @@ async fn snapshot_install_replaces_tree_allocator_and_applied_position() {
         assert_eq!(read_inode(&file).version, 1);
         // Import invalidates the updated file while preserving unchanged ancestors.
         restored
-            .apply_entries([entry(3, 1, "extra/nested", Some(1))])
+            .apply_entries([entry(3, 1, "extra/nested", Some((1, 2)))])
             .await
             .unwrap();
         assert!(restored.hot.inode(&file, || Ok(None)).unwrap().is_none());
@@ -967,7 +972,7 @@ async fn streaming_snapshot_descriptor_size_and_crash_consistency() {
                 name: "ds".into(),
                 block: 65536,
                 path: path.into(),
-                expected: 0,
+                expected: Default::default(),
                 object: Some(tree::Object {
                     etag: format!("e-{idx}"),
                     size: idx * 10,
@@ -1008,7 +1013,7 @@ async fn streaming_snapshot_descriptor_size_and_crash_consistency() {
                 name: "ds".into(),
                 block: 65536,
                 path: format!("bulk/f-{i:04}"),
-                expected: 0,
+                expected: Default::default(),
                 object: Some(tree::Object {
                     etag: format!("etag-{i}"),
                     size: i as u64,
@@ -1381,6 +1386,7 @@ async fn replayed_import_page_does_not_hide_unfinished_children() {
 }
 
 pub(crate) mod durability;
+mod import_list;
 mod mixed;
 pub(crate) mod snapshot;
 

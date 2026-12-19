@@ -11,6 +11,12 @@
 
 `file_version` 代表这个 inode 的内容版本，ETag 用于向 UFS 校验对象。Raft 日志位置记录整个复制组中命令的顺序。一次新日志可以没有文件版本变化，也可以通过一条 ImportBatch 同时更新多个文件。
 
+## 目录导入怎样处理并发发布
+
+[Import](import-list.md) 使用 LIST 返回的 ETag、长度和修改时间。一次 LIST 看到了 B，随后外部写入 C，导入仍可以发布 B。已缓存的 B 可继续使用，缺块时条件 GET 可能报告版本冲突。用户可以显式 Refresh 单个文件或重新导入目录，已有句柄不会自动换版。
+
+若另一个调用已把 C 发布到 MetaStore，迟到的 B 就不能仅凭 ETag 不同覆盖它。每个 inode 记录最近一次元数据发布的位置 `published_at`。LIST 发出前记录本地已应用的日志位置，准备批次时只补查有竞争或缺少 ETag 的对象。提交时同时比较文件版本和发布位置。即便 Refresh 确认的是相同内容，发布位置也会推进，早先的观察无法越过这次确认。
+
 ## 读者能看到什么
 
 [MetaStore 读屏障](../crates/metastore/src/service.rs)在多投票节点上先封闭本批请求，再用 ReadIndex 向多数派确认读位置。晚到的请求进入下一批。Follower 通过 Leader 的 GetReadIndex 取得读位置并等本地追上，失败时可转发给 Leader。

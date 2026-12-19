@@ -132,6 +132,7 @@ pub struct BlockKey {
    - `JobService`：`SubmitJob(kind: Load|Free|Replicate|Import, mount_id, target_path, recursive, replicas, bandwidth_limit)` / `GetJobStatus` / `CancelJob`
    - `Import` 任务支持绝对路径。Master 在提交时将挂载名解析为固定 ID，按页调用 MetaStore 的内部 `ImportPage`，把游标和计数一起保存到任务检查点。该任务无需 Worker。
 2. **`metastore.proto`**：
+   - [目录 Import](import-list.md) 按页发现并发布对象元数据。每个文件的内容版本由 ETag 区分，内部另存最近一次元数据发布的 Raft 日志位置。提交时同时核对两者，避免迟到的 LIST 覆盖并发发布。单个批次原子提交，整个目录没有统一快照。读取和 Load 固定已发布的版本，后续源端变更需要显式 Refresh 或再次 Import。
    - `MetaService`：`StatPath` / `Lookup` / `GetAttr` / `ReadDir` / `Import` / `ImportPage` / `Refresh(inode_id, expected_version)`
    - `MetaRoute` 用一个 inode 区间和一份副本列表描述分片。SDK、Master 任务和 MetaStore 共用[副本选择与重试规则](metastore-failover.md)。写入由当前 Leader 提交。
    - SDK 用一次 `StatPath` 查询完整路径。路径离开根分片后，由服务端按父目录所在分片转发 `Lookup`。
