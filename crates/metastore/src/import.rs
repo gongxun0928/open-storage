@@ -3,22 +3,25 @@ use crate::{
     service::{Local, internal, status, valid},
     tree::*,
 };
+use futures::{StreamExt, TryStreamExt, stream};
 use open_common::ROOT_INODE_ID;
 use open_proto::rpc::pb::{
     master::v1 as master,
     metastore::v1::{ImportPageResponse, ImportRequest},
 };
-use open_ufs::{ListEntry, ObjectStore};
+use open_ufs::{ListEntry, ListPage, ObjectStore};
 use std::collections::BTreeSet;
 use tonic::Status;
 
 const IMPORT_BATCH: usize = 256;
+pub(crate) const HEAD_CONCURRENCY: usize = 4;
+// Stop a directory page after at most eight waves of fallback requests.
+const PAGE_HEADS: usize = 8 * HEAD_CONCURRENCY;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ImportMode {
     Lazy,
-    Direct,
-    Recursive,
+    Explicit { recursive: bool, before: u64 },
 }
 
 // A single batch view bounds the lifetime of resolved parent IDs. Never
@@ -61,10 +64,18 @@ impl ImportView<'_> {
         mut self,
         prefix: &str,
         mode: ImportMode,
-        entries: &mut impl Iterator<Item = ListEntry>,
+        entries: &mut std::slice::IterMut<'_, ListEntry>,
+        budget: usize,
         batch: &mut Vec<ImportEntry>,
     ) -> Result<(u64, Vec<usize>), Status> {
         let m = self.mount;
+        let recursive = matches!(
+            mode,
+            ImportMode::Explicit {
+                recursive: true,
+                ..
+            }
+        );
         let mut heads = Vec::new();
         let mut files = 0;
         for entry in entries {
@@ -75,30 +86,40 @@ impl ImportView<'_> {
             if rel.is_empty() {
                 continue;
             }
-            let (path, file) = match (mode != ImportMode::Recursive, rel.split_once('/')) {
+            let (path, file) = match (!recursive, rel.split_once('/')) {
                 (true, Some((first, _))) => (format!("{prefix}{first}"), false),
                 _ if entry.path.ends_with('/') => {
                     (entry.path.trim_end_matches('/').to_owned(), false)
                 }
-                _ => (entry.path, true),
+                _ => (entry.path.clone(), true),
             };
             if path.is_empty() || !valid(&path) {
                 return Err(Status::failed_precondition("invalid object name"));
             }
             files += u64::from(file);
-            let existing = self.existing(&path).map_err(internal)?;
-            if let Some(n) = &existing {
+            let mut tag = entry.etag.take().filter(|t| !t.is_empty());
+            let expected = if let Some(n) = self.existing(&path).map_err(internal)? {
                 if file != (n.version != 0) {
                     return Err(Status::failed_precondition("namespace conflict"));
                 }
-                if mode == ImportMode::Lazy || !file || entry.etag.as_ref() == Some(&n.etag) {
+                let ImportMode::Explicit { before, .. } = mode else {
+                    continue;
+                };
+                if !file || tag.as_ref() == Some(&n.etag) {
                     continue;
                 }
-            }
-            let expected = existing.map_or(0, |n| n.version);
-            let object = match (file, expected, entry.etag) {
-                (false, _, _) => None,
-                (true, 0, Some(etag)) => Some(Object {
+                // ETags have no order. A publication since LIST started may
+                // supersede this observation. The CAS covers later races.
+                if n.published_at > before {
+                    tag = None;
+                }
+                n.revision()
+            } else {
+                Revision::default()
+            };
+            let object = match (file, tag) {
+                (false, _) => None,
+                (true, Some(etag)) => Some(Object {
                     etag,
                     size: entry.size,
                     mtime: entry.mtime_ms.unwrap_or_default(),
@@ -117,12 +138,46 @@ impl ImportView<'_> {
                 expected,
                 object,
             });
-            if batch.len() == IMPORT_BATCH {
+            if batch.len() == IMPORT_BATCH || heads.len() == budget {
                 break;
             }
         }
 
         Ok((files, heads))
+    }
+
+    // A failed command published nothing. Drop resolved entries and recheck
+    // only CAS losers. Uncontested siblings stay in the same atomic retry.
+    fn recheck(
+        mut self,
+        batch: &mut Vec<ImportEntry>,
+        mode: ImportMode,
+        error: Status,
+    ) -> Result<Vec<usize>, Status> {
+        let mut heads = Vec::new();
+        let before = batch.len();
+        let mut remaining = Vec::with_capacity(before);
+        for mut entry in batch.drain(..) {
+            if let Some(n) = self.existing(&entry.path).map_err(internal)? {
+                if (n.version != 0) != entry.object.is_some() {
+                    return Err(error);
+                }
+                let Some(o) = &entry.object else { continue };
+                if n.revision() != entry.expected {
+                    if mode == ImportMode::Lazy || n.etag == o.etag {
+                        continue;
+                    }
+                    entry.expected = n.revision();
+                    heads.push(remaining.len());
+                }
+            }
+            remaining.push(entry);
+        }
+        if heads.is_empty() && remaining.len() == before {
+            return Err(error);
+        }
+        *batch = remaining;
+        Ok(heads)
     }
 }
 
@@ -140,13 +195,50 @@ impl Local<'_> {
             .import_view(m)
             .existing(path)
             .map_err(internal)?
-            .map_or(0, |n| n.version);
+            .map(|n| n.revision())
+            .unwrap_or_default();
         let object = if file {
-            Some(u.stat(path).await.map_err(status)?.into())
+            Some(self.import_stat(u, path).await?)
         } else {
             None
         };
         self.persist(m, path, expected, object).await
+    }
+
+    async fn import_stat(&self, store: &dyn ObjectStore, path: &str) -> Result<Object, Status> {
+        let _permit = self
+            .import_heads
+            .acquire()
+            .await
+            .expect("semaphore never closed");
+        let meta = store.stat(path).await.map_err(status)?;
+        if meta.etag.is_empty() {
+            return Err(Status::failed_precondition("missing object ETag"));
+        }
+        Ok(meta.into())
+    }
+
+    async fn resolve_heads(
+        &self,
+        store: &dyn ObjectStore,
+        batch: &mut [ImportEntry],
+        heads: Vec<usize>,
+    ) -> Result<(), Status> {
+        if heads.is_empty() {
+            return Ok(());
+        }
+        let resolved: Vec<_> = stream::iter(heads)
+            .map(|i| {
+                let path = &batch[i].path;
+                async move { self.import_stat(store, path).await.map(|meta| (i, meta)) }
+            })
+            .buffer_unordered(HEAD_CONCURRENCY)
+            .try_collect()
+            .await?;
+        for (i, meta) in resolved {
+            batch[i].object = Some(meta);
+        }
+        Ok(())
     }
 
     async fn flush_import(
@@ -155,50 +247,34 @@ impl Local<'_> {
         store: &dyn ObjectStore,
         batch: &mut Vec<ImportEntry>,
         mode: ImportMode,
+        budget: &mut usize,
     ) -> Result<u64, Status> {
-        let mut dirs = 0;
-        while !batch.is_empty() {
+        let mut retried = false;
+        loop {
             let error = match self.write(Command::ImportBatch(batch.clone())).await {
                 Ok(Reply::Imported(n)) => {
                     batch.clear();
-                    return Ok(dirs + n);
+                    return Ok(n);
                 }
                 Ok(_) => unreachable!(),
                 Err(e) if e.code() == tonic::Code::FailedPrecondition => e,
                 Err(e) => return Err(e),
             };
-            // An overlapping page or lookup can win the CAS. The whole batch
-            // was rolled back. Drop resolved entries and retry the rest as a
-            // batch, without issuing one HEAD and Raft write per sibling.
-            let before = batch.len();
-            let mut remaining = Vec::with_capacity(before);
-            for entry in batch.drain(..) {
-                let Some(n) = self
-                    .import_view(mount)
-                    .existing(&entry.path)
-                    .map_err(internal)?
-                else {
-                    remaining.push(entry);
-                    continue;
-                };
-                if (n.version != 0) != entry.object.is_some() {
-                    return Err(error);
-                }
-                if let Some(o) = &entry.object {
-                    if n.version == entry.expected {
-                        remaining.push(entry);
-                    } else if mode != ImportMode::Lazy && n.etag != o.etag {
-                        dirs += self.import_path(mount, store, &entry.path, true).await?;
-                    }
-                }
+            let heads = self.import_view(mount).recheck(batch, mode, error)?;
+            if batch.is_empty() {
+                return Ok(0);
             }
-            if remaining.len() == before {
-                return Err(error);
+            // Bound work under contention. The job can retry from its last
+            // checkpoint without splitting a failed batch into point writes.
+            if retried || heads.len() > *budget {
+                return Err(Status::aborted("concurrent import"));
             }
-            *batch = remaining;
+            *budget -= heads.len();
+            self.resolve_heads(store, batch, heads).await?;
+            retried = true;
         }
-        Ok(dirs)
     }
+
     fn import_view<'a>(&'a self, mount: &'a master::MountInfo) -> ImportView<'a> {
         ImportView {
             db: self.db.backend.view(),
@@ -214,26 +290,37 @@ impl Local<'_> {
         m: &master::MountInfo,
         u: &dyn ObjectStore,
         prefix: &str,
-        entries: Vec<ListEntry>,
+        page: &mut ListPage,
         mode: ImportMode,
     ) -> Result<(u64, u64), Status> {
-        let mut entries = entries.into_iter();
+        let mut budget = if mode == ImportMode::Lazy {
+            usize::MAX
+        } else {
+            PAGE_HEADS
+        };
+        let mut entries = page.entries.iter_mut();
         let mut batch = Vec::with_capacity(IMPORT_BATCH);
         let (mut files, mut dirs) = (0, 0);
         loop {
             let (seen, heads) =
                 self.import_view(m)
-                    .prepare(prefix, mode, &mut entries, &mut batch)?;
+                    .prepare(prefix, mode, &mut entries, budget, &mut batch)?;
             files += seen;
             if batch.is_empty() {
                 break;
             }
-            // HEAD may yield. The state machine rechecks expected versions.
-            for i in heads {
-                let item = &mut batch[i];
-                item.object = Some(u.stat(&item.path).await.map_err(status)?.into());
+            budget -= heads.len();
+            self.resolve_heads(u, &mut batch, heads).await?;
+            dirs += self
+                .flush_import(m, u, &mut batch, mode, &mut budget)
+                .await?;
+            if budget == 0 && !entries.as_slice().is_empty() {
+                // Only count and mark directories covered by this prefix.
+                let left = entries.len();
+                page.entries.truncate(page.entries.len() - left);
+                page.next_token = Some(page.entries.last().unwrap().path.clone());
+                break;
             }
-            dirs += self.flush_import(m, u, &mut batch, mode).await?;
         }
         Ok((files, dirs))
     }
@@ -275,12 +362,20 @@ impl Local<'_> {
             }
         }
         let token = (!after.is_empty()).then_some(after);
-        let page = if r.recursive {
+        let before = fetch::<open_consensus::Id>(self.db.backend.as_ref(), b"last")
+            .map_err(internal)?
+            .map_or(0, |id| id.index);
+        let mut page = if r.recursive {
             u.list_import(&prefix, token).await
         } else {
             u.list_directory(&prefix, token).await
         }
         .map_err(status)?;
+        if let Some(last) = &page.next_token
+            && (last.as_str() <= after || !last.starts_with(&prefix))
+        {
+            return Err(Status::internal("non-advancing import cursor"));
+        }
         let mut created = 0;
         if after.is_empty() {
             if page.entries.is_empty() && !path.is_empty() && !r.ufs_rel_path.ends_with('/') {
@@ -288,6 +383,13 @@ impl Local<'_> {
             }
             created += self.import_path(&m, u.as_ref(), path, false).await?;
         }
+        let mode = ImportMode::Explicit {
+            recursive: r.recursive,
+            before,
+        };
+        let (files, dirs) = self
+            .ingest(&m, u.as_ref(), &prefix, &mut page, mode)
+            .await?;
         let mut complete = BTreeSet::from([path.to_owned()]);
         if r.recursive {
             for key in std::iter::once(after).chain(page.entries.iter().map(|e| e.path.as_str())) {
@@ -299,9 +401,6 @@ impl Local<'_> {
             }
         }
         if let Some(last) = &page.next_token {
-            if last.as_str() <= after || !last.starts_with(&prefix) {
-                return Err(Status::internal("non-advancing import cursor"));
-            }
             complete.remove(path);
             if r.recursive {
                 for (i, _) in last.match_indices('/') {
@@ -309,19 +408,6 @@ impl Local<'_> {
                 }
             }
         }
-        let (files, dirs) = self
-            .ingest(
-                &m,
-                u.as_ref(),
-                &prefix,
-                page.entries,
-                if r.recursive {
-                    ImportMode::Recursive
-                } else {
-                    ImportMode::Direct
-                },
-            )
-            .await?;
         let completed_dirs = complete.len() as u64;
         let mut complete = complete.into_iter();
         while complete.len() > 0 {

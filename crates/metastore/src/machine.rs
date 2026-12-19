@@ -136,9 +136,12 @@ impl Store {
         // A failed speculative read must not fail or acknowledge a proposal.
         let epoch = self.epoch.begin_read()?;
         let view = self.backend.view();
-        let previous = fetch(view.as_ref(), b"last").ok()??;
+        let previous: Id = fetch(view.as_ref(), b"last").ok()??;
+        let index = previous.index.checked_add(1)?;
         let mut rows = Records::new();
-        let imported = tree::import(view.as_ref(), &mut rows, entries).ok()?.ok()?;
+        let imported = tree::import(view.as_ref(), &mut rows, index, entries)
+            .ok()?
+            .ok()?;
         if !self.epoch.valid(epoch) {
             return None;
         }
@@ -254,7 +257,7 @@ impl Store {
                     batch = prepared.rows;
                     prepared.reply
                 } else {
-                    let reply = apply(db.as_ref(), &mut batch, decode(&bytes)?)?;
+                    let reply = apply(db.as_ref(), &mut batch, e.log_id.index, decode(&bytes)?)?;
                     if reply.is_err() {
                         batch.clear()
                     }

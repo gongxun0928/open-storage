@@ -35,6 +35,7 @@ fn file(n: u64) -> Inode {
         mount: 7,
         rev: 3,
         version: 1,
+        published_at: 0,
         etag: format!("{:016x}{:016x}", mix(n + 500_000_000), mix(n + 700_000_000)),
         size: 4096 + n,
         mtime: 1,
@@ -472,7 +473,7 @@ async fn historical_file_block_size() {
         name: "models".into(),
         block: 131072,
         path: "old".into(),
-        expected: 0,
+        expected: Default::default(),
         object: Some(tree::Object {
             etag: "v1".into(),
             size: 1,

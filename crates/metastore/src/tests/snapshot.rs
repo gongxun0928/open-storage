@@ -191,7 +191,7 @@ impl Cluster {
             name: "models".into(),
             block: 65536,
             path: "other".into(),
-            expected: 0,
+            expected: Default::default(),
             object: Some(tree::Object {
                 etag: "marker".into(),
                 size: 1,

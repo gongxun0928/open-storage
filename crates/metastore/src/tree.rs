@@ -13,6 +13,8 @@ pub struct Inode {
     pub rev: u64,
     pub path: String,
     pub version: u64,
+    /// Last metadata publication, including a Refresh confirming the same ETag.
+    pub published_at: u64,
     pub etag: String,
     pub size: u64,
     pub mtime: i64,
@@ -23,6 +25,12 @@ impl Inode {
         Self {
             id: ROOT_INODE_ID,
             ..Self::default()
+        }
+    }
+    pub fn revision(&self) -> Revision {
+        Revision {
+            version: self.version,
+            published_at: self.published_at,
         }
     }
     pub fn kind(&self) -> InodeType {
@@ -66,6 +74,13 @@ impl From<open_ufs::ObjectMeta> for Object {
         }
     }
 }
+// A same-ETag Refresh leaves the public version unchanged but still invalidates
+// older observations. Both values are compared before publishing an import.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Revision {
+    pub version: u64,
+    pub published_at: u64,
+}
 #[derive(Clone, Serialize, Deserialize)]
 pub struct ImportEntry {
     pub mount: u32,
@@ -73,7 +88,7 @@ pub struct ImportEntry {
     pub name: String,
     pub block: u32,
     pub path: String,
-    pub expected: u64,
+    pub expected: Revision,
     pub object: Option<Object>,
 }
 #[derive(Serialize, Deserialize)]
@@ -97,10 +112,11 @@ pub enum Reply {
     Attr(Inode),
 }
 pub type Outcome = Result<Reply, String>;
-fn update(n: &mut Inode, o: Object, rev: u64) {
+fn update(n: &mut Inode, o: Object, rev: u64, index: u64) {
     if n.version == 0 || n.etag != o.etag {
         n.version += 1;
     }
+    n.published_at = index;
     n.etag = o.etag;
     n.mtime = o.mtime;
     n.size = o.size;
@@ -119,7 +135,12 @@ fn staged<T: serde::de::DeserializeOwned>(
         None => fetch(db, key),
     }
 }
-pub fn apply(db: &dyn ReadView, batch: &mut Records, cmd: Command) -> io::Result<Outcome> {
+pub fn apply(
+    db: &dyn ReadView,
+    batch: &mut Records,
+    index: u64,
+    cmd: Command,
+) -> io::Result<Outcome> {
     match cmd {
         Command::Listed { mount, paths } => {
             for path in paths {
@@ -128,10 +149,10 @@ pub fn apply(db: &dyn ReadView, batch: &mut Records, cmd: Command) -> io::Result
             Ok(Ok(Reply::Imported(0)))
         }
         Command::ImportBatch(mut entries) => {
-            Ok(import(db, batch, &mut entries)?.map(Imported::reply))
+            Ok(import(db, batch, index, &mut entries)?.map(Imported::reply))
         }
         Command::Import(mut entry) => {
-            Ok(import(db, batch, std::slice::from_mut(&mut entry))?.map(Imported::reply))
+            Ok(import(db, batch, index, std::slice::from_mut(&mut entry))?.map(Imported::reply))
         }
         Command::Refresh {
             id,
@@ -143,7 +164,7 @@ pub fn apply(db: &dyn ReadView, batch: &mut Records, cmd: Command) -> io::Result
                 return Ok(Err("file missing".into()));
             };
             if n.version == expected && n.version != 0 {
-                update(&mut n, object, rev);
+                update(&mut n, object, rev, index);
                 batch.insert(inode_key(id).to_vec(), encode(&n)?);
             }
             Ok(Ok(Reply::Attr(n)))
@@ -168,6 +189,7 @@ impl Imported {
 pub(crate) fn import(
     db: &dyn ReadView,
     batch: &mut Records,
+    index: u64,
     entries: &mut [ImportEntry],
 ) -> io::Result<Result<Imported, String>> {
     let mut next =
@@ -251,14 +273,14 @@ pub(crate) fn import(
                     }
                 };
                 if let Some(object) = object {
-                    if inode.version != entry.expected {
+                    if inode.revision() != entry.expected {
                         return Ok(Err("concurrent import".into()));
                     }
                     if inode.version == 0 {
                         inode.block = entry.block;
                         inode.path = path.clone();
                     }
-                    update(&mut inode, object, entry.rev);
+                    update(&mut inode, object, entry.rev, index);
                 }
                 parent = inode.id;
                 batch.insert(inode_key(parent).to_vec(), encode(&inode)?);
@@ -283,7 +305,7 @@ mod tests {
             name: "ds".into(),
             block: 65536,
             path: path.into(),
-            expected: 0,
+            expected: Revision::default(),
             object: Some(Object {
                 etag: path.into(),
                 size: 42,
@@ -306,7 +328,7 @@ mod tests {
             file(2, "a/three"),
         ];
         assert!(matches!(
-            import(db, &mut rows, &mut entries).unwrap(),
+            import(db, &mut rows, 1, &mut entries).unwrap(),
             Ok(Imported {
                 dirs: 5,
                 first_new: None
@@ -324,6 +346,6 @@ mod tests {
         }
         assert!(child(b, "three").is_none());
         let stale = Command::Import(file(1, "a/stale"));
-        assert!(matches!(apply(db,&mut rows,stale).unwrap(),Err(e) if e=="namespace conflict"));
+        assert!(matches!(apply(db,&mut rows,2,stale).unwrap(),Err(e) if e=="namespace conflict"));
     }
 }

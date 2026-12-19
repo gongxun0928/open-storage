@@ -164,6 +164,7 @@ async fn start_configured(
         peers: peers.into(),
         negative_ttl: options.negative_ttl,
         listing_ttl: options.listing_ttl,
+        import_heads: tokio::sync::Semaphore::new(import::HEAD_CONCURRENCY),
         listings: std::array::from_fn(|_| Default::default()),
         allow_follower,
         follower_reads: Default::default(),

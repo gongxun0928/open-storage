@@ -106,6 +106,7 @@ pub struct Service {
     pub peers: Arc<std::collections::BTreeMap<u64, Channel>>,
     pub negative_ttl: std::time::Duration,
     pub listing_ttl: std::time::Duration,
+    pub import_heads: tokio::sync::Semaphore,
     pub listings: [Mutex<()>; 128],
     pub locks: [Mutex<()>; 128],
 }
@@ -514,7 +515,7 @@ impl Local<'_> {
         &self,
         m: &master::MountInfo,
         path: &str,
-        expected: u64,
+        expected: Revision,
         object: Option<Object>,
     ) -> Result<u64, Status> {
         let Reply::Imported(dirs) = self
