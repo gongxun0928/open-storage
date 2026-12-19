@@ -79,13 +79,13 @@ async fn list(State(s): State<Arc<Source>>, Query(q): Query<HashMap<String, Stri
         end < count
     );
     for i in start..end {
-        write!(
-            xml,
-            "<Contents><Key>{}</Key><Size>4096</Size><ETag>\"{i:032x}\"</ETag>\
-             <LastModified>2026-12-01T00:00:00Z</LastModified></Contents>",
-            path(i)
-        )
-        .unwrap();
+        write!(xml, "<Contents><Key>{}</Key><Size>4096</Size>", path(i)).unwrap();
+        // Only the contended file lacks a LIST validator. Park its fallback
+        // HEAD after batch preparation so the point import wins the CAS.
+        if i != 0 || s.race.is_none() {
+            write!(xml, r#"<ETag>"{i:032x}"</ETag>"#).unwrap();
+        }
+        xml.push_str("<LastModified>2026-12-01T00:00:00Z</LastModified></Contents>");
     }
     if end < count {
         write!(xml, "<NextContinuationToken>{end}</NextContinuationToken>").unwrap();
