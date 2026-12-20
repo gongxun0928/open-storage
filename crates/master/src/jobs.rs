@@ -193,7 +193,6 @@ fn info(j: JobRecord) -> Result<m::JobInfo, Status> {
         target_path: j.target_path,
         recursive: j.recursive,
         replicas: j.replicas,
-        bandwidth_limit: j.bandwidth_limit,
         state: state.into(),
         error: j.error,
         progress: Some(m::JobProgress {
@@ -232,7 +231,7 @@ impl m::job_service_server::JobService for Service {
             m::JobKind::Free => JobKind::Free,
             m::JobKind::Replicate => JobKind::Replicate,
             m::JobKind::Import => {
-                if r.replicas != 0 || r.bandwidth_limit != 0 {
+                if r.replicas != 0 {
                     return Err(Status::invalid_argument(
                         "import does not transfer data blocks",
                     ));
@@ -262,7 +261,6 @@ impl m::job_service_server::JobService for Service {
                 r.target_path,
                 r.recursive,
                 r.replicas,
-                r.bandwidth_limit,
             ))
             .await?;
         Ok(Response::new(info(j)?))
@@ -285,22 +283,21 @@ impl m::job_service_server::JobService for Service {
 struct RpcClients {
     meta: MetaRouter,
     token: open_common::config::InternalToken,
-    workers: parking_lot::Mutex<BTreeMap<String, (Duration, Channel)>>,
+    workers: parking_lot::Mutex<BTreeMap<String, Channel>>,
 }
 
+// Even at 1 MiB/s, four overlapping 64 MiB requests fit in this window.
+const TASK_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+const CANCEL_TIMEOUT: Duration = Duration::from_secs(5);
+
 impl RpcClients {
-    fn worker_channel(&self, addr: &str, timeout: Duration) -> Result<Channel, Status> {
-        // Endpoint timeouts apply to every RPC on the channel. A throttled
-        // transfer can need a different deadline even for the same worker.
+    fn worker_channel(&self, addr: &str) -> Result<Channel, Status> {
         let mut workers = self.workers.lock();
-        if let Some((deadline, channel)) = workers.get(addr)
-            && *deadline == timeout
-        {
+        if let Some(channel) = workers.get(addr) {
             return Ok(channel.clone());
         }
-        // Install a single lazy channel before concurrent submissions poll it.
-        let channel = endpoint(addr, timeout)?.connect_lazy();
-        workers.insert(addr.to_owned(), (timeout, channel.clone()));
+        let channel = endpoint(addr, TASK_TIMEOUT)?.connect_lazy();
+        workers.insert(addr.to_owned(), channel.clone());
         Ok(channel)
     }
 }
@@ -317,42 +314,13 @@ fn endpoint(addr: &str, timeout: Duration) -> Result<Endpoint, Status> {
         .connect_timeout(Duration::from_secs(3)))
 }
 
-async fn channel(addr: &str, timeout: Duration) -> Result<Channel, Status> {
-    endpoint(addr, timeout)?
-        .connect()
-        .await
-        .map_err(|e| Status::unavailable(e.to_string()))
-}
 #[async_trait::async_trait]
 impl WorkerDispatcher for RpcClients {
-    async fn submit(
-        &self,
-        addr: &str,
-        task: w::SubmitTaskRequest,
-        limit: u64,
-    ) -> Result<(), Status> {
-        let batch_bytes: u64 = task
-            .blocks
-            .iter()
-            .map(|b| {
-                let block = u64::from(b.block_size);
-                b.file_size
-                    .saturating_sub(u64::from(b.block_idx) * block)
-                    .min(block)
-            })
-            .sum();
-        let transfer_secs = if limit == 0 {
-            0
-        } else {
-            batch_bytes.div_ceil(limit)
-        };
-        let timeout = Duration::from_secs(60 + transfer_secs);
+    async fn submit(&self, addr: &str, task: w::SubmitTaskRequest) -> Result<(), Status> {
         let mut req = open_proto::rpc::internal_request(task, &self.token);
-        req.set_timeout(timeout);
-        req.metadata_mut()
-            .insert("x-open-bandwidth-limit", limit.into());
+        req.set_timeout(TASK_TIMEOUT);
         w::worker_control_service_client::WorkerControlServiceClient::new(
-            self.worker_channel(addr, timeout)?,
+            self.worker_channel(addr)?,
         )
         .submit_task(req)
         .await?;
@@ -361,9 +329,9 @@ impl WorkerDispatcher for RpcClients {
     async fn cancel(&self, addr: &str, id: u64) -> Result<(), Status> {
         let mut req =
             open_proto::rpc::internal_request(w::CancelJobRequest { job_id: id }, &self.token);
-        req.set_timeout(Duration::from_secs(5));
+        req.set_timeout(CANCEL_TIMEOUT);
         w::worker_control_service_client::WorkerControlServiceClient::new(
-            channel(addr, Duration::from_secs(5)).await?,
+            endpoint(addr, CANCEL_TIMEOUT)?.connect_lazy(),
         )
         .cancel_job(req)
         .await?;

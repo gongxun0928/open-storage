@@ -196,9 +196,28 @@ pub fn max_cache_block_size(capacity: u64) -> u32 {
         .min(u64::from(crate::MAX_BLOCK_SIZE)) as u32
 }
 
+/// A single budget for all background cache fills on this Worker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct BackgroundConfig {
+    /// Sustained MiB/s with up to one second of credit. Zero disables pacing.
+    pub mib_per_sec: u32,
+    pub concurrency: std::num::NonZeroU16,
+}
+
+impl Default for BackgroundConfig {
+    fn default() -> Self {
+        Self {
+            mib_per_sec: 64,
+            concurrency: std::num::NonZeroU16::new(4).unwrap(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WorkerConfig {
+    pub background: BackgroundConfig,
     pub internal_token: InternalToken,
     /// Foreground read deadline, including time waiting for a slot.
     pub read_timeout_ms: u64,
@@ -221,6 +240,7 @@ impl Default for WorkerConfig {
     fn default() -> Self {
         Self {
             internal_token: Default::default(),
+            background: BackgroundConfig::default(),
             read_timeout_ms: 30_000,
             cache_block_size: crate::DEFAULT_BLOCK_SIZE,
             worker_key: String::new(),

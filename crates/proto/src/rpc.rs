@@ -253,7 +253,6 @@ mod tests {
             target_path: "ds/train".into(),
             recursive: true,
             replicas: 2,
-            bandwidth_limit: 1 << 30,
         });
         roundtrip(master::JobInfo {
             job_id: u64::MAX,
@@ -262,7 +261,6 @@ mod tests {
             target_path: "ds/train".into(),
             recursive: true,
             replicas: 3,
-            bandwidth_limit: 1 << 30,
             state: JobState::Running as i32,
             error: String::new(),
             progress: Some(master::JobProgress {

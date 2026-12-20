@@ -222,10 +222,8 @@ message SubmitJobRequest {
   string target_path = 3;
   // Also cover the subtree below a directory.
   bool recursive = 4;
-  // Copies per block to end up with, primary included (Replicate only).
+  // Copies per block for Load or Replicate, including the primary.
   uint32 replicas = 5;
-  // Per-worker cap in bytes per second; 0 means unlimited.
-  uint64 bandwidth_limit = 6;
 }
 
 message JobProgress {
@@ -244,11 +242,10 @@ message JobInfo {
   string target_path = 4;
   bool recursive = 5;
   uint32 replicas = 6;
-  uint64 bandwidth_limit = 7;
-  JobState state = 8;
+  JobState state = 7;
   // Why the job failed; empty otherwise.
-  string error = 9;
-  JobProgress progress = 10;
+  string error = 8;
+  JobProgress progress = 9;
 }
 
 message GetJobStatusRequest {

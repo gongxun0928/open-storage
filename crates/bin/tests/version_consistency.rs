@@ -119,7 +119,6 @@ async fn job(fs: &CacheFileSystem, mount_id: u32, kind: JobKind) -> Result<()> {
             path: "file".into(),
             recursive: false,
             replicas: 0,
-            bandwidth_limit: 0,
         })
         .await?;
     while matches!(job.state, JobState::Pending | JobState::Running) {

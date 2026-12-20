@@ -14,7 +14,6 @@ impl CacheFileSystem {
             path: path.into(),
             recursive: true,
             replicas: 0,
-            bandwidth_limit: 0,
         })
         .await
     }

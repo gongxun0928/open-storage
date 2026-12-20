@@ -884,7 +884,6 @@ async fn job_calls_reach_the_master_and_come_back_typed() {
         path: "train".into(),
         recursive: true,
         replicas: 0,
-        bandwidth_limit: 50 << 20,
     };
     let queued = fs.submit_job(spec.clone()).await.unwrap();
     assert_eq!(
@@ -896,7 +895,6 @@ async fn job_calls_reach_the_master_and_come_back_typed() {
             path: "train".into(),
             recursive: true,
             replicas: 0,
-            bandwidth_limit: 50 << 20,
             state: JobState::Pending,
             error: String::new(),
             progress: JobProgress::default(),
@@ -1001,15 +999,15 @@ async fn job_calls_reach_the_master_and_come_back_typed() {
     assert_eq!(
         cluster.master.job_calls(),
         [
-            "submit JOB_KIND_LOAD 7 train recursive=true replicas=0 bandwidth_limit=52428800",
+            "submit JOB_KIND_LOAD 7 train recursive=true replicas=0",
             "status 1",
             "status 1",
             "cancel 1",
             "status 1",
-            "submit JOB_KIND_FREE 7 train/part-0 recursive=false replicas=0 bandwidth_limit=52428800",
+            "submit JOB_KIND_FREE 7 train/part-0 recursive=false replicas=0",
             "cancel 2",
             "status 2",
-            "submit JOB_KIND_REPLICATE 7 train recursive=true replicas=3 bandwidth_limit=52428800",
+            "submit JOB_KIND_REPLICATE 7 train recursive=true replicas=3",
             "status 99",
             "cancel 99",
         ]

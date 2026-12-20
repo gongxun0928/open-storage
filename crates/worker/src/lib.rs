@@ -139,7 +139,7 @@ pub async fn start_with_ufs_factory(
             Duration::from_secs(2),
             counted.clone(),
         ))),
-        Default::default(),
+        config.background,
     );
     let metrics = WorkerMetrics::new(counted.clone(), engine.clone(), store.clone());
     let (tx, rx) = oneshot::channel();

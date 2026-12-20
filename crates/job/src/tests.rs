@@ -27,7 +27,6 @@ impl Lab {
                 target_path: "dir".into(),
                 recursive: true,
                 replicas: 0,
-                bandwidth_limit: 0,
                 state: JobState::Pending,
                 list_cursor: vec![],
                 progress: Progress::default(),
@@ -150,7 +149,7 @@ impl MetaLister for Lab {
 }
 #[async_trait]
 impl WorkerDispatcher for Lab {
-    async fn submit(&self, addr: &str, task: w::SubmitTaskRequest, _: u64) -> Result<(), Status> {
+    async fn submit(&self, addr: &str, task: w::SubmitTaskRequest) -> Result<(), Status> {
         self.sent.lock().push((addr.into(), task));
         if self.block.swap(false, SeqCst) {
             self.entered.notify_one();
@@ -186,29 +185,62 @@ fn small_load() -> Arc<Lab> {
     lab
 }
 
+fn large_file() -> InodeAttr {
+    InodeAttr {
+        inode_id: 5,
+        mount_id: 1,
+        file_version: 1,
+        block_size: 4 << 20,
+        size: (128 << 20) + 123,
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn large_blocks_bound_the_rpc_without_splitting_job_progress() {
+    let lab = Lab::new(JobKind::Load);
+    lab.job.lock().replicas = 1;
+    *lab.files.lock() = Some(vec![large_file()]);
+    lab.scheduler().tick().await.unwrap();
+    let calls = lab.sent.lock();
+    assert_eq!(
+        calls
+            .iter()
+            .map(|(_, t)| t.blocks.len())
+            .collect::<Vec<_>>(),
+        [16, 16, 1]
+    );
+    assert!(
+        calls
+            .iter()
+            .flat_map(|(_, t)| &t.blocks)
+            .map(|b| b.block_idx)
+            .eq(0..33)
+    );
+    assert_eq!(lab.job.lock().progress.done_blocks, 33);
+    assert_eq!(lab.loaded.load(SeqCst), large_file().size);
+}
+
 #[tokio::test]
 async fn load_overlaps_only_one_group_and_commits_at_page_end() {
-    for (limit, expected) in [(0, 4), (42, 1)] {
-        let lab = small_load();
-        lab.job.lock().bandwidth_limit = limit;
-        let scheduler = lab.scheduler();
-        let tick = tokio::spawn(async move { scheduler.tick().await });
-        lab.entered.notified().await;
-        // The first primary is parked. No later group may start yet.
-        assert_eq!(lab.sent.lock().len(), expected);
-        assert_eq!(lab.loaded.load(SeqCst), 0);
-        assert_eq!(lab.job.lock().progress.done_blocks, 0);
-        lab.release.notify_one();
-        tick.await.unwrap().unwrap();
-        assert_eq!(lab.sent.lock().len(), 9);
-        assert_eq!(lab.loaded.load(SeqCst), 45);
-        let job = lab.job.lock();
-        assert_eq!(job.state, JobState::Succeeded);
-        assert_eq!(
-            (job.progress.done_blocks, job.progress.total_blocks),
-            (9, 9)
-        );
-    }
+    let lab = small_load();
+    let scheduler = lab.scheduler();
+    let tick = tokio::spawn(async move { scheduler.tick().await });
+    lab.entered.notified().await;
+    // The first primary is parked. No later group may start yet.
+    assert_eq!(lab.sent.lock().len(), 4);
+    assert_eq!(lab.loaded.load(SeqCst), 0);
+    assert_eq!(lab.job.lock().progress.done_blocks, 0);
+    lab.release.notify_one();
+    tick.await.unwrap().unwrap();
+    assert_eq!(lab.sent.lock().len(), 9);
+    assert_eq!(lab.loaded.load(SeqCst), 45);
+    let job = lab.job.lock();
+    assert_eq!(job.state, JobState::Succeeded);
+    assert_eq!(
+        (job.progress.done_blocks, job.progress.total_blocks),
+        (9, 9)
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -273,6 +305,7 @@ async fn primary_completion_precedes_replica_fanout() {
 #[tokio::test]
 async fn free_reaches_all_owners() {
     let lab = Lab::new(JobKind::Free);
+    *lab.files.lock() = Some(vec![large_file()]);
     lab.scheduler().tick().await.unwrap();
     let sent = lab.sent.lock();
     assert_eq!(
@@ -283,7 +316,7 @@ async fn free_reaches_all_owners() {
     );
     assert!(
         sent.iter()
-            .all(|(_, req)| req.kind() == m::JobKind::Free && req.blocks.len() == 2)
+            .all(|(_, req)| req.kind() == m::JobKind::Free && req.blocks.len() == 33)
     );
 }
 #[tokio::test]

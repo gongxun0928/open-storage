@@ -1,7 +1,7 @@
 //! Contracts shared by foreground readers, the readahead queue and background jobs.
 mod engine;
 mod identity;
-pub use engine::{FetchQos, FetchStats, P0FetchEngine, UfsSource};
+pub use engine::{FetchStats, P0FetchEngine, UfsSource};
 pub use identity::{CacheKey, FetchBlockMeta, SourceId};
 
 use async_trait::async_trait;

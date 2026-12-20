@@ -310,7 +310,7 @@ async fn submit(
         })
         .transpose()?;
     let mount_id = svc.resolve_mount(name).await?;
-    let record = JobRecord::pending(kind, mount_id, relative.into(), req.recursive, replicas, 0);
+    let record = JobRecord::pending(kind, mount_id, relative.into(), req.recursive, replicas);
     let saved = svc.enqueue(record, key).await?;
     let job = view(&saved);
     Ok((

@@ -91,20 +91,6 @@ impl AsRef<[u8]> for BudgetedBlock {
     }
 }
 
-/// Background traffic can burst for one second. A zero byte rate disables pacing.
-#[derive(Clone, Copy, Debug)]
-pub struct FetchQos {
-    pub bytes_per_sec: u64,
-    pub background_concurrency: usize,
-}
-impl Default for FetchQos {
-    fn default() -> Self {
-        Self {
-            bytes_per_sec: 64 << 20,
-            background_concurrency: 4,
-        }
-    }
-}
 #[derive(Default)]
 pub struct FetchStats {
     pub verified_hit: AtomicU64,
@@ -159,7 +145,7 @@ impl P0FetchEngine {
         source: Arc<dyn FetchSource>,
         max_inflight_bytes: usize,
     ) -> Self {
-        Self::with_peer_and_qos(local, source, max_inflight_bytes, None, FetchQos::default())
+        Self::with_peer_and_qos(local, source, max_inflight_bytes, None, Default::default())
     }
 
     pub fn with_peer_and_qos(
@@ -167,9 +153,10 @@ impl P0FetchEngine {
         source: Arc<dyn FetchSource>,
         max_inflight_bytes: usize,
         peer: Option<Arc<dyn PeerBlockReader>>,
-        qos: FetchQos,
+        qos: open_common::config::BackgroundConfig,
     ) -> Self {
         let limit = max_inflight_bytes.min(Semaphore::MAX_PERMITS);
+        let rate = u64::from(qos.mib_per_sec) << 20;
         Self {
             local,
             source,
@@ -179,14 +166,14 @@ impl P0FetchEngine {
             stats: Arc::default(),
             peer,
             foreground: Arc::new(Semaphore::new(64)),
-            background: Arc::new(Semaphore::new(qos.background_concurrency.max(1))),
+            background: Arc::new(Semaphore::new(usize::from(qos.concurrency.get()))),
             background_bytes: Arc::new(Semaphore::new(limit)),
             readahead: Arc::new(Semaphore::new(READAHEAD_CAPACITY as usize)),
             stop_readahead: tokio::sync::watch::channel(false).0,
             readahead_bytes: Arc::new(Semaphore::new(limit)),
-            rate: qos.bytes_per_sec,
+            rate,
             bucket: Arc::new(Mutex::new(Bucket {
-                tokens: qos.bytes_per_sec as f64,
+                tokens: rate as f64,
                 last: tokio::time::Instant::now(),
             })),
         }
@@ -733,7 +720,28 @@ mod tests {
         engine.stop_readahead().await;
         assert!(engine.flights.lock().is_empty());
     }
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
+    async fn background_fills_share_one_second_of_worker_credit() {
+        let (_, store, source) = setup();
+        let engine = P0FetchEngine::with_peer_and_qos(
+            store,
+            source,
+            3,
+            None,
+            open_common::config::BackgroundConfig {
+                mib_per_sec: 1,
+                ..Default::default()
+            },
+        );
+        let start = tokio::time::Instant::now();
+        engine.pace(1 << 20).await;
+        assert!(start.elapsed().is_zero());
+        let other = engine.clone();
+        tokio::join!(engine.pace(1 << 20), other.pace(2 << 20));
+        assert_eq!(start.elapsed(), std::time::Duration::from_secs(3));
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn foreground_promotes_paced_and_queued_background_flights() {
         let (_, store, src) = setup();
         let engine = P0FetchEngine::with_peer_and_qos(
@@ -741,11 +749,13 @@ mod tests {
             src.clone(),
             6,
             None,
-            FetchQos {
-                bytes_per_sec: 1,
-                background_concurrency: 1,
+            open_common::config::BackgroundConfig {
+                mib_per_sec: 1,
+                concurrency: std::num::NonZeroU16::MIN,
             },
         );
+        engine.pace(1 << 20).await;
+        let start = tokio::time::Instant::now();
         let background = |id| FetchRequest {
             priority: FetchPriority::Background,
             ..request(id)
@@ -764,6 +774,7 @@ mod tests {
             .unwrap();
             assert_eq!(result.unwrap(), "xyz");
         }
+        assert!(start.elapsed().is_zero());
         assert_eq!(paced.await.unwrap(), "xyz");
         assert_eq!(queued.await.unwrap(), "xyz");
         assert_eq!(src.calls.load(Ordering::Relaxed), 2);

@@ -607,15 +607,10 @@ mod client_args {
         #[arg(long)]
         pub recursive: bool,
 
-        /// Copies per block to end up with, the primary worker's included.
-        /// A `replicate` job's; the Master's default if left out.
+        /// Copies per block for load or replicate, including the primary.
+        /// Defaults to the Master's replica count.
         #[arg(long)]
         pub replicas: Option<u32>,
-
-        /// How many bytes per second each worker may fetch at most.
-        /// No cap if left out.
-        #[arg(long)]
-        pub bandwidth_limit: Option<u64>,
     }
 
     #[derive(Debug, Args)]
@@ -663,11 +658,6 @@ mod client_args {
         /// The Master's default if left out.
         #[arg(long)]
         pub replicas: Option<u32>,
-
-        /// How many bytes per second each worker may fetch at most.
-        /// No cap if left out.
-        #[arg(long)]
-        pub bandwidth_limit: Option<u64>,
     }
 
     /// A `free` job the short way: drop a path's cached blocks.
@@ -690,7 +680,6 @@ mod client_args {
                 path,
                 recursive,
                 replicas,
-                bandwidth_limit,
                 ..
             } = self;
             open_client::JobSpec {
@@ -700,7 +689,6 @@ mod client_args {
                 recursive: *recursive || (*kind == JobType::Import && mount_id.is_none()),
                 // Left out is the Master's to decide: 0 for none given.
                 replicas: replicas.unwrap_or(0),
-                bandwidth_limit: bandwidth_limit.unwrap_or(0),
             }
         }
     }
@@ -717,7 +705,6 @@ mod client_args {
                         recursive,
                     },
                 replicas,
-                bandwidth_limit,
                 ..
             } = self;
             open_client::JobSpec {
@@ -726,7 +713,6 @@ mod client_args {
                 path: path.clone(),
                 recursive: *recursive,
                 replicas: replicas.unwrap_or(0),
-                bandwidth_limit: bandwidth_limit.unwrap_or(0),
             }
         }
     }
@@ -750,7 +736,6 @@ mod client_args {
                 path: path.clone(),
                 recursive: *recursive,
                 replicas: 0,
-                bandwidth_limit: 0,
             }
         }
     }
@@ -1232,8 +1217,6 @@ mod tests {
             "--recursive",
             "--replicas",
             "3",
-            "--bandwidth-limit",
-            "1048576",
         ])
         .unwrap()
         else {
@@ -1248,12 +1231,10 @@ mod tests {
                 path: "train/part-0".into(),
                 recursive: true,
                 replicas: 3,
-                bandwidth_limit: 1_048_576,
             }
         );
 
-        // What is left out is the Master's to decide: no recursion, the
-        // default number of copies, no cap.
+        // Use the default replica count for a non-recursive job.
         let Command::Job(JobArgs {
             command: JobCommand::Submit(args),
         }) = parse(&[
@@ -1278,7 +1259,6 @@ mod tests {
                 path: "a".into(),
                 recursive: false,
                 replicas: 0,
-                bandwidth_limit: 0,
             }
         );
 
@@ -1359,8 +1339,6 @@ mod tests {
             "--recursive",
             "--replicas",
             "2",
-            "--bandwidth-limit",
-            "4096",
         ])
         .unwrap() else {
             panic!("expected a load command")
@@ -1373,7 +1351,6 @@ mod tests {
                 path: "train".into(),
                 recursive: true,
                 replicas: 2,
-                bandwidth_limit: 4096,
             }
         );
 
@@ -1389,7 +1366,6 @@ mod tests {
                 path: "train/part-0".into(),
                 recursive: true,
                 replicas: 0,
-                bandwidth_limit: 0,
             }
         );
 
@@ -1403,9 +1379,7 @@ mod tests {
         );
         assert!(parse(&["load", "--recursive"]).is_err());
         assert!(parse(&["free", "7"]).is_err());
-        // Dropping cached blocks copies nothing and fetches nothing: there is nothing to cap.
         assert!(parse(&["free", "7", "p", "--replicas", "2"]).is_err());
-        assert!(parse(&["free", "7", "p", "--bandwidth-limit", "2"]).is_err());
     }
 
     #[cfg(all(feature = "role-fuse", feature = "role-s3-gateway"))]
