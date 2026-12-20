@@ -111,6 +111,10 @@ disks = [
   { path = "/mnt/nvme0/open-store", capacity_bytes = 7000000000000 },
   { path = "/mnt/nvme1/open-store", capacity_bytes = 7000000000000 },
 ]
+
+[worker.background]
+mib_per_sec = 64   # 整数 MiB/s，0 关闭速率限制
+concurrency = 4    # 后台并发填充的块数上限，最小为 1
 ```
 
 多进程部署时，在 `[master]`、`[metastore]`、`[worker]` 三节分别设置相同的 `internal_token`。例如用 `openssl rand -hex 32` 生成一次，仅向这三类服务分发。Worker 注册、心跳和 MetaStore 挂载同步需要此令牌；缺失或不匹配会收到 `Unauthenticated`。控制面使用 HTTP，需通过受保护的网络传输令牌和回源凭据。`all-in-one` 在启动时自动生成并分发进程内令牌。Worker 的 `read_timeout_ms` 默认 30000，包括等待前台并发槽的时间。
@@ -506,9 +510,12 @@ open-store job status --master http://10.0.0.100:9000 <job_id>       # 等 state
 open-store job cancel --master http://10.0.0.100:9000 <job_id>
 
 # 预热（后台 Job）。--replicas：每个块最终几份缓存，含主，不传由 Master 定
-#                     --bandwidth-limit：每个 Worker 每秒最多回源多少字节，这里是 100 MiB/s
-open-store load --master http://10.0.0.100:9000 1 train/ --recursive --replicas 2 --bandwidth-limit 104857600
+open-store load --master http://10.0.0.100:9000 1 train/ --recursive --replicas 2
 ```
+
+预热是离线任务。大文件处理期间，后续任务可能保持 `PENDING`。提交后可以断开连接，按需查询或取消。进度按页提交，处理大文件时可能长时间不变。
+
+每个 Worker 上的 Load 和 Replicate 共用 `[worker.background]` 的额度，修改配置后重启该 Worker 生效。默认每秒补充 64 MiB，最多积攒 1 秒，提交新任务不会重置额度。本地未命中时，Worker 在读取 Peer 或 UFS 前按块的逻辑长度扣减额度。整块读写可能短时超过设定速率。前台读取使用独立额度。
 
 ### 6.3 对象被改写之后
 

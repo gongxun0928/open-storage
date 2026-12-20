@@ -118,10 +118,6 @@ async fn tcp_reads_and_mount_rotation() {
             .serve_with_incoming(TcpListenerStream::new(listener)),
     );
     let config = WorkerConfig {
-        internal_token: Default::default(),
-        read_timeout_ms: 30_000,
-        cache_block_size: open_common::DEFAULT_BLOCK_SIZE,
-        worker_key: String::new(),
         data_addr: "127.0.0.1:0".parse().unwrap(),
         control_addr: "127.0.0.1:0".parse().unwrap(),
         master_addr: format!("http://{addr}"),
@@ -130,6 +126,7 @@ async fn tcp_reads_and_mount_rotation() {
             path: dir.path().into(),
             capacity_bytes: 32 << 20,
         }],
+        ..Default::default()
     };
     let store = Arc::new(MockUfs::new());
     let creates = Arc::new(AtomicUsize::new(0));
@@ -340,10 +337,6 @@ async fn metrics_endpoint_reports_what_the_worker_did() {
     let ufs = Arc::new(MockUfs::new());
     let worker = open_worker::start_with_ufs_factory(
         WorkerConfig {
-            internal_token: Default::default(),
-            read_timeout_ms: 30_000,
-            cache_block_size: open_common::DEFAULT_BLOCK_SIZE,
-            worker_key: String::new(),
             data_addr: "127.0.0.1:0".parse().unwrap(),
             control_addr: "127.0.0.1:0".parse().unwrap(),
             master_addr: format!("http://{addr}"),
@@ -352,6 +345,7 @@ async fn metrics_endpoint_reports_what_the_worker_did() {
                 path: dir.path().into(),
                 capacity_bytes: 32 << 20,
             }],
+            ..Default::default()
         },
         {
             let ufs = ufs.clone();
@@ -571,9 +565,6 @@ async fn run_tasks() {
         open_worker::start_with_ufs_factory(
             WorkerConfig {
                 internal_token: token.clone(),
-                read_timeout_ms: 30_000,
-                cache_block_size: open_common::DEFAULT_BLOCK_SIZE,
-                worker_key: String::new(),
                 master_addr: format!("http://{addr}"),
                 data_addr: "127.0.0.1:0".parse().unwrap(),
                 control_addr: "127.0.0.1:0".parse().unwrap(),
@@ -582,6 +573,7 @@ async fn run_tasks() {
                     path: disk.path().join(name),
                     capacity_bytes: 32 << 20,
                 }],
+                ..Default::default()
             },
             Arc::new(move |_| Ok(store.clone())),
         )

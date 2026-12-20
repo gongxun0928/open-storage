@@ -4,12 +4,12 @@
 
 ## 按问题查复盘
 
-截至 2026-12-18，收录 GitHub 上已完成的 28 个问题。实现以 [`0c08e65`](https://github.com/gongxun0928/open-storage/commit/0c08e65d4c6d3863127e8965304b632f4a273fde) 为准。实验数字取自各自的 PR 或专题记录，复跑时先核对版本、环境和负载。
+各案例记录当时的实现和验证条件。实验数字取自对应的 PR 或专题记录，复跑时先核对版本、环境和负载。
 
 | 沿一条路径学习 | 按 issue 直达案例 |
 | --- | --- |
 | [读请求与版本一致性](lessons/reads.md) | [#1 凭据外泄](lessons/reads.md#1-公开接口在哪里去掉凭据) · [#2 断连取消](lessons/reads.md#2-客户端断连后谁负责取消回源) · [#3 副本切换](lessons/reads.md#3-主副本可连接却读失败时该不该换副本) · [#4 Range 偏移](lessons/reads.md#4-为什么响应是-206-却取错了末尾四字节) · [#5 完整块落盘](lessons/reads.md#5-缓存还有空间为什么完整块放不进去) · [#39 覆盖时读冲突](lessons/reads.md#39-读到版本冲突和读错内容有什么区别) · [#64 回退后混版](lessons/reads.md#64-恢复备份后相同的版本号还能代表同一内容吗) |
-| [小文件与目录遍历](lessons/namespace.md) | [#6 页缓存隔离](lessons/namespace.md#6-怎样让内核缓存不混用两个版本) · [#7 读后查属性](lessons/namespace.md#7-已经读完数据为什么还要查一次属性) · [#8 打开文件](lessons/namespace.md#8-为什么打开文件要重新走一遍目录树) · [#9 目录分页](lessons/namespace.md#9-小缓冲区为什么会触发重复的全目录扫描) · [#10 批量取属性](lessons/namespace.md#10-每页为何又多出几百次属性查询) · [#11 递归扫描](lessons/namespace.md#11-列出一个目录为什么要扫描所有后代) · [#38 后台 Load](lessons/namespace.md#38-前台热读时后台预热为什么变慢) · [#40 热读口径](lessons/namespace.md#40-为什么同为热读吞吐可以相差几倍) |
+| [小文件与目录遍历](lessons/namespace.md) | [#6 页缓存隔离](lessons/namespace.md#6-怎样让内核缓存不混用两个版本) · [#7 读后查属性](lessons/namespace.md#7-已经读完数据为什么还要查一次属性) · [#8 打开文件](lessons/namespace.md#8-为什么打开文件要重新走一遍目录树) · [#9 目录分页](lessons/namespace.md#9-小缓冲区为什么会触发重复的全目录扫描) · [#10 批量取属性](lessons/namespace.md#10-每页为何又多出几百次属性查询) · [#11 递归扫描](lessons/namespace.md#11-列出一个目录为什么要扫描所有后代) · [#38 后台 Load](lessons/namespace.md#38-前台热读时后台预热为什么变慢) · [#40 热读口径](lessons/namespace.md#40-为什么同为热读吞吐可以相差几倍) · [#67、#69 后台预热预算](lessons/namespace.md#67-为什么预热只在-worker-上限速) · [#68 导入时省掉 HEAD](lessons/namespace.md#68-什么时候可以省掉覆盖文件的-head) |
 | [写入与故障恢复](lessons/recovery.md) | [#12 流式快照](lessons/recovery.md#12-怎样导出大快照并保证崩溃后还能打开) · [#35 WAL 持锁](lessons/recovery.md#35-同步写持有互斥锁就能解释读延迟吗) · [#36 同步批写](lessons/recovery.md#36-既有-raft-日志为什么还要同步写-rocksdb) · [#37 安装快照时读空](lessons/recovery.md#37-通过读屏障后为什么还会读到临时空目录) · [#65 首地址失联](lessons/recovery.md#65-为什么仅停掉一台-follower-也会让写入失败) · [#66 重启后槽位错配](lessons/recovery.md#66-为什么同一数据目录重启会多出一个-worker) |
 | [性能瓶颈与验证方法](lessons/performance.md) | [#33 读写干扰](lessons/performance.md#33-文件完全不重叠为什么读写仍相互影响) · [#34 缓存失效](lessons/performance.md#34-为什么消除了数百万次回读而尾延迟没有改善) · [#41 批量导入](lessons/performance.md#41-百万文件导入为什么要重复解析同一个父目录) · [#42 物理冷读](lessons/performance.md#42-关掉应用缓存就是冷读吗) · [#43 每文件内存](lessons/performance.md#43-每个热文件究竟占多少内存) · [#44 热点迁移](lessons/performance.md#44-更精细的频率统计为什么可能拖慢热点迁移) · [#45 吞吐上限](lessons/performance.md#45-增加线程和通道为什么不再提高吞吐) |
 

@@ -483,13 +483,12 @@ impl JobService for RegistryServer {
             .map_err(|_| Status::invalid_argument("unknown job kind"))?;
         let mut registry = self.0.lock();
         registry.job_calls.push(format!(
-            "submit {} {} {} recursive={} replicas={} bandwidth_limit={}",
+            "submit {} {} {} recursive={} replicas={}",
             kind.as_str_name(),
             request.mount_id,
             request.target_path,
             request.recursive,
-            request.replicas,
-            request.bandwidth_limit
+            request.replicas
         ));
         registry.next_job_id += 1;
         // A job starts out queued: nothing ran yet, so nothing is counted.
@@ -500,7 +499,6 @@ impl JobService for RegistryServer {
             target_path: request.target_path,
             recursive: request.recursive,
             replicas: request.replicas,
-            bandwidth_limit: request.bandwidth_limit,
             state: master::JobState::Pending as i32,
             error: String::new(),
             progress: Some(master::JobProgress::default()),

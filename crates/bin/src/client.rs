@@ -118,7 +118,6 @@ fn job_fields(info: &JobInfo) -> Vec<String> {
     } else {
         fields.extend([
             field("replicas", info.replicas),
-            field("bandwidth_limit", info.bandwidth_limit),
             field("blocks_done", info.progress.done_blocks),
             field("blocks_total", info.progress.total_blocks),
             field("blocks_failed", info.progress.failed_blocks),
@@ -347,7 +346,6 @@ mod tests {
             path: "train".into(),
             recursive: true,
             replicas: 0,
-            bandwidth_limit: 50 << 20,
             state,
             error: error.into(),
             progress,
@@ -423,7 +421,6 @@ mod tests {
              path\ttrain\n\
              recursive\ttrue\n\
              replicas\t0\n\
-             bandwidth_limit\t52428800\n\
              blocks_done\t120\n\
              blocks_total\t300\n\
              blocks_failed\t0\n"

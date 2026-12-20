@@ -185,7 +185,6 @@ impl MasterApp {
                 && old.target_path == job.target_path
                 && old.recursive == job.recursive
                 && old.replicas == job.replicas
-                && old.bandwidth_limit == job.bandwidth_limit
             {
                 Reply::Job(existing.clone())
             } else {

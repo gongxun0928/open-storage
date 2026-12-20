@@ -129,7 +129,7 @@ pub struct BlockKey {
 1. **`master.proto`**：
    - `MountService`：`CreateMount` / `DeleteMount` / `ListMounts` / `UpdateMountCredentials`。公开返回值省略凭据。MetaStore 通过认证后的 `SyncMounts` 获取完整配置，Worker 通过认证后的注册和心跳同步。
    - `ClusterService`：`RegisterWorker` / `Heartbeat`（返回 `SlotTable` 增量/全量、`Mount` 表修订、`MetaRoute`）/ `GetTopology`
-   - `JobService`：`SubmitJob(kind: Load|Free|Replicate|Import, mount_id, target_path, recursive, replicas, bandwidth_limit)` / `GetJobStatus` / `CancelJob`
+   - `JobService`：`SubmitJob(kind: Load|Free|Replicate|Import, mount_id, target_path, recursive, replicas)` / `GetJobStatus` / `CancelJob`
    - `Import` 任务支持绝对路径。Master 在提交时将挂载名解析为固定 ID，按页调用 MetaStore 的内部 `ImportPage`，把游标和计数一起保存到任务检查点。该任务无需 Worker。
 2. **`metastore.proto`**：
    - [目录 Import](import-list.md) 按页发现并发布对象元数据。每个文件的内容版本由 ETag 区分，内部另存最近一次元数据发布的 Raft 日志位置。提交时同时核对两者，避免迟到的 LIST 覆盖并发发布。单个批次原子提交，整个目录没有统一快照。读取和 Load 固定已发布的版本，后续源端变更需要显式 Refresh 或再次 Import。
@@ -140,7 +140,8 @@ pub struct BlockKey {
 3. **`worker.proto`**：
    - `WorkerControlService`：`SubmitTask(job_id, task_id, kind: Load|Free|Replicate, blocks, source_peer_hint)` / `CancelJob(job_id)` / `GetWorkerStats`
    - Master 调用 `SubmitTask` 和 `CancelJob` 时携带内部令牌，Worker 在执行前验证。每个 `BlockMeta` 的 `file_size`、`file_version` 和 `etag` 来自同一份 inode 属性。Worker 按文件长度校验块范围，冷块按 ETag 做条件读取并检查实际长度。
-   - 未限速的 Load 在整页文件各自至多占一个块时，每组并发下发至多 4 个文件。每个文件先完成主副本再分发其他副本，每组收齐结果后才进入下一组。按目录页提交游标、完成块数和字节数，重试从上一次提交的页边界开始。
+   - Load 在整页文件各自至多占一个块时，每组并发下发至多 4 个文件。每个文件先完成主副本再分发其他副本，每组收齐结果后才进入下一组。按目录页提交游标、完成块数和字节数，重试从上一次提交的页边界开始。
+   - Load 和 Replicate 每批最多 64 个块、合计最多 64 MiB。按最低非零配置 1 MiB/s 算，4 个并发文件在同一 Worker 上最多需要 256 秒的速率额度。任务 RPC 超时为 5 分钟，取消 RPC 为 5 秒。Free 无需传输数据，每批只限制为 64 个块。
 
 ---
 
@@ -153,6 +154,7 @@ pub struct BlockKey {
 - `FetchPriority`：`Foreground (P0)` / `Readahead (P1)` / `Background (P2)`。
 - `FetchPolicy`：`LocalOnly` / `UfsOnly` / `PeerThenUfs { peer_addr: String }`。
 - `P0FetchEngine::fetch` 接受已校验的块元数据，按完整缓存键合并请求，返回完整块或明确错误。
+- 每个 Worker 用一个令牌桶和一组并发槽控制后台填充。本地命中不消耗额度。前台请求可提升正在排队或等待令牌的同一块，复用在途读取。配置见[运维手册](operations.md)。
 
 ---
 

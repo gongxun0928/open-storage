@@ -249,11 +249,9 @@ pub struct JobSpec {
     pub path: String,
     /// Also cover everything below a directory.
     pub recursive: bool,
-    /// Copies per block to end up with, the primary worker's included
-    /// (`Replicate` only). `0` leaves the count to the Master.
+    /// Copies per block for Load or Replicate, including the primary.
+    /// `0` leaves the count to the Master.
     pub replicas: u32,
-    /// How many bytes per second each worker may fetch at most. `0` means no cap.
-    pub bandwidth_limit: u64,
 }
 
 /// A job as the Master reports it.
@@ -266,7 +264,6 @@ pub struct JobInfo {
     pub path: String,
     pub recursive: bool,
     pub replicas: u32,
-    pub bandwidth_limit: u64,
     pub state: JobState,
     /// Why the job stopped short; empty otherwise.
     pub error: String,
@@ -282,7 +279,6 @@ impl JobInfo {
             path: info.target_path,
             recursive: info.recursive,
             replicas: info.replicas,
-            bandwidth_limit: info.bandwidth_limit,
             state: JobState::from_wire(info.state)?,
             error: info.error,
             progress: info

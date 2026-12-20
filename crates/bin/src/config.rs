@@ -466,6 +466,17 @@ mod tests {
     }
 
     #[test]
+    fn worker_background_budget() {
+        let default = ConfigFile::default().worker.background;
+        assert_eq!((default.mib_per_sec, default.concurrency.get()), (64, 4));
+        let config =
+            ConfigFile::parse("[worker.background]\nmib_per_sec = 1\nconcurrency = 2").unwrap();
+        let budget = config.worker.background;
+        assert_eq!((budget.mib_per_sec, budget.concurrency.get()), (1, 2));
+        assert!(ConfigFile::parse("[worker.background]\nconcurrency = 0").is_err());
+    }
+
+    #[test]
     fn what_is_not_understood_is_refused() {
         // A misspelt section would silently do nothing.
         let error = ConfigFile::parse("[mastre]\nbackend = \"memory\"").unwrap_err();

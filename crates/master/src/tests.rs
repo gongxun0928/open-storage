@@ -581,7 +581,6 @@ async fn job_rpc_and_wal_recovery() {
             kind: JobKind::Free.into(),
             target_path: "images".into(),
             recursive: true,
-            bandwidth_limit: 4096,
             ..Default::default()
         })
         .await
@@ -1036,7 +1035,6 @@ fn restored_placement_indexes_only_active_jobs() {
                     target_path: "/ds".into(),
                     recursive: true,
                     replicas: 0,
-                    bandwidth_limit: 0,
                     state,
                     list_cursor: vec![],
                     progress: Default::default(),

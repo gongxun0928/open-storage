@@ -204,7 +204,6 @@ impl MasterClient {
             target_path: spec.path,
             recursive: spec.recursive,
             replicas: spec.replicas,
-            bandwidth_limit: spec.bandwidth_limit,
         };
         let info = self
             .call(|ep| {

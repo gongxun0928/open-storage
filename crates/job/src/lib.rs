@@ -54,7 +54,6 @@ pub struct JobRecord {
     pub target_path: String,
     pub recursive: bool,
     pub replicas: u32,
-    pub bandwidth_limit: u64,
     pub state: JobState,
     pub list_cursor: Vec<u8>,
     pub progress: Progress,
@@ -68,7 +67,6 @@ impl JobRecord {
         target_path: String,
         recursive: bool,
         replicas: u32,
-        bandwidth_limit: u64,
     ) -> Self {
         Self {
             job_id: 0,
@@ -77,7 +75,6 @@ impl JobRecord {
             target_path,
             recursive,
             replicas,
-            bandwidth_limit,
             state: JobState::Pending,
             list_cursor: vec![],
             progress: Progress::default(),
@@ -144,12 +141,7 @@ pub trait MetaLister: Send + Sync {
 #[async_trait]
 pub trait WorkerDispatcher: Send + Sync {
     /// Return success after every block is committed, including on replay.
-    async fn submit(
-        &self,
-        addr: &str,
-        task: w::SubmitTaskRequest,
-        bandwidth_limit: u64,
-    ) -> Result<(), Status>;
+    async fn submit(&self, addr: &str, task: w::SubmitTaskRequest) -> Result<(), Status>;
     async fn cancel(&self, addr: &str, id: u64) -> Result<(), Status>;
 }
 
@@ -335,10 +327,8 @@ impl JobScheduler {
             return Ok(());
         }
         let page = self.meta.page(job, &view).await?;
-        // Match one Worker's default number of background slots. Large
-        // files already batch blocks, and throttled jobs must stay serial.
+        // Overlap single-block files. Large files already batch their blocks.
         let width = if job.kind == JobKind::Load
-            && job.bandwidth_limit == 0
             && page.files.iter().all(|f| f.size <= u64::from(f.block_size))
         {
             4
@@ -394,8 +384,15 @@ impl JobScheduler {
             return Err(Status::out_of_range("block index exceeds u32"));
         }
         progress.total_blocks = count;
-        for start in (0..count).step_by(64) {
-            let end = count.min(start + 64);
+        // Pace at most one maximum-sized block's worth of data per RPC.
+        // Free does no data transfer, so only the block count matters.
+        let batch = if job.kind == JobKind::Free {
+            64
+        } else {
+            (open_common::MAX_BLOCK_SIZE / file.block_size).clamp(1, 64)
+        };
+        for start in (0..count).step_by(batch as usize) {
+            let end = count.min(start + u64::from(batch));
             if let Err(e) = self.batch(term, job, view, file, start..end).await {
                 progress.failed_blocks = end - start;
                 return Err(e);
@@ -517,7 +514,6 @@ impl JobScheduler {
                         blocks,
                         source_peer_hint: hint,
                     },
-                    job.bandwidth_limit,
                 )
                 .await?;
         }
