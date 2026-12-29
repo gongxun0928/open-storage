@@ -83,21 +83,25 @@ fn member_key(p: &Proof) -> &str {
         .key
 }
 
-async fn measure(
-    root: &Path,
-    round: usize,
-    clients: usize,
-    limit: usize,
-    meta_limit: usize,
-    mode: Mode,
-    count: usize,
-) -> Result<()> {
-    let temp = tempfile::tempdir_in(root)?;
+#[path = "native_p0/stream.rs"]
+mod stream;
+
+type Meta = NativeMetaClient<tonic::transport::Channel>;
+type Data = NativeDataClient<tonic::transport::Channel>;
+struct Fixture {
+    h: open_metastore::MetaStoreHandle,
+    n: open_datanode::Handle,
+    c: Meta,
+    d: Data,
+    k: NativeAuth,
+}
+
+async fn setup(root: &Path, limit: usize, meta_limit: usize, writers: usize) -> Result<Fixture> {
     let listen = "127.0.0.1:0".parse()?;
     let mut cfg = MetaStoreConfig {
         listen_addr: listen,
         master_addr: String::new(),
-        data_dir: temp.path().join("raft"),
+        data_dir: root.join("raft"),
         ..Default::default()
     };
     cfg.raft.peers.insert(1, listen);
@@ -125,19 +129,40 @@ async fn measure(
         ))
         .await?
         .into_inner();
+    ensure!(writers == 1, "single-writer baseline");
     let n = open_datanode::start(
         open_datanode::Config {
             listen,
             metastore: h.addr(),
-            root: temp.path().join("volume"),
-            node: k.node,
-            signing: k.signing,
+            root: root.join("volume"),
+            node: k.node.clone(),
+            signing: k.signing.clone(),
             max_batch: limit,
         },
         mount,
     )
     .await?;
-    let mut d = NativeDataClient::connect(format!("http://{}", n.addr())).await?;
+    let d = NativeDataClient::connect(format!("http://{}", n.addr())).await?;
+    Ok(Fixture { h, n, c, d, k })
+}
+
+async fn measure(
+    root: &Path,
+    round: usize,
+    clients: usize,
+    (limit, writers): (usize, usize),
+    meta_limit: usize,
+    mode: Mode,
+    count: usize,
+) -> Result<()> {
+    let temp = tempfile::tempdir_in(root)?;
+    let Fixture {
+        h,
+        n,
+        mut c,
+        mut d,
+        k,
+    } = setup(temp.path(), limit, meta_limit, writers).await?;
     let window = mode.window();
     let start = Arc::new(Barrier::new(clients));
     let mut tasks = JoinSet::new();
@@ -406,7 +431,24 @@ async fn main() -> Result<()> {
         .to_string_lossy()
         .parse()?;
     let suite = args.next().unwrap_or_default();
+    if suite == "stream" {
+        let mut number = || {
+            args.next()
+                .context("expected builds, concurrency, frame limit, writers")?
+                .to_string_lossy()
+                .parse::<usize>()
+                .map_err(anyhow::Error::from)
+        };
+        let (builds, parallel, limit, writers) = (number()?, number()?, number()?, number()?);
+        ensure!(args.next().is_none());
+        return stream::measure(Path::new(&root), round, builds, parallel, limit, writers).await;
+    }
     if suite == "p0-build" || suite == "p0-put" {
+        let writers = args
+            .next()
+            .map(|v| v.to_string_lossy().parse::<usize>())
+            .transpose()?
+            .unwrap_or(1);
         ensure!(args.next().is_none() && (1..=6).contains(&round));
         let (mode, mut cases) = if suite == "p0-build" {
             println!(
@@ -427,7 +469,16 @@ async fn main() -> Result<()> {
         };
         cases.rotate_left((round - 1) % 4);
         for (clients, limit, count) in cases {
-            measure(Path::new(&root), round, clients, limit, 8, mode, count).await?;
+            measure(
+                Path::new(&root),
+                round,
+                clients,
+                (limit, writers),
+                8,
+                mode,
+                count,
+            )
+            .await?;
         }
         return Ok(());
     }
@@ -452,7 +503,7 @@ async fn main() -> Result<()> {
             }
             modes.rotate_left((round - 1) % 3);
             for mode in modes {
-                measure(Path::new(&root), round, clients, limit, 8, mode, count).await?;
+                measure(Path::new(&root), round, clients, (limit, 1), 8, mode, count).await?;
             }
         }
         return Ok(());
@@ -474,7 +525,7 @@ async fn main() -> Result<()> {
         loads.rotate_left((round - 1) % 2);
         for (clients, count) in loads {
             for &mode in &modes {
-                measure(Path::new(&root), round, clients, 1, 8, mode, count).await?;
+                measure(Path::new(&root), round, clients, (1, 1), 8, mode, count).await?;
             }
         }
         return Ok(());
@@ -494,7 +545,7 @@ async fn main() -> Result<()> {
                 Path::new(&root),
                 round,
                 clients,
-                limit,
+                (limit, 1),
                 meta_limit,
                 mode,
                 count,
