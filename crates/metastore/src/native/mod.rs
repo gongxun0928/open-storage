@@ -236,6 +236,35 @@ pub(crate) fn apply(db: &dyn ReadView, batch: &mut Records, op: Mutation) -> io:
     if !m.online {
         return reject("volume reconciling");
     }
+    if let Mutation::Reclaim(req) = op {
+        let (Some(expected), Some(next)) = (req.expected, req.next) else {
+            return reject("missing reclaim fields");
+        };
+        if expected.session.as_ref() != Some(&s) {
+            return reject("foreign reclaim session");
+        }
+        let (Ok(old), Ok(next)) = (volume::state(expected), volume::point(next)) else {
+            return reject("invalid witness");
+        };
+        return physical(
+            db,
+            batch,
+            Some(m),
+            volume::Mutation::Reclaim(old, next),
+            false,
+        );
+    }
+    apply_online(db, batch, s, op)
+}
+
+// Only point mutations may share the mount check within a log entry.
+// The caller supplies a session read from the current state machine.
+fn apply_online(
+    db: &dyn ReadView,
+    batch: &mut Records,
+    s: VolumeSession,
+    op: Mutation,
+) -> io::Result<Outcome> {
     let row = match op {
         Mutation::BeginBuild(manifest) => {
             return build::begin(db, batch, s, std::sync::Arc::unwrap_or_clone(manifest));
@@ -253,42 +282,30 @@ pub(crate) fn apply(db: &dyn ReadView, batch: &mut Records, op: Mutation) -> io:
         Mutation::AbortBuild(req) => {
             return build::decide(db, batch, s, req.build_id, req.digest, false);
         }
-        Mutation::Reclaim(req) => {
-            let (Some(expected), Some(next)) = (req.expected, req.next) else {
-                return reject("missing reclaim fields");
-            };
-            if expected.session.as_ref() != Some(&s) {
-                return reject("foreign reclaim session");
-            }
-            let (Ok(old), Ok(next)) = (volume::state(expected), volume::point(next)) else {
-                return reject("invalid witness");
-            };
-            return physical(
-                db,
-                batch,
-                Some(m),
-                volume::Mutation::Reclaim(old, next),
-                false,
-            );
-        }
         Mutation::Reserve(request) => {
             if !valid_reservation(&request) {
                 return reject("invalid reservation");
             }
             // Validate the whole request before staging any writes. Only an
             // identical, still unbound slot in this mount may be reissued.
-            for id in &request.request_ids {
-                if let Some(old) = lookup(db, id, s.mount)?
-                    && old.phase() != Phase::Reserved
+            let keys: Vec<_> = request
+                .request_ids
+                .iter()
+                .map(|id| [OPS, id].concat())
+                .collect();
+            let current = db.multi_get(&keys)?;
+            if current.len() != keys.len() {
+                return Err(io::Error::other("incomplete reservation lookup"));
+            }
+            for (id, raw) in request.request_ids.iter().zip(current) {
+                if let Some(bytes) = raw
+                    && checked(decode(&bytes)?, id, s.mount)?.phase() != Phase::Reserved
                 {
                     return reject("request ID already consumed");
                 }
             }
-            for id in request.request_ids {
-                batch.insert(
-                    [OPS, id.as_slice()].concat(),
-                    encode(&reserved(id, s.mount))?,
-                );
+            for (key, id) in keys.into_iter().zip(request.request_ids) {
+                batch.insert(key, encode(&reserved(id, s.mount))?);
             }
             return ok(Answer::Reserved(s));
         }
@@ -391,7 +408,7 @@ pub(crate) fn apply(db: &dyn ReadView, batch: &mut Records, op: Mutation) -> io:
             }
             row
         }
-        Mutation::Prepare(_) | Mutation::Confirm(_) => unreachable!(),
+        Mutation::Prepare(_) | Mutation::Confirm(_) | Mutation::Reclaim(_) => unreachable!(),
     };
     ok(Answer::Operation(Plan {
         session: Some(s),

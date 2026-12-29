@@ -932,3 +932,4 @@ async fn reserved_put_does_not_ack_local_seal_if_metastore_is_down() {
     h.shutdown().await.unwrap();
 }
 mod build;
+mod pipeline;

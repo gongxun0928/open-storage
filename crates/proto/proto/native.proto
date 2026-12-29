@@ -17,6 +17,8 @@ service NativeMeta {
   rpc ReservePuts(Reservation) returns (Grants);
   // Node-only forwarding of an already sealed reserved object.
   rpc PublishReserved(Proof) returns (Operation);
+  // Transport batching only. Each item has its own CAS, outcome and retry ID.
+  rpc PublishReservedBatch(PublishReceipts) returns (PublishResults);
   // A complete build is visible through one independent, versioned name.
   rpc BeginBuild(BuildManifest) returns (BuildView);
   rpc CommitBuild(BuildCommit) returns (BuildState);
@@ -41,6 +43,15 @@ service NativeData {
   rpc Read(Proof) returns (Body);
   // Ordered, all-or-error response. Each grant is independently authorized.
   rpc ReadBatch(ReadGrants) returns (ReadBodies);
+}
+
+message PublishReceipts { repeated Proof receipts = 1; }
+message PublishResults { repeated PublishResult results = 1; }
+// In request order. A record is present only for a successful publication.
+message PublishResult {
+  Record record = 1;
+  int32 code = 2; // gRPC status
+  string message = 3;
 }
 
 message BuildSpec {

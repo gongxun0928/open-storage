@@ -178,7 +178,7 @@ async fn snapshot_install_invalidates_preparation_even_at_same_position() {
 #[derive(Default)]
 pub(crate) struct ApplyGate {
     entered: tokio::sync::Notify,
-    release: tokio::sync::Notify,
+    pub(super) release: tokio::sync::Notify,
 }
 
 impl ApplyGate {
@@ -189,7 +189,7 @@ impl ApplyGate {
             .unwrap();
     }
 
-    async fn entered(&self) {
+    pub(super) async fn entered(&self) {
         tokio::time::timeout(Duration::from_secs(2), self.entered.notified())
             .await
             .unwrap();

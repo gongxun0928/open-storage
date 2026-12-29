@@ -94,7 +94,7 @@ pub(super) async fn measure(
     // run (up to 8 GiB of input) without unbounded command-line allocation.
     ensure!((1..=2048).contains(&builds) && (1..=builds.min(16)).contains(&parallel));
     let temp = tempfile::tempdir_in(root)?;
-    let Fixture { h, n, mut c, d, k } = setup(temp.path(), limit, 8, writers).await?;
+    let Fixture { h, n, mut c, d, k } = setup(temp.path(), limit, 8, writers, 1).await?;
     let jobs: Vec<_> = (0..builds).map(prepare).collect();
     let slots = Arc::new(Semaphore::new(8));
     let start = Instant::now();

@@ -497,11 +497,15 @@ impl Local<'_> {
         }
         Ok(a)
     }
-    pub(crate) async fn write(&self, cmd: Command) -> Result<Reply, Status> {
+    pub(crate) fn prepare_write(&self, cmd: Command) -> Result<Vec<u8>, Status> {
         let request = self.db.proposal(cmd).map_err(internal)?;
         if !self.db.epoch.valid(self.seq) {
             return Err(installing());
         }
+        Ok(request)
+    }
+    pub(crate) async fn write(&self, cmd: Command) -> Result<Reply, Status> {
+        let request = self.prepare_write(cmd)?;
         let result = self
             .node
             .client_write(request.into())

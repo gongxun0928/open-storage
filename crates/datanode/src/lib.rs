@@ -1,21 +1,19 @@
 //! Loopback-only Native P0. One independently mounted v3 volume per server.
 #![forbid(unsafe_code)]
 mod mount;
+mod publish;
 mod writer;
 
 use anyhow::{Result, ensure};
 use open_common::config::InternalToken;
 use open_proto::{
     native::{MAX_BODY, MAX_BUILD_BATCH, Purpose, block_root, unbound, valid_put},
-    rpc::{
-        internal_request,
-        pb::{
-            metastore::v1::VolumeSession,
-            native::v1::{
-                Body, BuildReceipts, BuildWrites, Mount, Operation, Phase, Plan, Proof, ReadBodies,
-                ReadGrants, ReservedWrite, Write,
-                native_data_server::{NativeData, NativeDataServer},
-            },
+    rpc::pb::{
+        metastore::v1::VolumeSession,
+        native::v1::{
+            Body, BuildReceipts, BuildWrites, Mount, Operation, Phase, Plan, Proof, ReadBodies,
+            ReadGrants, ReservedWrite, Write,
+            native_data_server::{NativeData, NativeDataServer},
         },
     },
 };
@@ -122,15 +120,17 @@ pub async fn start_with_writers(config: Config, mount: Mount, writers: usize) ->
                 })?,
         );
     }
+    let (publisher, publishes) = publish::start(meta, config.node);
     let service = Data {
         volume: volume.clone(),
         wire,
-        meta,
-        node: config.node,
-        commits: Arc::new(Semaphore::new(256)),
+        publisher,
+        commits: Arc::new(Semaphore::new(PUBLISH_SLOTS)),
         signing: config.signing,
         tx,
         next: AtomicUsize::new(0),
+        stripe: config.max_batch.min(32),
+        batch_next: AtomicUsize::new(0),
         queued: Arc::new(Semaphore::new(256)),
         bytes: Arc::new(Semaphore::new(32 << 20)),
         reads: Arc::new(Semaphore::new(32)),
@@ -153,6 +153,7 @@ pub async fn start_with_writers(config: Config, mount: Mount, writers: usize) ->
             Ok::<(), anyhow::Error>(())
         })
         .await??;
+        publishes.await??;
         result?;
         Ok(())
     });
@@ -164,26 +165,37 @@ pub async fn start_with_writers(config: Config, mount: Mount, writers: usize) ->
     })
 }
 
+const PUBLISH_SLOTS: usize = 256;
+
 struct Data {
     volume: Arc<Volume>,
     wire: VolumeSession,
-    meta: mount::Meta,
-    node: InternalToken,
+    publisher: publish::Publisher,
     commits: Arc<Semaphore>,
     signing: InternalToken,
     tx: Vec<mpsc::Sender<writer::Item>>,
     next: AtomicUsize,
+    stripe: usize,
+    batch_next: AtomicUsize,
     queued: Arc<Semaphore>,
     bytes: Arc<Semaphore>,
     reads: Arc<Semaphore>,
     verifiers: Arc<Semaphore>,
 }
 impl Data {
-    fn queue(&self) -> &mpsc::Sender<writer::Item> {
+    fn queue(&self, payload: &writer::Payload) -> &mpsc::Sender<writer::Item> {
         let i = if self.tx.len() == 1 {
             0
         } else {
-            self.next.fetch_add(1, Ordering::Relaxed) % self.tx.len()
+            // Stripe contiguous bursts, not individual objects. Distributing
+            // neighbors to every writer fragments one sync into many small ones.
+            let group = match payload {
+                writer::Payload::Pending(..) => {
+                    self.next.fetch_add(1, Ordering::Relaxed) / self.stripe
+                }
+                writer::Payload::Checked(_) => self.batch_next.fetch_add(1, Ordering::Relaxed),
+            };
+            group % self.tx.len()
         };
         &self.tx[i]
     }
@@ -245,10 +257,14 @@ impl Data {
             reply,
             budget,
         };
-        self.queue().try_send(item).map_err(|e| match e {
-            mpsc::error::TrySendError::Closed(_) => Status::unavailable("writer stopped"),
-            mpsc::error::TrySendError::Full(_) => Status::resource_exhausted("volume queue full"),
-        })?;
+        self.queue(&item.payload)
+            .try_send(item)
+            .map_err(|e| match e {
+                mpsc::error::TrySendError::Closed(_) => Status::unavailable("writer stopped"),
+                mpsc::error::TrySendError::Full(_) => {
+                    Status::resource_exhausted("volume queue full")
+                }
+            })?;
         rx.await
             .map_err(|_| Status::unavailable("write outcome unknown"))??;
         if self.volume.is_fenced() {
@@ -317,9 +333,10 @@ impl NativeData for Data {
 
     async fn put_object(&self, r: Request<ReservedWrite>) -> Result<Response<Operation>, Status> {
         // Keep the number of in-flight publish calls bounded even if Raft stalls.
-        let _permit = self
+        let permit = self
             .commits
-            .try_acquire()
+            .clone()
+            .try_acquire_owned()
             .map_err(|_| Status::resource_exhausted("publish queue full"))?;
         let receipt = self.seal_slot(r.into_inner()).await?;
         let mut expected = receipt
@@ -328,16 +345,14 @@ impl NativeData for Data {
             .and_then(|p| p.record.clone())
             .ok_or_else(|| Status::internal("missing seal receipt"))?;
         expected.set_phase(Phase::Published);
-        let reply = self
-            .meta
-            .clone()
-            .publish_reserved(internal_request(receipt, &self.node))
-            .await?
-            .into_inner();
-        if reply.record.as_ref() != Some(&expected) || reply.write.is_some() {
+        let record = self.publisher.submit(receipt, permit).await?;
+        if record != expected {
             return Err(Status::unavailable("publish outcome unknown"));
         }
-        Ok(Response::new(reply))
+        Ok(Response::new(Operation {
+            record: Some(record),
+            write: None,
+        }))
     }
 
     async fn seal_build_batch(

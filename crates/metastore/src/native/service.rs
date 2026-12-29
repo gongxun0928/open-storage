@@ -47,10 +47,11 @@ impl Native {
         service: Arc<Service>,
         auth: NativeAuth,
         limit: usize,
+        depth: usize,
         proposals: Arc<AtomicU64>,
     ) -> (Self, Option<tokio::task::JoinHandle<()>>) {
         let (queue, task) = (limit > 1)
-            .then(|| group::Queue::spawn(service.clone(), limit, proposals.clone()))
+            .then(|| group::Queue::spawn(service.clone(), limit, depth, proposals.clone()))
             .unzip();
         (
             Self {
@@ -105,12 +106,17 @@ impl Native {
             .await?
             .into_inner()
         };
+        if !issue {
+            return Ok(Response::new(Operation {
+                record: plan.record,
+                write: None,
+            }));
+        }
         let record = plan.record.clone();
-        let write = (issue
-            && record
-                .as_ref()
-                .is_some_and(|r| matches!(r.phase(), Phase::Pending | Phase::Registered)))
-        .then(|| Purpose::Write.sign(&self.auth.signing, plan));
+        let write = record
+            .as_ref()
+            .is_some_and(|r| matches!(r.phase(), Phase::Pending | Phase::Registered))
+            .then(|| Purpose::Write.sign(&self.auth.signing, plan));
         Ok(Response::new(Operation { record, write }))
     }
     async fn build_decision(&self, op: Mutation) -> Rpc<BuildState> {
@@ -421,6 +427,43 @@ impl NativeMeta for Native {
             .ok_or_else(|| Status::permission_denied("expected reserved seal receipt"))?;
         self.commit(plan, true).await
     }
+    async fn publish_reserved_batch(&self, r: Request<PublishReceipts>) -> Rpc<PublishResults> {
+        authorize_internal(&r, &self.auth.node)?;
+        let receipts = r.into_inner().receipts;
+        if !(1..=open_proto::native::MAX_PUBLISH_BATCH).contains(&receipts.len()) {
+            return Err(Status::invalid_argument("invalid receipt count"));
+        }
+        let mut verifier = Purpose::Receipt.batch(&self.auth.signing);
+        // Join all independent decisions, including errors. Never short-circuit
+        // or replace a rejected CAS with an error for the entire transport.
+        let results = futures::future::join_all(receipts.into_iter().map(|proof| {
+            let plan = verifier.verify(proof).filter(|p| {
+                p.record
+                    .as_ref()
+                    .is_some_and(|r| r.phase() == Phase::Reserved)
+            });
+            async move {
+                let result = match plan {
+                    Some(plan) => self.commit(plan, true).await,
+                    None => Err(Status::permission_denied("expected reserved seal receipt")),
+                };
+                match result {
+                    Ok(op) => PublishResult {
+                        record: op.into_inner().record,
+                        ..Default::default()
+                    },
+                    Err(e) => PublishResult {
+                        code: e.code() as i32,
+                        message: e.message().into(),
+                        record: None,
+                    },
+                }
+            }
+        }))
+        .await;
+        Ok(Response::new(PublishResults { results }))
+    }
+
     async fn begin_put(&self, r: Request<Put>) -> Rpc<Operation> {
         authorize_internal(&r, &self.auth.client)?;
         let p = r.into_inner();

@@ -141,12 +141,28 @@ pub async fn start_native(config: MetaStoreConfig, auth: NativeAuth) -> Result<M
     start_native_with_batch(config, auth, 8).await
 }
 
-/// A cap of one uses direct Raft proposals. Larger caps drain only ready requests.
+/// A cap of one uses direct Raft proposals. Larger caps batch ready requests.
 pub async fn start_native_with_batch(
-    mut config: MetaStoreConfig,
+    config: MetaStoreConfig,
     auth: NativeAuth,
     limit: usize,
 ) -> Result<MetaStoreHandle> {
+    start_native_pipelined(config, auth, limit, 1).await
+}
+
+/// A single submitter admits ordered batches. Only waits for apply overlap.
+/// The depth applies to grouped point operations, not mounts or manifests.
+pub async fn start_native_pipelined(
+    mut config: MetaStoreConfig,
+    auth: NativeAuth,
+    limit: usize,
+    depth: usize,
+) -> Result<MetaStoreHandle> {
+    if !(1..=8).contains(&depth) || (limit == 1 && depth != 1) {
+        return Err(Error::InvalidArgument(
+            "invalid native proposal depth".into(),
+        ));
+    }
     if !(1..=native::LIMIT).contains(&limit) {
         return Err(Error::InvalidArgument("invalid native batch cap".into()));
     }
@@ -166,7 +182,7 @@ pub async fn start_native_with_batch(
         ReadOptions::default(),
         false,
         None,
-        Some((auth, limit)),
+        Some((auth, limit, depth)),
     )
     .await
 }
@@ -177,7 +193,7 @@ async fn start_server(
     options: ReadOptions,
     allow_follower: bool,
     volume_token: Option<open_common::config::InternalToken>,
-    native_auth: Option<(NativeAuth, usize)>,
+    native_auth: Option<(NativeAuth, usize, usize)>,
 ) -> Result<MetaStoreHandle> {
     use open_proto::rpc::pb::metastore::v1::{
         meta_service_server::MetaServiceServer, volume_control_server::VolumeControlServer,
@@ -273,8 +289,9 @@ async fn start_server(
         .then(|| MetaServiceServer::from_arc(svc.clone()));
     let native_proposals = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
     let (native, proposer) = native_auth
-        .map(|(auth, limit)| {
-            let (native, task) = native::Native::new(svc, auth, limit, native_proposals.clone());
+        .map(|(auth, limit, depth)| {
+            let (native, task) =
+                native::Native::new(svc, auth, limit, depth, native_proposals.clone());
             (
                 open_proto::rpc::pb::native::v1::native_meta_server::NativeMetaServer::new(native),
                 task,

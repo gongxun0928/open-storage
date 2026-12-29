@@ -17,10 +17,10 @@ def test_restart():
 
 
 def test_restart_multiple_writers():
-    restart(["32", "4"])
+    restart(["64", "4"], ["32", "2"])
 
 
-def restart(options):
+def restart(options, meta_options=()):
     processes = NativeProcesses()
     env, service = processes.env, processes.service
 
@@ -37,7 +37,7 @@ def restart(options):
     with tempfile.TemporaryDirectory(dir=BIN.parent) as root:
         raft = raft_address()
         local = "127.0.0.1:0"
-        server = [BIN / "native-meta", Path(root) / "meta", local, raft]
+        server = [BIN / "native-meta", Path(root) / "meta", local, raft, *meta_options]
         volume = [BIN / "native-data", Path(root) / "volume", local]
         payload = os.urandom(2 << 20)
         request = str(uuid.uuid4())

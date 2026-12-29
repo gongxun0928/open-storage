@@ -11,6 +11,7 @@ use sha2::{Digest, Sha256};
 pub const MAX_BODY: usize = 2 << 20;
 pub const PAGE: usize = 128;
 pub const MAX_RESERVE: usize = 128;
+pub const MAX_PUBLISH_BATCH: usize = 32;
 
 pub fn valid_reservation(r: &Reservation) -> bool {
     let mut unique = std::collections::BTreeSet::new();

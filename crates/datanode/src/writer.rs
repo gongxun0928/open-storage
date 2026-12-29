@@ -80,11 +80,10 @@ pub(super) fn run(
             let _ = first.reply.send(status);
             continue;
         }
-        // At light load, flush the ready set promptly. Once at least half
-        // a frame is waiting, include arrivals during verification too.
-        // Never wait for the frame to fill, even under sustained load.
+        // On a striped queue, keep a burst together even when it arrives
+        // during verification. Preserve the prompt single-writer light path.
         let ready = 1 + rx.len();
-        let cap = if ready >= limit.div_ceil(2) {
+        let cap = if lane.is_some() || ready >= limit.div_ceil(2) {
             limit
         } else {
             ready
@@ -115,9 +114,11 @@ pub(super) fn run(
             };
             let content = input.content();
             let a = content.object.allocation;
+            // A bad retry may precede the exact retry of an already sealed
+            // allocation. The durable identity wins over arrival order.
             if cap > 1
-                && (v.receipt(a).is_ok_and(|old| old.content != content)
-                    || *seen.entry(a).or_insert(content) != content)
+                && *seen.entry(a).or_insert(content) != content
+                && !v.receipt(a).is_ok_and(|old| old.content == content)
             {
                 let _ = item.reply.send(Err(Status::failed_precondition(
                     "allocation identity conflict",
@@ -131,10 +132,26 @@ pub(super) fn run(
             continue;
         }
         let status = commit(&batch);
-        batch.clear();
-        for (reply, budget) in replies.drain(..) {
+        // The volume checks existing identities at commit. If another
+        // writer won a conflicting slot, isolate it from unrelated PUTs.
+        // Never retry a failed sync or issue an ACK from a fenced volume.
+        let isolate = status.is_err()
+            && batch.len() > 1
+            && !v.is_fenced()
+            && batch.iter().any(|item| {
+                let c = item.content();
+                v.receipt(c.object.allocation)
+                    .is_ok_and(|old| old.content != c)
+            });
+        for (item, (reply, budget)) in batch.drain(..).zip(replies.drain(..)) {
+            let result = if isolate {
+                commit(std::slice::from_ref(&item))
+            } else {
+                status.clone()
+            };
+            drop(item);
             drop(budget);
-            let _ = reply.send(status.clone());
+            let _ = reply.send(result);
         }
     }
 }
@@ -205,12 +222,13 @@ mod tests {
         drop(third);
         let (_, fourth) = make(4, MAX_BODY, false);
         let (_, late_conflict) = make(1, 10, false);
+        let (_, exact_retry) = make(1, 8, false);
         let (last, fifth) = make(5, 8, false);
         drop(tx);
         let stats = Counters::default();
         run(&v, rx, 8, &stats, None);
-        assert_eq!(stats.snapshot().successful_batches, 3);
-        assert_eq!(stats.snapshot().successful_requests, 4);
+        assert_eq!(stats.snapshot().successful_batches, 4);
+        assert_eq!(stats.snapshot().successful_requests, 5);
         assert_eq!(budget.available_permits(), 4 * MAX_BODY);
         first.blocking_recv().unwrap().unwrap();
         for rx in [conflict, late_conflict] {
@@ -224,6 +242,7 @@ mod tests {
             tonic::Code::InvalidArgument
         );
         fourth.blocking_recv().unwrap().unwrap();
+        exact_retry.blocking_recv().unwrap().unwrap();
         fifth.blocking_recv().unwrap().unwrap();
         assert!(v.receipt(bad).is_err());
         assert_eq!(v.read(v.receipt(detached).unwrap()).unwrap(), vec![3; 8]);

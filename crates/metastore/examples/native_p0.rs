@@ -3,7 +3,7 @@
 //! Optional "slots" comparison includes every ReservePuts RPC in the timer.
 use anyhow::{Context, Result, ensure};
 use open_common::{MetaStoreConfig, config::InternalToken};
-use open_metastore::{NativeAuth, start_native_with_batch};
+use open_metastore::{NativeAuth, start_native_pipelined};
 use open_proto::rpc::{
     internal_request as auth,
     pb::{
@@ -41,7 +41,12 @@ enum Mode {
     One,
     Cold,
     Prefetch,
-    Scale { channels: usize, window: usize },
+    Scale {
+        channels: usize,
+        window: usize,
+        depth: usize,
+        shard: Option<usize>,
+    },
     Individual,
     Build,
     BatchedBuild,
@@ -99,7 +104,13 @@ struct Fixture {
     k: NativeAuth,
 }
 
-async fn setup(root: &Path, limit: usize, meta_limit: usize, writers: usize) -> Result<Fixture> {
+async fn setup(
+    root: &Path,
+    limit: usize,
+    meta_limit: usize,
+    writers: usize,
+    depth: usize,
+) -> Result<Fixture> {
     let listen = "127.0.0.1:0".parse()?;
     let mut cfg = MetaStoreConfig {
         listen_addr: listen,
@@ -115,7 +126,7 @@ async fn setup(root: &Path, limit: usize, meta_limit: usize, writers: usize) -> 
         client: token(),
         signing: token(),
     };
-    let h = start_native_with_batch(cfg, k.clone(), meta_limit).await?;
+    let h = start_native_pipelined(cfg, k.clone(), meta_limit, depth).await?;
     let mut c = NativeMetaClient::connect(format!("http://{}", h.addr())).await?;
     let disk = VolumeIdentity {
         cluster: Uuid::new_v4().as_bytes().to_vec(),
@@ -159,13 +170,18 @@ async fn measure(
     count: usize,
 ) -> Result<()> {
     let temp = tempfile::tempdir_in(root)?;
+    let (depth, shard) = match mode {
+        Mode::Scale { depth, shard, .. } => (depth, shard),
+        _ => (1, None),
+    };
+    let offset = shard.unwrap_or(0) * count;
     let Fixture {
         h,
         n,
         mut c,
         mut d,
         k,
-    } = setup(temp.path(), limit, meta_limit, writers).await?;
+    } = setup(temp.path(), limit, meta_limit, writers, depth).await?;
     let window = mode.window();
     let start = Arc::new(Barrier::new(clients));
     let mut tasks = JoinSet::new();
@@ -174,7 +190,7 @@ async fn measure(
     let mut work_by_lane: Vec<Vec<_>> = (0..clients).map(|_| Vec::new()).collect();
     let mut files = Vec::new();
     for i in 0..count {
-        let (mut p, bytes) = input(i);
+        let (mut p, bytes) = input(offset + i);
         if compare {
             p.key = format!("deps/file-{i:06}");
         }
@@ -220,6 +236,9 @@ async fn measure(
                 Data::connect(format!("http://{}", n.addr())).await?,
             ));
         }
+    }
+    if shard.is_some() {
+        rendezvous("ready", "start")?;
     }
     for (i, work) in work_by_lane.into_iter().enumerate() {
         let (mut c, mut d) = stubs[i % stubs.len()].clone();
@@ -360,6 +379,10 @@ async fn measure(
     if (clients == 1 && mode != Mode::BatchedBuild) || limit == 1 {
         ensure!(stats.successful_batches == count as u64);
     }
+    if shard.is_some() {
+        // Keep every shard out of readback until all have acknowledged.
+        rendezvous("published", "verify")?;
+    }
     let begin = times.iter().map(|t| t.0).min().unwrap();
     let end = times.iter().map(|t| t.1).max().unwrap();
     let elapsed = (end - begin).as_nanos();
@@ -399,7 +422,7 @@ async fn measure(
                             .and_then(|r| r.put.as_ref())
                             == Some(&p)
                     );
-                    ensure!(d.read(proof).await?.into_inner().data == input(i).1);
+                    ensure!(d.read(proof).await?.into_inner().data == input(offset + i).1);
                     Ok::<_, anyhow::Error>(())
                 }
             })
@@ -462,6 +485,17 @@ async fn measure(
     Ok(())
 }
 
+// Only the optional multi-process benchmark uses this coordinator.
+fn rendezvous(state: &str, expected: &str) -> Result<()> {
+    use std::io::Write;
+    println!("{state}");
+    std::io::stdout().flush()?;
+    let mut input = String::new();
+    std::io::stdin().read_line(&mut input)?;
+    ensure!(input.trim() == expected, "benchmark coordinator stopped");
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let threads = if std::env::args_os().nth(3).as_deref() == Some("put-scale".as_ref()) {
         std::thread::available_parallelism()?.get().min(24)
@@ -503,8 +537,18 @@ async fn run() -> Result<()> {
             number()?,
             number()?,
         );
+        let depth = args
+            .next()
+            .map(|x| x.to_string_lossy().parse::<usize>())
+            .transpose()?
+            .unwrap_or(1);
+        let shard = args
+            .next()
+            .map(|x| x.to_string_lossy().parse::<usize>())
+            .transpose()?;
         ensure!(
             args.next().is_none()
+                && shard.is_none_or(|s| s < 16)
                 && (1..=256).contains(&clients)
                 && (1..=clients).contains(&channels)
                 && (16..=128).contains(&window)
@@ -520,7 +564,12 @@ async fn run() -> Result<()> {
             clients,
             (limit, writers),
             meta,
-            Mode::Scale { channels, window },
+            Mode::Scale {
+                channels,
+                window,
+                depth,
+                shard,
+            },
             count,
         )
         .await;
@@ -606,7 +655,7 @@ async fn run() -> Result<()> {
         Some("") => vec![],
         Some("slots") => vec![Mode::Put, Mode::Cold, Mode::Split, Mode::One],
         Some("refill") => vec![Mode::One, Mode::Prefetch],
-        _ => anyhow::bail!("expected optional slots, refill, build, p0-build or p0-put"),
+        _ => anyhow::bail!("expected slots, refill, build, p0-build, p0-put, stream or put-scale"),
     };
     ensure!(args.next().is_none() && (1..=if modes.is_empty() { 3 } else { 4 }).contains(&round));
     println!(
