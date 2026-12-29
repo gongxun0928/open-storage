@@ -15,6 +15,7 @@ enum Records<'a> {
 }
 
 pub(crate) struct AppendEdit<'a> {
+    lane: usize,
     // V and a possible previous S change only on segment creation.
     header: Option<Header>,
     closed: Option<Segment>,
@@ -24,7 +25,12 @@ pub(crate) struct AppendEdit<'a> {
 }
 
 impl<'a> AppendEdit<'a> {
-    pub fn reserve(c: &Catalog, seg: &'a Segment, objects: &'a [Object]) -> Result<Self> {
+    pub fn reserve(
+        c: &Catalog,
+        lane: usize,
+        seg: &'a Segment,
+        objects: &'a [Object],
+    ) -> Result<Self> {
         let mut closed = None;
         ensure!(
             seg.state == State::Creating
@@ -33,7 +39,7 @@ impl<'a> AppendEdit<'a> {
             "invalid segment allocation"
         );
         if !seg.dedicated
-            && let Some(id) = c.active
+            && let Some(id) = c.active[lane]
         {
             let mut old = c
                 .segments
@@ -49,15 +55,14 @@ impl<'a> AppendEdit<'a> {
             closed = Some(old);
         }
         Ok(Self {
+            lane,
             header: Some(Header {
                 session: c.header.session,
                 high: seg.id,
             }),
-            close_bitmap: c
-                .anchor
+            close_bitmap: closed
                 .as_ref()
-                .zip(closed.as_ref())
-                .is_some_and(|(a, s)| a.slots != s.slots),
+                .is_some_and(|s| c.anchors.get(&s.id).is_some_and(|a| a.slots != s.slots)),
             closed,
             target: seg,
             records: Records::Reserve(seg.id, objects),
@@ -66,6 +71,7 @@ impl<'a> AppendEdit<'a> {
 
     pub fn publish(
         c: &Catalog,
+        lane: usize,
         seg: &'a Segment,
         locs: &'a [Location],
         objects: &[Object],
@@ -73,7 +79,7 @@ impl<'a> AppendEdit<'a> {
         let old = c.segments.get(&seg.id).context("missing append target")?;
         let reserved = old.state == State::Creating;
         ensure!(
-            (reserved || (old.state == State::Active && c.active == Some(seg.id)))
+            (reserved || (old.state == State::Active && c.active[lane] == Some(seg.id)))
                 && old.domain == seg.domain
                 && old.dedicated == seg.dedicated
                 && locs.len() == objects.len()
@@ -95,6 +101,7 @@ impl<'a> AppendEdit<'a> {
             );
         }
         Ok(Self {
+            lane,
             header: None,
             closed: None,
             close_bitmap: false,
@@ -155,16 +162,22 @@ impl<'a> AppendEdit<'a> {
         }
         if let Some(old) = &self.closed {
             c.segments.insert(old.id, old.clone());
-            c.active = None;
+            c.active[self.lane] = None;
+            c.anchors.remove(&old.id);
         }
         {
             let s = self.target;
             if !s.dedicated {
-                c.active = (s.state == State::Active).then_some(s.id);
+                c.active[self.lane] = (s.state == State::Active).then_some(s.id);
             }
             c.segments.insert(s.id, s.clone());
             if s.log.is_some() && !s.dedicated && !self.log_only() {
-                c.checkpoint_active();
+                // Never advance an unrelated lane's durable prefix here.
+                if s.state == State::Active {
+                    c.anchors.insert(s.id, s.clone());
+                } else {
+                    c.anchors.remove(&s.id);
+                }
             }
         }
         match self.records {
@@ -194,15 +207,16 @@ impl<'a> AppendEdit<'a> {
             batch.data() == full.data(),
             "incremental append differs from full catalog diff"
         );
-        ensure!(
-            next.active
-                == next
-                    .segments
-                    .values()
-                    .find(|s| s.state == State::Active)
-                    .map(|s| s.id),
-            "incorrect active segment cache"
-        );
+        let mut expected: Vec<_> = next
+            .segments
+            .values()
+            .filter(|s| s.state == State::Active)
+            .map(|s| s.id)
+            .collect();
+        let mut active: Vec<_> = next.active.into_iter().flatten().collect();
+        expected.sort_unstable();
+        active.sort_unstable();
+        ensure!(active == expected, "incorrect active segment cache");
         Ok(())
     }
 }

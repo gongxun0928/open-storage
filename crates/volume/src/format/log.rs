@@ -2,6 +2,7 @@
 //! digest. Reading the physical payload is still required to verify it.
 use super::*;
 use crate::catalog::log::{Creation, LogSegment};
+use std::io::IoSlice;
 
 const FOOTER: usize = 64;
 
@@ -28,12 +29,15 @@ pub(crate) fn segment(
 }
 
 pub(crate) fn size(objects: &[Object]) -> usize {
-    (GROUP
-        + objects
-            .iter()
-            .map(|o| record_size(o.len) as usize)
-            .sum::<usize>()
-        + FOOTER)
+    frame_size(objects.iter().map(|o| o.len))
+}
+
+pub(crate) fn batch_size(batch: &[(Content, &[u8])]) -> usize {
+    frame_size(batch.iter().map(|(c, _)| c.object.len))
+}
+
+fn frame_size(lengths: impl Iterator<Item = u32>) -> usize {
+    (GROUP + lengths.map(|len| record_size(len) as usize).sum::<usize>() + FOOTER)
         .next_multiple_of(PAGE)
 }
 
@@ -81,8 +85,35 @@ fn advance(s: &mut Segment, count: u32, size: usize, tail: &[u8]) {
     s.log.as_mut().unwrap().frames += 1;
 }
 
-// Small, fully validated inputs use one contiguous write. GC and dedicated
-// extents may stream the same wire format through the supplied body callback.
+// Write the original v3 wire format without copying payloads or seeking
+// the shared descriptor. A maximum batch may require more than IOV_MAX.
+fn write_frame(file: &mut File, mut offset: u64, mut slices: &mut [IoSlice<'_>]) -> Result<()> {
+    #[cfg(test)]
+    {
+        // The fault injector can persist the first half of the exact frame.
+        let frame = slices
+            .iter()
+            .flat_map(|s| s.iter().copied())
+            .collect::<Vec<_>>();
+        file.seek(SeekFrom::Start(offset))?;
+        crate::fault::hit(crate::fault::Point::LogFrame, Some((file, &frame)))?;
+    }
+    while !slices.is_empty() {
+        let part = &slices[..slices.len().min(1024)];
+        match rustix::io::pwritev(&*file, part, offset) {
+            Ok(0) => anyhow::bail!("short log frame write"),
+            Ok(n) => {
+                offset += n as u64;
+                IoSlice::advance_slices(&mut slices, n);
+            }
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
+}
+
+// GC and dedicated extents stream through the supplied body callback.
 pub(crate) fn append(
     file: &mut File,
     s: &mut Segment,
@@ -103,13 +134,12 @@ pub(crate) fn append(
     let used = GROUP as u32 + objects.iter().map(|o| record_size(o.len)).sum::<u32>();
     let h = header(s, count as u32, used);
     let mut hash = chain(s, &h);
-    let mut data = Vec::new();
-    file.seek(SeekFrom::Start(s.end))?;
+    let mut headers = Vec::new();
     if let Some(batch) = ready {
         ensure!(batch.len() == count && !s.dedicated, "invalid log batch");
-        data.reserve_exact(len);
-        data.extend_from_slice(&h);
+        headers.reserve_exact(count);
     } else {
+        file.seek(SeekFrom::Start(s.end))?;
         write_segment!(Group, file, &h);
     }
     let mut locs = Vec::with_capacity(count);
@@ -126,9 +156,7 @@ pub(crate) fn append(
         let content = if let Some(batch) = ready {
             let (proof, bytes) = batch[i];
             ensure!(bytes.len() == o.len as usize, "wrong record length");
-            data.extend_from_slice(&record);
-            data.extend_from_slice(bytes);
-            data.extend_from_slice(&[0; 8][..pad]);
+            headers.push((record, pad));
             proof
         } else {
             write_segment!(Record, file, &record);
@@ -147,10 +175,22 @@ pub(crate) fn append(
         offset += size as u64;
     }
     let tail = footer(s, &h, hash);
-    if ready.is_some() {
-        data.resize(len - FOOTER, 0);
-        data.extend_from_slice(&tail);
-        write_segment!(LogFrame, file, &data);
+    if let Some(batch) = ready {
+        let mut parts = Vec::with_capacity(3 * count + 3);
+        parts.push(IoSlice::new(&h));
+        for ((record, pad), (_, bytes)) in headers.iter().zip(batch) {
+            parts.push(IoSlice::new(record));
+            parts.push(IoSlice::new(bytes));
+            if *pad > 0 {
+                parts.push(IoSlice::new(&[0; 8][..*pad]));
+            }
+        }
+        let padding = len - FOOTER - used as usize;
+        if padding > 0 {
+            parts.push(IoSlice::new(&[0; PAGE][..padding]));
+        }
+        parts.push(IoSlice::new(&tail));
+        write_frame(file, s.end, &mut parts)?;
     } else {
         file.write_all(&[0; PAGE][..len - FOOTER - used as usize])?;
         write_segment!(LogFooter, file, &tail);

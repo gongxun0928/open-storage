@@ -61,6 +61,7 @@ openraft = { version = "0.10.2", features = ["serde"] }
 parking_lot = "0.12"
 prometheus-client = "0.26"
 prost = "0.13"
+ring = "0.17"
 rocksdb = { version = "0.25", default-features = false, features = ["lz4", "bindgen-runtime"] }
 s3s = "0.17"
 serde = { version = "1", features = ["derive"] }

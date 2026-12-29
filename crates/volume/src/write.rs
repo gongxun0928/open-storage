@@ -60,11 +60,11 @@ impl PreparedWrite {
 impl Volume {
     /// Explicitly seal the shared segment before selecting it for compaction.
     pub fn close_active(&self) -> Result<Option<u64>> {
-        let _writer = timed!("writer_wait", self.writer.lock());
+        let _writer = timed!("writer_wait", self.writer.write());
         #[cfg(feature = "bench")]
         let _held = crate::benchmark::metrics::Timer::new("writer_held");
         self.check(self.session)?;
-        let id = self.catalog.read().active;
+        let id = self.catalog.read().active.into_iter().flatten().next();
         if let Some(id) = id {
             let mut c = self.catalog.read().clone();
             c.close(id)?;
@@ -84,23 +84,44 @@ impl Volume {
     /// Caller batches already complete small payloads. Conflicts reject the
     /// group before I/O. Repeated identical tickets share one physical slot.
     pub fn seal_batch(&self, batch: &[(Ticket, &[u8])]) -> Result<Vec<Receipt>> {
-        self.seal_inputs(batch.iter().map(|&(ticket, data)| (ticket, data, None)))
+        self.seal_inputs(
+            None,
+            batch.iter().map(|&(ticket, data)| (ticket, data, None)),
+        )
     }
 
     /// Same atomicity, limits and per-ticket checks as seal_batch. Only the
     /// immutable, owned input above can supply a precomputed verification.
     pub fn seal_prepared(&self, batch: &[PreparedWrite]) -> Result<Vec<Receipt>> {
-        self.seal_inputs(batch.iter().map(|item| {
-            let ticket = Ticket {
-                session: item.session,
-                object: item.content.object,
-            };
-            (ticket, item.data.as_slice(), Some(item.content))
-        }))
+        self.prepared_on(None, batch)
+    }
+
+    /// Use a specific v3 tail. The lane number is local scheduling state,
+    /// never part of an object's identity. Retries may choose another lane.
+    pub fn seal_prepared_on(&self, lane: usize, batch: &[PreparedWrite]) -> Result<Vec<Receipt>> {
+        ensure!(
+            self.disk.log && lane < MAX_WRITERS,
+            "invalid parallel append lane"
+        );
+        self.prepared_on(Some(lane), batch)
+    }
+
+    fn prepared_on(&self, lane: Option<usize>, batch: &[PreparedWrite]) -> Result<Vec<Receipt>> {
+        self.seal_inputs(
+            lane,
+            batch.iter().map(|item| {
+                let ticket = Ticket {
+                    session: item.session,
+                    object: item.content.object,
+                };
+                (ticket, item.data.as_slice(), Some(item.content))
+            }),
+        )
     }
 
     fn seal_inputs<'a>(
         &self,
+        lane: Option<usize>,
         batch: impl ExactSizeIterator<Item = (Ticket, &'a [u8], Option<Content>)>,
     ) -> Result<Vec<Receipt>> {
         let count = batch.len();
@@ -129,15 +150,54 @@ impl Volume {
             };
             checked.push((content, data));
         }
-        let _writer = timed!("writer_wait", self.writer.lock());
+        if let Some(lane) = lane {
+            let _lane = self.lanes[lane].lock();
+            let gate = self.writer.read();
+            self.check(self.session)?;
+            // Only a non-rotating log append can be published entirely
+            // in RAM. Count even retries in this conservative size check.
+            let fits = {
+                let c = self.catalog.read();
+                c.active[lane]
+                    .and_then(|id| c.segments.get(&id))
+                    .is_some_and(|s| {
+                        s.state == State::Active
+                            && Some(s.domain) == domain
+                            && (s.slots as usize + count) < MAX_SLOTS
+                            && s.end + (format::log::batch_size(&checked) as u64) < MAX_SEGMENT
+                    })
+            };
+            if fits {
+                let keys = || checked.iter().map(|(c, _)| c.object.allocation);
+                let mut pending = self.appending.lock();
+                if !keys().any(|a| pending.contains(&a)) {
+                    pending.extend(keys());
+                    drop(pending);
+                    let result = self.commit_inputs(lane, &checked);
+                    let mut pending = self.appending.lock();
+                    for a in keys() {
+                        pending.remove(&a);
+                    }
+                    return result;
+                }
+            }
+            // Wait for any competing allocation to publish, then recheck
+            // the entire batch under the same gate as maintenance.
+            drop(gate);
+        }
+        let _writer = timed!("writer_wait", self.writer.write());
         #[cfg(feature = "bench")]
         let _held = crate::benchmark::metrics::Timer::new("writer_held");
+        self.commit_inputs(lane.unwrap_or(0), &checked)
+    }
+
+    fn commit_inputs(&self, lane: usize, checked: &[(Content, &[u8])]) -> Result<Vec<Receipt>> {
         self.check(self.session)?;
         let c = self.catalog.read();
         let mut unique = BTreeMap::new();
         let mut objects = Vec::new();
         let mut fresh = Vec::new();
-        for &(content, data) in &checked {
+        for &(content, data) in checked {
             let obj = content.object;
             let ticket = Ticket {
                 session: self.session,
@@ -154,14 +214,14 @@ impl Volume {
         }
         drop(c);
         if !fresh.is_empty() {
-            self.append(&objects, Some(&fresh), |i, file| {
+            self.append(lane, &objects, Some(&fresh), |i, file| {
                 write_segment!(Payload, file, fresh[i].1);
                 Ok(fresh[i].0)
             })?;
         }
         Ok(checked
-            .into_iter()
-            .map(|(content, _)| Receipt {
+            .iter()
+            .map(|&(content, _)| Receipt {
                 session: self.session,
                 content,
             })
@@ -179,7 +239,7 @@ impl Volume {
             input.take(o.len as u64 + 1).read_to_end(&mut buf)?;
             return self.seal(ticket, &buf);
         }
-        let _writer = timed!("writer_wait", self.writer.lock());
+        let _writer = timed!("writer_wait", self.writer.write());
         #[cfg(feature = "bench")]
         let _held = crate::benchmark::metrics::Timer::new("writer_held");
         if let Some(content) = validate_ticket(&self.catalog.read(), ticket)? {
@@ -189,7 +249,7 @@ impl Volume {
                 content,
             });
         }
-        self.append(&[o], None, |_, file| format::stream(&mut input, file, o))?;
+        self.append(0, &[o], None, |_, file| format::stream(&mut input, file, o))?;
         self.receipt(o.allocation)
     }
 
@@ -214,11 +274,11 @@ impl Volume {
         })
     }
 
-    fn append_target(&self, objects: &[Object], frame_len: u64) -> Result<Segment> {
+    fn append_target(&self, lane: usize, objects: &[Object], frame_len: u64) -> Result<Segment> {
         let c = self.catalog.read();
         let domain = objects[0].domain;
         let dedicated = objects[0].len as usize >= BLOCK;
-        if !dedicated && let Some(id) = c.active {
+        if !dedicated && let Some(id) = c.active[lane] {
             let s = c.segments.get(&id).context("missing active segment")?;
             ensure!(
                 s.state == State::Active && !s.dedicated,
@@ -251,6 +311,7 @@ impl Volume {
 
     fn append(
         &self,
+        lane: usize,
         objects: &[Object],
         ready: Option<&[(Content, &[u8])]>,
         body: impl FnMut(usize, &mut File) -> Result<Content>,
@@ -260,7 +321,7 @@ impl Volume {
         } else {
             format::frame_len(objects)
         } as u64;
-        let mut seg = self.append_target(objects, len)?;
+        let mut seg = self.append_target(lane, objects, len)?;
         let creating = seg.state == State::Creating;
         let growth = len + if creating { format::PAGE as u64 } else { 0 };
         timed!("admit", self.admit(growth, false))?;
@@ -269,8 +330,9 @@ impl Volume {
         // log S.end is a minimum prefix, not the recovered end. Both formats
         // fence on failure and recovery never appends to an old tail.
         if creating {
-            let reservation = AppendEdit::reserve(&self.catalog.read(), &seg, objects)?;
+            let reservation = AppendEdit::reserve(&self.catalog.read(), lane, &seg, objects)?;
             self.install_append(reservation)?;
+            self.disk.retain_writers(&self.catalog.read().active);
         }
         self.guarded(|| {
             let mut f = if creating {
@@ -299,13 +361,14 @@ impl Volume {
                 } else {
                     State::Active
                 };
-            let publication = AppendEdit::publish(&self.catalog.read(), &seg, &locs, objects)?;
+            let publication =
+                AppendEdit::publish(&self.catalog.read(), lane, &seg, &locs, objects)?;
             self.install_append(publication)?;
             if self.disk.log && !seg.dedicated {
                 if seg.state == State::Active {
                     self.disk.cache_writer(seg.id, f);
                 } else {
-                    self.disk.clear_writer();
+                    self.disk.retain_writers(&self.catalog.read().active);
                 }
             }
             Ok(())
@@ -316,7 +379,7 @@ impl Volume {
     /// must never be treated as a successfully acknowledged deletion.
     pub fn terminate(&self, grant: Grant) -> Result<Outcome> {
         let _retirement = self.retirement.lock();
-        let _writer = timed!("writer_wait", self.writer.lock());
+        let _writer = timed!("writer_wait", self.writer.write());
         #[cfg(feature = "bench")]
         let _held = crate::benchmark::metrics::Timer::new("writer_held");
         self.check(grant.session)?;
@@ -362,7 +425,7 @@ impl Volume {
 
     /// Only after the controller has irreversibly drained earlier writes.
     pub fn advance_floor(&self, session: Session, shard: u32, floor: u64) -> Result<()> {
-        let _writer = timed!("writer_wait", self.writer.lock());
+        let _writer = timed!("writer_wait", self.writer.write());
         #[cfg(feature = "bench")]
         let _held = crate::benchmark::metrics::Timer::new("writer_held");
         self.check(session)?;
@@ -377,7 +440,7 @@ impl Volume {
 
     /// Passing this proof represents an independent, durable DeleteAck.
     pub fn forget_confirmed(&self, ack: DeleteAck) -> Result<()> {
-        let _writer = timed!("writer_wait", self.writer.lock());
+        let _writer = timed!("writer_wait", self.writer.write());
         #[cfg(feature = "bench")]
         let _held = crate::benchmark::metrics::Timer::new("writer_held");
         let DeleteAck { grant, result } = ack;

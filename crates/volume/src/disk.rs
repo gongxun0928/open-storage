@@ -67,7 +67,7 @@ pub(crate) struct Disk {
     root_dir: File,
     segments: File,
     readers: readers::Cache,
-    writer: parking_lot::Mutex<Option<(u64, File)>>,
+    writer: parking_lot::Mutex<std::collections::BTreeMap<u64, File>>,
     _lock: MountLock,
 }
 
@@ -176,17 +176,17 @@ impl Disk {
         timed!("verify_page", format::verify_page(&f, self.id, s))?;
         Ok(f)
     }
-    // Only the serialized writer takes this descriptor. Its path, identity
+    // Only the writer owning this segment takes its descriptor. Its path, identity
     // page and EOF must still agree before every new append.
     pub fn append_file(&self, s: &Segment) -> Result<File> {
         use std::os::unix::fs::MetadataExt;
         let cached = if self.log {
-            self.writer.lock().take()
+            self.writer.lock().remove(&s.id)
         } else {
             None
         };
-        if let Some((id, f)) = cached {
-            ensure!(id == s.id, "wrong active writer");
+        if let Some(f) = cached {
+            let id = s.id;
             let meta = f.metadata()?;
             let st = at::statat(&self.dir(id)?, name(id), AtFlags::SYMLINK_NOFOLLOW)?;
             ensure!(
@@ -201,11 +201,13 @@ impl Disk {
     }
 
     pub fn cache_writer(&self, id: u64, f: File) {
-        *self.writer.lock() = Some((id, f));
+        self.writer.lock().insert(id, f);
     }
 
-    pub fn clear_writer(&self) {
-        self.writer.lock().take();
+    pub fn retain_writers(&self, active: &[Option<u64>]) {
+        self.writer
+            .lock()
+            .retain(|id, _| active.contains(&Some(*id)));
     }
 
     fn check_remnant(&self, dir: &File, s: &Segment) -> Result<bool> {

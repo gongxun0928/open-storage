@@ -416,3 +416,42 @@ fn rollback_of_reclaim_with_intact_layout_is_rejected() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn second_active_tail_corruption_fences_all_lanes() -> Result<()> {
+    let dir = tempdir()?;
+    let v = create(dir.path())?;
+    let input = |id| {
+        let data = body(id);
+        PreparedWrite::verify(
+            request(id).session,
+            Content::verify(request(id).object, &data)?,
+            data.to_vec(),
+        )
+    };
+    v.seal_prepared_on(1, &[input(2)?])?;
+    v.seal_prepared_on(0, &[input(3)?])?;
+    let failed = fault::inject(vec![LogFrame], Mode::Eio, || {
+        v.seal_prepared_on(1, &[input(4)?])
+    });
+    assert!(failed.is_err());
+    assert!(v.is_fenced());
+    assert!(v.seal_prepared_on(0, &[input(5)?]).is_err());
+    drop(v);
+    let torn = Volume::inspect(dir.path(), request(1).session.volume)?
+        .torn_tail
+        .unwrap();
+    assert_eq!(torn.sid, 2);
+    let mut p = permit(2, &[1, 2, 3], &[])?;
+    p.cancel.insert(grant(4).allocation, grant(4).intent);
+    assert!(
+        Volume::open_log(
+            dir.path(),
+            permit(2, &[1, 2, 3], &[])?,
+            Default::default(),
+            None
+        )
+        .is_err()
+    );
+    Volume::open_log(dir.path(), p, Default::default(), Some(torn))?.scrub()
+}

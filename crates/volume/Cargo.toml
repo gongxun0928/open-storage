@@ -13,6 +13,7 @@ parking_lot.workspace = true
 rocksdb.workspace = true
 rustix = { version = "1", features = ["fs"] }
 serde.workspace = true
+ring.workspace = true
 sha2.workspace = true
 uuid.workspace = true
 

@@ -1,36 +1,24 @@
 use super::{Content, Stats, Volume};
 use open_proto::native::MAX_BODY;
-use open_volume::{PreparedWrite, Session};
+use open_volume::PreparedWrite;
 use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::{OwnedSemaphorePermit, mpsc, oneshot};
 use tonic::Status;
 
 pub(super) enum Payload {
     Pending(Content, Vec<u8>),
-    Checked(PreparedWrite),
+    Checked(Vec<PreparedWrite>),
 }
 
-impl Payload {
-    fn len(&self) -> usize {
-        match self {
-            Self::Pending(_, bytes) => bytes.len(),
-            Self::Checked(input) => input.content().object.len as usize,
-        }
-    }
-
-    pub fn verify(self, session: Session) -> Result<PreparedWrite, Status> {
-        match self {
-            Self::Pending(content, bytes) => PreparedWrite::verify(session, content, bytes)
-                .map_err(|_| Status::invalid_argument("digest mismatch")),
-            Self::Checked(input) => Ok(input),
-        }
-    }
+pub(super) struct Budget {
+    pub _bytes: OwnedSemaphorePermit,
+    pub _slots: OwnedSemaphorePermit,
 }
 
 pub(super) struct Item {
     pub payload: Payload,
     pub reply: oneshot::Sender<Result<(), Status>>,
-    pub _bytes: OwnedSemaphorePermit,
+    pub budget: Budget,
 }
 
 #[derive(Default)]
@@ -49,11 +37,49 @@ impl Counters {
 
 // The channel already bounds count and resident bytes. Preserve FIFO order
 // across an overflowing frame and keep ownership after client disconnect.
-pub(super) fn run(v: &Volume, mut rx: mpsc::Receiver<Item>, limit: usize, stats: &Counters) {
+pub(super) fn run(
+    v: &Volume,
+    mut rx: mpsc::Receiver<Item>,
+    limit: usize,
+    stats: &Counters,
+    lane: Option<usize>,
+) {
+    let commit = |batch: &[PreparedWrite]| {
+        let result = match lane {
+            Some(i) => v.seal_prepared_on(i, batch),
+            None => v.seal_prepared(batch),
+        };
+        match result {
+            Ok(receipts)
+                if receipts.len() == batch.len()
+                    && receipts
+                        .iter()
+                        .zip(batch)
+                        .all(|(a, b)| a.session == v.session() && a.content == b.content())
+                    && !v.is_fenced() =>
+            {
+                stats
+                    .requests
+                    .fetch_add(batch.len() as u64, Ordering::Relaxed);
+                stats.batches.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
+            _ if v.is_fenced() => Err(Status::unavailable("volume fenced, outcome unknown")),
+            _ => Err(Status::failed_precondition(
+                "seal rejected or invalid receipt",
+            )),
+        }
+    };
     let mut carry = None;
     let mut batch = Vec::with_capacity(limit);
     let mut replies = Vec::with_capacity(limit);
     while let Some(first) = carry.take().or_else(|| rx.blocking_recv()) {
+        if let Payload::Checked(records) = first.payload {
+            let status = records.chunks(limit).try_for_each(commit);
+            drop(first.budget);
+            let _ = first.reply.send(status);
+            continue;
+        }
         // At light load, flush the ready set promptly. Once at least half
         // a frame is waiting, include arrivals during verification too.
         // Never wait for the frame to fill, even under sustained load.
@@ -67,16 +93,23 @@ pub(super) fn run(v: &Volume, mut rx: mpsc::Receiver<Item>, limit: usize, stats:
         let mut seen = std::collections::BTreeMap::new();
         let drain = std::iter::once(first).chain(std::iter::from_fn(|| rx.try_recv().ok()));
         for item in drain.take(cap) {
-            bytes += item.payload.len();
-            if bytes > MAX_BODY {
-                carry = Some(item);
-                break;
-            }
+            let (content, body) = match item.payload {
+                Payload::Pending(content, body) if bytes + body.len() <= MAX_BODY => {
+                    (content, body)
+                }
+                _ => {
+                    carry = Some(item);
+                    break;
+                }
+            };
+            bytes += body.len();
             // Only valid inputs take part in conflict resolution.
-            let input = match item.payload.verify(v.session()) {
+            let input = match PreparedWrite::verify(v.session(), content, body) {
                 Ok(input) => input,
-                Err(e) => {
-                    let _ = item.reply.send(Err(e));
+                Err(_) => {
+                    let _ = item
+                        .reply
+                        .send(Err(Status::invalid_argument("digest mismatch")));
                     continue;
                 }
             };
@@ -92,34 +125,15 @@ pub(super) fn run(v: &Volume, mut rx: mpsc::Receiver<Item>, limit: usize, stats:
                 continue;
             }
             batch.push(input);
-            replies.push((item.reply, item._bytes));
+            replies.push((item.reply, item.budget));
         }
         if batch.is_empty() {
             continue;
         }
-        let result = v.seal_prepared(&batch);
-        let status = match result {
-            Ok(receipts)
-                if receipts.len() == batch.len()
-                    && receipts
-                        .iter()
-                        .zip(&batch)
-                        .all(|(a, b)| a.session == v.session() && a.content == b.content())
-                    && !v.is_fenced() =>
-            {
-                stats
-                    .requests
-                    .fetch_add(batch.len() as u64, Ordering::Relaxed);
-                stats.batches.fetch_add(1, Ordering::Relaxed);
-                Ok(())
-            }
-            _ if v.is_fenced() => Err(Status::unavailable("volume fenced, outcome unknown")),
-            _ => Err(Status::failed_precondition(
-                "seal rejected or invalid receipt",
-            )),
-        };
+        let status = commit(&batch);
         batch.clear();
-        for (reply, _bytes) in replies.drain(..) {
+        for (reply, budget) in replies.drain(..) {
+            drop(budget);
             let _ = reply.send(status.clone());
         }
     }
@@ -174,7 +188,12 @@ mod tests {
             tx.try_send(Item {
                 payload: Payload::Pending(content, body),
                 reply,
-                _bytes: budget.clone().try_acquire_many_owned(len as u32).unwrap(),
+                budget: Budget {
+                    _slots: std::sync::Arc::new(Semaphore::new(1))
+                        .try_acquire_owned()
+                        .unwrap(),
+                    _bytes: budget.clone().try_acquire_many_owned(len as u32).unwrap(),
+                },
             })
             .unwrap();
             (object.allocation, recv)
@@ -189,7 +208,7 @@ mod tests {
         let (last, fifth) = make(5, 8, false);
         drop(tx);
         let stats = Counters::default();
-        run(&v, rx, 8, &stats);
+        run(&v, rx, 8, &stats, None);
         assert_eq!(stats.snapshot().successful_batches, 3);
         assert_eq!(stats.snapshot().successful_requests, 4);
         assert_eq!(budget.available_permits(), 4 * MAX_BODY);

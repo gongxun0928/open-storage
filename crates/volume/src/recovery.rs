@@ -139,7 +139,8 @@ pub(crate) fn audit_with_creates(
         }
     }
     ensure!(
-        active <= 1 && c.queue.iter().all(|sid| c.segments.contains_key(sid)),
+        active == c.active.iter().flatten().count()
+            && c.queue.iter().all(|sid| c.segments.contains_key(sid)),
         "invalid queue or active segment"
     );
     for (&a, l) in &c.index {
@@ -166,8 +167,19 @@ pub(crate) fn audit_with_creates(
     Ok(())
 }
 
-fn active_tail(c: &Catalog) -> Option<TornTail> {
-    c.segments.get(&c.active?)?.log?.tail
+fn active_tail(c: &Catalog) -> Result<Option<TornTail>> {
+    let mut tails = c
+        .active
+        .iter()
+        .flatten()
+        .filter_map(|id| c.segments.get(id)?.log?.tail);
+    let first = tails.next();
+    // The v3 recovery authority can authorize only one exact suffix.
+    ensure!(
+        tails.next().is_none(),
+        "multiple incomplete tails require offline reconciliation"
+    );
+    Ok(first)
 }
 
 fn rebuild_log(disk: &Disk, c: &mut Catalog) -> Result<()> {
@@ -258,7 +270,7 @@ impl Volume {
         let disk = Disk::acquire(path.as_ref(), volume, false)?;
         let c = inspect_catalog(&disk)?;
         Ok(Inspection {
-            torn_tail: active_tail(&c),
+            torn_tail: active_tail(&c)?,
             last_session: c.header.session,
             observed: c.manifest(),
             reservations: c
@@ -313,7 +325,8 @@ impl Volume {
         if let Some((token, discard)) = authority {
             verify_witness(&disk, &before, token)?;
             ensure!(
-                active_tail(&before) == discard && (discard.is_none() || !permit.cancel.is_empty()),
+                active_tail(&before)? == discard
+                    && (discard.is_none() || !permit.cancel.is_empty()),
                 "incomplete log suffix needs exact authorized cancellation"
             );
         } else {
@@ -361,14 +374,14 @@ impl Volume {
         }
         ensure!(next.pending.is_empty(), "unresolved write reservations");
         ensure!(next.manifest() == expected, "controller inventory mismatch");
-        if disk.log
-            && let Some(id) = before.active
-        {
-            // The page cache can expose a fully written but unconfirmed
-            // frame. The caller must have independently re-admitted the disk.
-            let s = &before.segments[&id];
-            disk.open(s, true)?.sync_data()?;
-            audit_segment(&disk, &before, s)?;
+        if disk.log {
+            for id in before.active.into_iter().flatten() {
+                // The page cache can expose a fully written but unconfirmed
+                // frame. The caller must have independently re-admitted the disk.
+                let s = &before.segments[&id];
+                disk.open(s, true)?.sync_data()?;
+                audit_segment(&disk, &before, s)?;
+            }
         }
         next.header.session = session;
         next.job = None;
@@ -401,7 +414,7 @@ impl Volume {
             .maintenance
             .try_lock()
             .context("maintenance in progress")?;
-        let _writer = self.writer.lock();
+        let _writer = self.writer.write();
         let c = self.catalog.read();
         ensure!(c.job.is_none(), "GC in progress");
         self.guarded(|| {

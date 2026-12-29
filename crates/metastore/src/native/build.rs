@@ -2,7 +2,70 @@
 //! Publication changes only the decision and the build head. The volume
 //! inventory projects members through their owner's decision on remount.
 use super::*;
+use crate::tree::Command;
 use open_proto::native::{MAX_BUILD_FILES, build_digest, valid_id, valid_spec};
+use std::{
+    collections::VecDeque,
+    sync::{Arc, OnceLock, Weak},
+};
+
+// A digest belongs only to these immutable inputs. It never attests to
+// an allocation being free or to a particular head, mount or Raft index.
+// The command wire image remains exactly the original BuildManifest.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(transparent)]
+pub(crate) struct Registration {
+    manifest: BuildManifest,
+    #[serde(skip)]
+    digest: OnceLock<Option<Vec<u8>>>,
+}
+
+impl Registration {
+    pub(super) fn new(manifest: BuildManifest) -> Self {
+        Self {
+            manifest,
+            digest: OnceLock::new(),
+        }
+    }
+
+    pub(super) fn digest(&self) -> Option<&[u8]> {
+        self.digest
+            .get_or_init(|| build_digest(&self.manifest))
+            .as_deref()
+    }
+
+    pub(super) fn into_files(self) -> Vec<Put> {
+        self.manifest.files
+    }
+}
+
+// Only keep a weak reference for an in-flight BeginBuild. All state-dependent
+// checks run during apply. Followers, replay, cancelled RPCs and evictions
+// decode and validate the original log entry as usual.
+#[derive(Default)]
+pub(crate) struct BuildHints(parking_lot::Mutex<VecDeque<(Vec<u8>, Weak<Registration>)>>);
+impl BuildHints {
+    pub(crate) fn remember(&self, request: &[u8], input: &Arc<Registration>) {
+        if request.len() < 4096 || input.digest.get().is_none() {
+            return;
+        }
+        if let Some(mut q) = self.0.try_lock() {
+            if q.len() == 8 {
+                q.pop_front();
+            }
+            q.push_back((request.to_vec(), Arc::downgrade(input)));
+        }
+    }
+    pub(crate) fn take(&self, bytes: &[u8]) -> Option<Command> {
+        if bytes.len() < 4096 {
+            return None;
+        }
+        let mut q = self.0.try_lock()?;
+        let i = q.iter().position(|(request, _)| request == bytes)?;
+        let input = q.remove(i)?.1.upgrade()?;
+        Some(Command::Native(Box::new(Mutation::BeginBuild(input))))
+    }
+}
 
 const STATE: &[u8] = b"native/v1/build/state/";
 const CURRENT: &[u8] = b"native/v1/build/head/";
@@ -62,11 +125,13 @@ pub(super) fn begin(
     db: &dyn ReadView,
     batch: &mut Records,
     session: VolumeSession,
-    manifest: BuildManifest,
+    input: Registration,
 ) -> io::Result<Outcome> {
-    let Some(digest) = build_digest(&manifest) else {
+    let Some(digest) = input.digest() else {
         return reject("invalid build manifest");
     };
+    let digest = digest.to_vec();
+    let manifest = input.manifest;
     let spec = manifest.spec.unwrap();
     let id = spec.build_id.as_slice();
     if let Some(prior) = state(db, id, session.mount)? {
@@ -219,5 +284,62 @@ pub(super) fn audit(db: &dyn ReadView, mount: u64) -> io::Result<()> {
             start = key.clone();
             start.push(0);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn registration_is_wire_compatible_and_only_reused_for_identical_live_proposals()
+    -> io::Result<()> {
+        let manifest = BuildManifest {
+            spec: Some(BuildSpec {
+                build_id: vec![1; 16],
+                name: "test".into(),
+                expected_revision: 0,
+            }),
+            files: (1..=64u128)
+                .map(|i| Put {
+                    request_id: i.to_be_bytes().to_vec(),
+                    key: format!("file-{i:03}"),
+                    length: 1,
+                    sha256: vec![i as u8; 32],
+                    expected_revision: 0,
+                })
+                .collect(),
+        };
+        let original = encode(&manifest)?;
+        let input = Arc::new(Registration::new(manifest));
+        let request = encode(&Command::Native(Box::new(Mutation::BeginBuild(
+            input.clone(),
+        ))))?;
+        assert!(request.len() >= 4096);
+        let hints = BuildHints::default();
+        hints.remember(&request, &input);
+        assert!(hints.take(&request).is_none());
+        let digest = input.digest().unwrap().to_vec();
+        assert_eq!(encode(&input)?, original);
+        let replay: Registration = decode(&original)?;
+        assert!(replay.digest.get().is_none());
+        assert_eq!(replay.digest(), Some(digest.as_slice()));
+
+        hints.remember(&request, &input);
+        let mut other = request.clone();
+        *other.last_mut().unwrap() ^= 1;
+        assert!(hints.take(&other).is_none());
+        let Some(Command::Native(cmd)) = hints.take(&request) else {
+            panic!("hint lost")
+        };
+        let Mutation::BeginBuild(hit) = *cmd else {
+            panic!("wrong command")
+        };
+        assert!(Arc::ptr_eq(&input, &hit));
+        assert!(hints.take(&request).is_none());
+        hints.remember(&request, &input);
+        drop((input, hit));
+        assert!(hints.take(&request).is_none());
+        Ok(())
     }
 }

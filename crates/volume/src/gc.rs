@@ -53,7 +53,7 @@ impl Volume {
     }
 
     fn gc_critical<T>(&self, work: impl FnOnce() -> Result<T>) -> Result<T> {
-        let _writer = timed!("gc_wait", self.writer.lock());
+        let _writer = timed!("gc_wait", self.writer.write());
         #[cfg(feature = "bench")]
         let _held = crate::benchmark::metrics::Timer::new("gc_held");
         self.check(self.session)?;

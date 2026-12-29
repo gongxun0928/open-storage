@@ -75,7 +75,7 @@ fn foreground_rotation_survives_every_gc_edit() -> Result<()> {
         during(Stage::VerifiedSwap, || v.compact(&[3]), || write(3))?,
         4
     );
-    assert_eq!(v.catalog.read().active, Some(5));
+    assert_eq!(v.catalog.read().active[0], Some(5));
     let removed = during(
         Stage::ReapSnapshot,
         || v.reap(),
@@ -92,7 +92,7 @@ fn foreground_rotation_survives_every_gc_edit() -> Result<()> {
     assert_eq!(removed, [1, 3]);
     assert_eq!(during(Stage::Unlinked, || v.reap(), || write(6))?, [2]);
     assert_eq!(v.read(first)?, b"abc");
-    assert_eq!(v.catalog.read().active, Some(6));
+    assert_eq!(v.catalog.read().active[0], Some(6));
     assert_eq!(v.catalog.read().segments[&6].slots, 2);
     assert_eq!(v.catalog.read().header.high, 6);
     assert!(v.receipt(ticket(2).object.allocation).is_err());
@@ -225,4 +225,78 @@ fn cancel_one_slot_and_advance_floor_during_log_sync() -> Result<()> {
     assert!(v.receipt(a.object.allocation).is_err());
     assert!(!v.is_fenced());
     v.scrub()
+}
+
+fn prepared(id: u128) -> Result<PreparedWrite> {
+    let t = ticket(id);
+    PreparedWrite::verify(
+        t.session,
+        Content::verify(t.object, b"abc")?,
+        b"abc".to_vec(),
+    )
+}
+
+#[test]
+fn independent_log_tails_sync_in_parallel_and_replay_once() -> Result<()> {
+    let root = tempdir()?;
+    let session = ticket(1).session;
+    let v = Volume::format_log(root.path(), session)?;
+    assert!(v.seal_prepared_on(MAX_WRITERS, &[prepared(1)?]).is_err());
+    v.seal_prepared_on(0, &[prepared(1)?])?;
+    v.seal_prepared_on(1, &[prepared(2)?])?;
+    let seq = v.db.latest_sequence_number();
+    // Lane zero is blocked between write and sync. A disjoint allocation on
+    // lane one must finish before lane zero resumes. No early visibility.
+    during(
+        Stage::BatchSync,
+        || {
+            fault::barrier(
+                vec![fault::Point::LogFrame, fault::Point::BeforeDataSync],
+                || checkpoint(Stage::BatchSync),
+                || v.seal_prepared_on(0, &[prepared(3)?]),
+            )
+        },
+        || {
+            assert!(v.receipt(ticket(3).object.allocation).is_err());
+            let r = v.seal_prepared_on(1, &[prepared(4)?])?;
+            assert_eq!(v.read(r[0])?, b"abc");
+            Ok(())
+        },
+    )?;
+    // A retry on another lane is idempotent even when both appends race.
+    let duplicate = prepared(5)?;
+    thread::scope(|scope| -> Result<()> {
+        let v = &v;
+        let group = std::slice::from_ref(&duplicate);
+        let handles = [0, 1].map(|lane| scope.spawn(move || v.seal_prepared_on(lane, group)));
+        let [a, b] = handles;
+        assert_eq!(a.join().unwrap()?, b.join().unwrap()?);
+        Ok(())
+    })?;
+    assert_eq!(seq, v.db.latest_sequence_number());
+    assert_eq!(
+        v.catalog
+            .read()
+            .segments
+            .values()
+            .map(|s| s.slots)
+            .sum::<u32>(),
+        5
+    );
+    v.scrub()?;
+    drop(v);
+    let mut permit = expected_mount(ticket(1))?;
+    for id in 2..=5 {
+        let c = prepared(id)?.content();
+        permit.expected.allocations.insert(c.object.allocation, c);
+    }
+    let reopened = Volume::open_log(root.path(), permit, Default::default(), None)?;
+    assert_eq!(reopened.close_active()?, None);
+    for id in 1..=5 {
+        assert_eq!(
+            reopened.read(reopened.receipt(ticket(id).object.allocation)?)?,
+            b"abc"
+        );
+    }
+    reopened.scrub()
 }

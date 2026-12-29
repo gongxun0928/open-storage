@@ -13,6 +13,14 @@ BIN = Path(os.environ.get("CARGO_TARGET_DIR", "target")) / "release"
 
 
 def test_restart():
+    restart([])
+
+
+def test_restart_multiple_writers():
+    restart(["32", "4"])
+
+
+def restart(options):
     processes = NativeProcesses()
     env, service = processes.env, processes.service
 
@@ -66,7 +74,7 @@ def test_restart():
 
         with service(server, processes.roles) as (_, meta):
             mount = ctl("ADMIN", "format")
-            with service(volume + [meta], ("NODE", "SIGNING"), mount) as (node, addr):
+            with service(volume + [meta, *options], ("NODE", "SIGNING"), mount) as (node, addr):
                 ctl("CLIENT", "put", addr, "object", "0", request, data=payload)
                 grants.write_bytes(ctl("CLIENT", "reserve", direct, split, pending, unused))
                 write_slot("put-reserved", "direct", direct, payload)
@@ -86,7 +94,7 @@ def test_restart():
             assert ctl("CLIENT", "status", request).strip() == b"Published"
             assert ctl("CLIENT", "status", pending).strip() == b"Reserved"
             mount = ctl("ADMIN", "advance", "1")
-            with service(volume + [meta], ("NODE", "SIGNING"), mount) as (_, addr):
+            with service(volume + [meta, *options], ("NODE", "SIGNING"), mount) as (_, addr):
                 assert ctl("CLIENT", "build-status", abandoned).strip() == b"Cancelled"
                 assert ctl("CLIENT", "build-get", addr, "build", "version") == b"first"
                 assert ctl("CLIENT", "build-get", addr, "build", "deps/libexample.rmeta") == metadata
@@ -111,4 +119,5 @@ def test_restart():
 
 if __name__ == "__main__":
     test_restart()
+    test_restart_multiple_writers()
     print("native process restart, readback and conditional overwrite OK")

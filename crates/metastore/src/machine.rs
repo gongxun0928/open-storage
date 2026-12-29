@@ -117,6 +117,11 @@ pub(crate) struct PreparedImport {
 impl Store {
     pub(crate) fn proposal(&self, cmd: Command) -> io::Result<Vec<u8>> {
         let request = encode(&cmd)?;
+        if let Command::Native(op) = &cmd
+            && let crate::native::Mutation::BeginBuild(input) = op.as_ref()
+        {
+            self.build_hints.remember(&request, input);
+        }
         // Only one batch can immediately follow the current position. Avoid
         // queuing writers behind speculative work, or blocking the applier.
         if let Command::ImportBatch(mut entries) = cmd
@@ -257,7 +262,11 @@ impl Store {
                     batch = prepared.rows;
                     prepared.reply
                 } else {
-                    let reply = apply(db.as_ref(), &mut batch, e.log_id.index, decode(&bytes)?)?;
+                    let cmd = match self.build_hints.take(&bytes) {
+                        Some(cmd) => cmd,
+                        None => decode(&bytes)?,
+                    };
+                    let reply = apply(db.as_ref(), &mut batch, e.log_id.index, cmd)?;
                     if reply.is_err() {
                         batch.clear()
                     }

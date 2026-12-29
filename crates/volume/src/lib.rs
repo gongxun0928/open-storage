@@ -54,7 +54,7 @@ use anyhow::{Context, Result, ensure};
 use parking_lot::{Mutex, RwLock};
 use rocksdb::DB;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     ops::Range,
     path::Path,
     sync::{
@@ -75,7 +75,12 @@ pub struct Volume {
     // Appends never need the first two. Maintenance is non-reentrant.
     maintenance: Mutex<()>,
     retirement: Mutex<()>,
-    writer: Mutex<()>,
+    // Creation, rotation and maintenance take the exclusive gate. V3
+    // appends to existing independent tails take it shared after their
+    // own lane lock. Never acquire a lane while holding the gate.
+    writer: RwLock<()>,
+    lanes: [Mutex<()>; MAX_WRITERS],
+    appending: Mutex<BTreeSet<Allocation>>,
     catalog: RwLock<Catalog>,
     pins: Mutex<BTreeMap<u64, usize>>,
     fenced: AtomicBool,
@@ -124,7 +129,9 @@ impl Volume {
             session: catalog.header.session,
             maintenance: Mutex::new(()),
             retirement: Mutex::new(()),
-            writer: Mutex::new(()),
+            writer: RwLock::new(()),
+            lanes: std::array::from_fn(|_| Mutex::new(())),
+            appending: Mutex::new(BTreeSet::new()),
             catalog: RwLock::new(catalog),
             pins: Mutex::new(BTreeMap::new()),
             fenced: AtomicBool::new(false),
@@ -174,8 +181,8 @@ impl Volume {
         next.checkpoint_active();
         self.guarded(|| {
             timed!("commit", next.commit(&self.db, Some(&self.catalog.read())))?;
-            if self.disk.log && next.active.is_none() {
-                self.disk.clear_writer();
+            if self.disk.log {
+                self.disk.retain_writers(&next.active);
             }
             timed!("install", *self.catalog.write() = next);
             Ok(())

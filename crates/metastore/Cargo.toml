@@ -16,7 +16,7 @@ open-proto.workspace = true
 open-ufs.workspace = true
 parking_lot.workspace = true
 rocksdb.workspace = true
-serde.workspace = true
+serde = { workspace = true, features = ["rc"] }
 tokio.workspace = true
 tokio-stream.workspace = true
 tonic.workspace = true

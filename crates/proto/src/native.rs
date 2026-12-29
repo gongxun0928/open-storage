@@ -3,9 +3,9 @@
 use crate::rpc::pb::native::v1::{
     BuildManifest, BuildSpec, Phase, Plan, Proof, Put, Record, Reservation,
 };
-use hmac::{Hmac, Mac};
 use open_common::config::InternalToken;
 use prost::Message;
+use ring::{digest, hmac};
 use sha2::{Digest, Sha256};
 
 pub const MAX_BODY: usize = 2 << 20;
@@ -60,16 +60,15 @@ pub fn valid_put(put: &Put) -> bool {
 
 /// Single-block OVBLOCK1. Every P0 object fits in one 4 MiB verification block.
 pub fn block_root(put: &Put) -> Vec<u8> {
-    Sha256::new()
-        .chain_update(b"OVBLOCK1")
-        .chain_update(u64::from(put.length).to_be_bytes())
-        .chain_update((4_u32 << 20).to_be_bytes())
-        .chain_update(1_u32.to_be_bytes())
-        .chain_update(0_u32.to_be_bytes())
-        .chain_update(put.length.to_be_bytes())
-        .chain_update(&put.sha256)
-        .finalize()
-        .to_vec()
+    let mut h = digest::Context::new(&digest::SHA256);
+    h.update(b"OVBLOCK1");
+    h.update(&u64::from(put.length).to_be_bytes());
+    h.update(&(4_u32 << 20).to_be_bytes());
+    h.update(&1_u32.to_be_bytes());
+    h.update(&0_u32.to_be_bytes());
+    h.update(&put.length.to_be_bytes());
+    h.update(&put.sha256);
+    h.finish().as_ref().to_vec()
 }
 
 pub enum Purpose {
@@ -81,16 +80,16 @@ pub enum Purpose {
 
 impl Purpose {
     pub fn batch(&self, key: &InternalToken) -> ProofBatch {
-        let mut mac = Hmac::<Sha256>::new_from_slice(key.0.as_bytes()).expect("HMAC key");
-        mac.update(match self {
+        let domain: &[u8] = match self {
             Self::Reservation => b"native-v1/reservation\0",
             Self::Write => b"native-v1/write\0",
             Self::Receipt => b"native-v1/receipt\0",
             Self::Read => b"native-v1/read\0",
-        });
+        };
         ProofBatch {
-            prefix: mac,
-            wire: Vec::new(),
+            key: hmac::Key::new(hmac::HMAC_SHA256, key.0.as_bytes()),
+            prefix_len: domain.len(),
+            wire: domain.to_vec(),
         }
     }
 
@@ -107,23 +106,21 @@ impl Purpose {
 /// still has its own full, independently verifiable native-v1 tag.
 #[derive(Clone)]
 pub struct ProofBatch {
-    prefix: Hmac<Sha256>,
+    key: hmac::Key,
+    prefix_len: usize,
     wire: Vec<u8>,
 }
 
 impl ProofBatch {
-    fn mac(&mut self, plan: &Plan) -> Hmac<Sha256> {
-        self.wire.clear();
-        self.wire.reserve(plan.encoded_len());
+    fn encode(&mut self, plan: &Plan) {
+        self.wire.truncate(self.prefix_len);
         plan.encode(&mut self.wire)
             .expect("growable protobuf buffer");
-        let mut mac = self.prefix.clone();
-        mac.update(&self.wire);
-        mac
     }
 
     pub fn sign(&mut self, plan: Plan) -> Proof {
-        let tag = self.mac(&plan).finalize().into_bytes().to_vec();
+        self.encode(&plan);
+        let tag = hmac::sign(&self.key, &self.wire).as_ref().to_vec();
         Proof {
             plan: Some(plan),
             tag,
@@ -132,7 +129,8 @@ impl ProofBatch {
 
     pub fn verify(&mut self, proof: Proof) -> Option<Plan> {
         let plan = proof.plan?;
-        self.mac(&plan).verify_slice(&proof.tag).ok()?;
+        self.encode(&plan);
+        hmac::verify(&self.key, &self.wire, &proof.tag).ok()?;
         Some(plan)
     }
 }
@@ -170,13 +168,13 @@ pub fn build_digest(m: &BuildManifest) -> Option<Vec<u8>> {
     if !valid_spec(spec) || !(1..=MAX_BUILD_FILES).contains(&m.files.len()) {
         return None;
     }
-    let mut ids = std::collections::BTreeSet::new();
-    let mut names = std::collections::BTreeSet::new();
+    let mut ids = std::collections::HashSet::with_capacity(m.files.len());
+    let mut names = std::collections::HashSet::with_capacity(m.files.len());
     let mut prev = "";
-    let mut h = Sha256::new()
-        .chain_update(b"open-native-build-v1\0")
-        .chain_update(spec.encode_length_delimited_to_vec())
-        .chain_update((m.files.len() as u32).to_be_bytes());
+    let mut h = digest::Context::new(&digest::SHA256);
+    h.update(b"open-native-build-v1\0");
+    h.update(&spec.encode_length_delimited_to_vec());
+    h.update(&(m.files.len() as u32).to_be_bytes());
     let mut wire = Vec::new();
     for p in &m.files {
         let path = p.key.as_str();
@@ -200,12 +198,13 @@ pub fn build_digest(m: &BuildManifest) -> Option<Vec<u8>> {
             .expect("growable protobuf buffer");
         h.update(&wire);
     }
-    Some(h.finalize().to_vec())
+    Some(h.finish().as_ref().to_vec())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ::hmac::{Hmac, Mac};
 
     #[test]
     fn batch_proofs_match_independent_native_v1_messages() {

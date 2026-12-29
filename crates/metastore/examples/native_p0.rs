@@ -129,8 +129,7 @@ async fn setup(root: &Path, limit: usize, meta_limit: usize, writers: usize) -> 
         ))
         .await?
         .into_inner();
-    ensure!(writers == 1, "single-writer baseline");
-    let n = open_datanode::start(
+    let n = open_datanode::start_with_writers(
         open_datanode::Config {
             listen,
             metastore: h.addr(),
@@ -140,6 +139,7 @@ async fn setup(root: &Path, limit: usize, meta_limit: usize, writers: usize) -> 
             max_batch: limit,
         },
         mount,
+        writers,
     )
     .await?;
     let d = NativeDataClient::connect(format!("http://{}", n.addr())).await?;

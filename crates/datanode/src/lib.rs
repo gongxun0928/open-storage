@@ -20,7 +20,14 @@ use open_proto::{
     },
 };
 use open_volume::{Content, Receipt, Volume};
-use std::{net::SocketAddr, path::PathBuf, sync::Arc};
+use std::{
+    net::SocketAddr,
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
 use tokio::{
     net::TcpListener,
     sync::{Semaphore, mpsc, oneshot},
@@ -67,6 +74,16 @@ impl Handle {
 /// The caller holds exclusive ownership and must fence any previous owner
 /// before preparing the mount. No data RPC is served before confirmation.
 pub async fn start(config: Config, mount: Mount) -> Result<Handle> {
+    start_with_writers(config, mount, 1).await
+}
+
+/// Select the number of v3 append lanes before mounting. A request stays
+/// on one lane. All lanes share the node's byte and queue budgets.
+pub async fn start_with_writers(config: Config, mount: Mount, writers: usize) -> Result<Handle> {
+    ensure!(
+        (1..=open_volume::MAX_WRITERS).contains(&writers),
+        "invalid active writer count"
+    );
     ensure!(
         config.listen.ip().is_loopback() && config.metastore.ip().is_loopback(),
         "P0 requires loopback"
@@ -83,8 +100,28 @@ pub async fn start(config: Config, mount: Mount) -> Result<Handle> {
         .map_err(anyhow::Error::msg)?;
     let (volume, wire, meta) = mount::reconcile(&config, mount).await?;
     let volume = Arc::new(volume);
-    let (tx, rx) = mpsc::channel(256);
     let counters = Arc::new(writer::Counters::default());
+    let mut tx = Vec::with_capacity(writers);
+    let mut workers = Vec::with_capacity(writers);
+    for lane in 0..writers {
+        let (sender, rx) = mpsc::channel(256);
+        tx.push(sender);
+        let stats = counters.clone();
+        let volume = volume.clone();
+        workers.push(
+            std::thread::Builder::new()
+                .name(format!("native-writer-{lane}"))
+                .spawn(move || {
+                    writer::run(
+                        &volume,
+                        rx,
+                        config.max_batch,
+                        &stats,
+                        (writers > 1).then_some(lane),
+                    )
+                })?,
+        );
+    }
     let service = Data {
         volume: volume.clone(),
         wire,
@@ -93,14 +130,12 @@ pub async fn start(config: Config, mount: Mount) -> Result<Handle> {
         commits: Arc::new(Semaphore::new(256)),
         signing: config.signing,
         tx,
+        next: AtomicUsize::new(0),
+        queued: Arc::new(Semaphore::new(256)),
         bytes: Arc::new(Semaphore::new(32 << 20)),
         reads: Arc::new(Semaphore::new(32)),
         verifiers: Arc::new(Semaphore::new(8)),
     };
-    let stats = counters.clone();
-    let worker = std::thread::Builder::new()
-        .name("native-writer".into())
-        .spawn(move || writer::run(&volume, rx, config.max_batch, &stats))?;
     let (stop, done) = oneshot::channel();
     let task = tokio::spawn(async move {
         let result = tonic::transport::Server::builder()
@@ -110,9 +145,12 @@ pub async fn start(config: Config, mount: Mount) -> Result<Handle> {
             })
             .await;
         tokio::task::spawn_blocking(move || {
-            worker
-                .join()
-                .map_err(|_| anyhow::anyhow!("volume writer panicked"))
+            let mut failed = false;
+            for worker in workers {
+                failed |= worker.join().is_err();
+            }
+            ensure!(!failed, "volume writer panicked");
+            Ok::<(), anyhow::Error>(())
         })
         .await??;
         result?;
@@ -126,8 +164,6 @@ pub async fn start(config: Config, mount: Mount) -> Result<Handle> {
     })
 }
 
-type SealResult = oneshot::Receiver<Result<(), Status>>;
-
 struct Data {
     volume: Arc<Volume>,
     wire: VolumeSession,
@@ -135,12 +171,23 @@ struct Data {
     node: InternalToken,
     commits: Arc<Semaphore>,
     signing: InternalToken,
-    tx: mpsc::Sender<writer::Item>,
+    tx: Vec<mpsc::Sender<writer::Item>>,
+    next: AtomicUsize,
+    queued: Arc<Semaphore>,
     bytes: Arc<Semaphore>,
     reads: Arc<Semaphore>,
     verifiers: Arc<Semaphore>,
 }
 impl Data {
+    fn queue(&self) -> &mpsc::Sender<writer::Item> {
+        let i = if self.tx.len() == 1 {
+            0
+        } else {
+            self.next.fetch_add(1, Ordering::Relaxed) % self.tx.len()
+        };
+        &self.tx[i]
+    }
+
     fn authorize(&self, verified: Option<Plan>, write: bool) -> Result<(Plan, Content), Status> {
         let plan = verified.ok_or_else(|| Status::permission_denied("invalid capability"))?;
         if plan.session.as_ref() != Some(&self.wire) || self.volume.is_fenced() {
@@ -165,34 +212,43 @@ impl Data {
         Ok((plan, c))
     }
 
-    fn item(&self, content: Content, data: Vec<u8>) -> Result<(writer::Item, SealResult), Status> {
-        if data.len() != content.object.len as usize || data.len() > MAX_BODY {
-            return Err(Status::invalid_argument("payload length mismatch"));
-        }
+    fn reserve(&self, count: usize, len: usize) -> Result<writer::Budget, Status> {
+        let slots = self
+            .queued
+            .clone()
+            .try_acquire_many_owned(count as u32)
+            .map_err(|_| Status::resource_exhausted("volume queue full"))?;
         let bytes = self
             .bytes
             .clone()
-            .try_acquire_many_owned(content.object.len)
+            .try_acquire_many_owned(len as u32)
             .map_err(|_| Status::resource_exhausted("volume byte limit"))?;
-        let (reply, rx) = oneshot::channel();
-        Ok((
-            writer::Item {
-                payload: writer::Payload::Pending(content, data),
-                reply,
-                _bytes: bytes,
-            },
-            rx,
-        ))
+        Ok(writer::Budget {
+            _slots: slots,
+            _bytes: bytes,
+        })
     }
+
     async fn persist(&self, content: Content, data: Vec<u8>) -> Result<(), Status> {
-        let (item, rx) = self.item(content, data)?;
-        self.tx.try_send(item).map_err(|e| match e {
+        if data.len() != content.object.len as usize || data.len() > MAX_BODY {
+            return Err(Status::invalid_argument("payload length mismatch"));
+        }
+        let budget = self.reserve(1, data.len())?;
+        self.submit(writer::Payload::Pending(content, data), budget)
+            .await
+    }
+
+    async fn submit(&self, payload: writer::Payload, budget: writer::Budget) -> Result<(), Status> {
+        let (reply, rx) = oneshot::channel();
+        let item = writer::Item {
+            payload,
+            reply,
+            budget,
+        };
+        self.queue().try_send(item).map_err(|e| match e {
             mpsc::error::TrySendError::Closed(_) => Status::unavailable("writer stopped"),
             mpsc::error::TrySendError::Full(_) => Status::resource_exhausted("volume queue full"),
         })?;
-        self.confirm(rx).await
-    }
-    async fn confirm(&self, rx: SealResult) -> Result<(), Status> {
         rx.await
             .map_err(|_| Status::unavailable("write outcome unknown"))??;
         if self.volume.is_fenced() {
@@ -289,13 +345,12 @@ impl NativeData for Data {
         r: Request<BuildWrites>,
     ) -> Result<Response<BuildReceipts>, Status> {
         let writes = r.into_inner().writes;
-        if !(1..=MAX_BUILD_BATCH).contains(&writes.len())
-            || writes.iter().map(|w| w.data.len()).sum::<usize>() > MAX_BODY
-        {
+        let len = writes.iter().map(|w| w.data.len()).sum::<usize>();
+        if !(1..=MAX_BUILD_BATCH).contains(&writes.len()) || len > MAX_BODY {
             return Err(Status::invalid_argument("invalid build batch size"));
         }
         let mut records = Vec::with_capacity(writes.len());
-        let mut replies = Vec::with_capacity(writes.len());
+        let mut plans = Vec::with_capacity(writes.len());
         let mut ids = std::collections::BTreeSet::new();
         let mut verifier = Purpose::Write.batch(&self.signing);
         for req in writes {
@@ -308,23 +363,15 @@ impl NativeData for Data {
             {
                 return Err(Status::invalid_argument("expected distinct build members"));
             }
-            let (item, rx) = self.item(content, req.data)?;
-            records.push(item);
-            replies.push((plan, rx));
+            if req.data.len() != content.object.len as usize {
+                return Err(Status::invalid_argument("payload length mismatch"));
+            }
+            records.push((content, req.data));
+            plans.push(plan);
         }
-        // Reserve the whole queue budget before enqueueing. The writer still
-        // observes the per-volume frame limit and may split this RPC.
-        let slots = self
-            .tx
-            .try_reserve_many(records.len())
-            .map_err(|e| match e {
-                mpsc::error::TrySendError::Closed(_) => Status::unavailable("writer stopped"),
-                mpsc::error::TrySendError::Full(_) => {
-                    Status::resource_exhausted("volume queue full")
-                }
-            })?;
-        // Reserve both bytes and queue slots before dispatch. The blocking job
-        // owns the byte budget and CPU permit even if the RPC disappears.
+        // Bound both the bytes and member count, including cancelled jobs.
+        // A whole authenticated batch needs just one queue entry and reply.
+        let budget = self.reserve(records.len(), len)?;
         let permit = self
             .verifiers
             .clone()
@@ -332,27 +379,23 @@ impl NativeData for Data {
             .await
             .map_err(|_| Status::unavailable("verifier stopped"))?;
         let session = self.volume.session();
-        let records = tokio::task::spawn_blocking(move || {
+        let (checked, budget) = tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            records
+            let checked = records
                 .into_iter()
-                .map(|item| {
-                    let payload = writer::Payload::Checked(item.payload.verify(session)?);
-                    Ok(writer::Item { payload, ..item })
+                .map(|(content, data)| {
+                    open_volume::PreparedWrite::verify(session, content, data)
+                        .map_err(|_| Status::invalid_argument("digest mismatch"))
                 })
-                .collect::<Result<Vec<_>, Status>>()
+                .collect::<Result<Vec<_>, Status>>()?;
+            Ok::<_, Status>((checked, budget))
         })
         .await
         .map_err(|_| Status::unavailable("verifier stopped"))??;
-        for (slot, item) in slots.zip(records) {
-            slot.send(item);
-        }
-        let mut receipts = Vec::with_capacity(replies.len());
+        self.submit(writer::Payload::Checked(checked), budget)
+            .await?;
         let mut signer = Purpose::Receipt.batch(&self.signing);
-        for (plan, rx) in replies {
-            self.confirm(rx).await?;
-            receipts.push(signer.sign(plan));
-        }
+        let receipts = plans.into_iter().map(|plan| signer.sign(plan)).collect();
         Ok(Response::new(BuildReceipts { receipts }))
     }
 

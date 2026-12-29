@@ -59,7 +59,12 @@ pub(super) fn decode_segment(k: &[u8], v: &[u8], log: bool) -> Result<Segment> {
 impl Catalog {
     pub fn checkpoint_active(&mut self) {
         if self.log.is_some() {
-            self.anchor = self.active.map(|sid| self.segments[&sid].clone());
+            self.anchors = self
+                .active
+                .iter()
+                .flatten()
+                .map(|&sid| (sid, self.segments[&sid].clone()))
+                .collect();
         }
     }
 

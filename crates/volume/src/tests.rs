@@ -390,7 +390,7 @@ fn rotated_reservation_survives_lost_sync_reply() -> Result<()> {
     assert!(lost.is_err() && v.is_fenced());
     // No in-memory install on uncertain commit. Recovery must use the
     // persisted reservation and preserve the first segment.
-    assert_eq!(v.catalog.read().active, Some(1));
+    assert_eq!(v.catalog.read().active[0], Some(1));
     assert!(v.catalog.read().pending.is_empty());
     drop(v);
     let view = Volume::inspect(root.path(), a.session.volume)?;
@@ -403,14 +403,14 @@ fn rotated_reservation_survives_lost_sync_reply() -> Result<()> {
         .cancel
         .insert(b.object.allocation, Uuid::from_u128(10));
     let v = Volume::open(root.path(), permit)?;
-    assert_eq!(v.catalog.read().active, None);
+    assert_eq!(v.catalog.read().active[0], None);
     assert_eq!(v.read(v.receipt(a.object.allocation)?)?, b"abc");
     assert!(v.receipt(b.object.allocation).is_err());
     assert_eq!(v.reap()?, [2]);
     let mut next = ticket(3);
     next.session = v.session();
     v.seal(next, b"abc")?;
-    assert_eq!(v.catalog.read().active, Some(3));
+    assert_eq!(v.catalog.read().active[0], Some(3));
     v.scrub()
 }
 
@@ -428,7 +428,7 @@ fn append_preserves_gc_job_and_handles_unsorted_mixed_replays() -> Result<()> {
         let r = v.seal_batch(&[(a, b"abc"), (t, b"abc"), (b, b"abc"), (a, b"abc")])?;
         assert_eq!(r[0], r[3]);
         assert_eq!(r[1], old);
-        assert_eq!(v.catalog.read().active, Some(2));
+        assert_eq!(v.catalog.read().active[0], Some(2));
         assert_eq!(v.catalog.read().segments[&2].slots, 3);
         Ok(())
     })?;
@@ -437,11 +437,11 @@ fn append_preserves_gc_job_and_handles_unsorted_mixed_replays() -> Result<()> {
     for id in [8, 6, 3] {
         retire(&v, ticket(id))?;
     }
-    assert_eq!(v.catalog.read().active, None);
+    assert_eq!(v.catalog.read().active[0], None);
     assert_eq!(v.reap()?, [2]);
     assert_eq!(v.read(old)?, b"abc");
     v.seal(ticket(4), b"abc")?;
-    assert_eq!(v.catalog.read().active, Some(4));
+    assert_eq!(v.catalog.read().active[0], Some(4));
     v.scrub()
 }
 
@@ -457,7 +457,7 @@ fn dedicated_write_does_not_displace_shared_append_target() -> Result<()> {
     large.object.sha256 = Sha256::digest(&data).into();
     v.seal_stream(large, data.as_slice())?;
     v.seal(ticket(3), b"abc")?;
-    assert_eq!(v.catalog.read().active, Some(1));
+    assert_eq!(v.catalog.read().active[0], Some(1));
     assert_eq!(v.catalog.read().segments[&1].slots, 2);
     assert_eq!(v.catalog.read().segments[&2].state, State::Closed);
     v.scrub()
@@ -497,5 +497,21 @@ fn prepared_writes_bind_body_session_and_recheck_admission() -> Result<()> {
     v.advance_floor(b.session, b.object.allocation.shard, 2)?;
     assert!(v.seal_prepared(&pending[..1]).is_err());
     assert!(!v.is_fenced());
+    v.scrub()
+}
+
+#[test]
+fn vectored_log_frame_spans_iov_limit() -> Result<()> {
+    let root = tempdir()?;
+    let v = Volume::format_log(root.path(), ticket(1).session)?;
+    // Each record has a header, a three-byte body and padding.
+    let batch: Vec<_> = (1..=512)
+        .map(|id| (ticket(id), b"abc".as_slice()))
+        .collect();
+    let receipts = v.seal_batch(&batch)?;
+    assert_eq!(receipts.len(), 512);
+    for receipt in receipts {
+        assert_eq!(v.read(receipt)?, b"abc");
+    }
     v.scrub()
 }

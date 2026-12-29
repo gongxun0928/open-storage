@@ -1,6 +1,7 @@
 //! Native P0: one bucket, one disk, one replicated group. All previous
 //! versions remain protected. No object data or secrets in the Raft log.
 mod build;
+pub(crate) use build::{BuildHints, Registration};
 mod group;
 mod service;
 pub(crate) use group::{LIMIT, apply_batch};
@@ -37,7 +38,7 @@ pub(crate) enum Mutation {
         publish: bool,
     },
     Reserve(Reservation),
-    BeginBuild(BuildManifest),
+    BeginBuild(std::sync::Arc<Registration>),
     CommitBuild {
         session: VolumeSession,
         id: Vec<u8>,
@@ -236,7 +237,9 @@ pub(crate) fn apply(db: &dyn ReadView, batch: &mut Records, op: Mutation) -> io:
         return reject("volume reconciling");
     }
     let row = match op {
-        Mutation::BeginBuild(manifest) => return build::begin(db, batch, s, manifest),
+        Mutation::BeginBuild(manifest) => {
+            return build::begin(db, batch, s, std::sync::Arc::unwrap_or_clone(manifest));
+        }
         Mutation::CommitBuild {
             session,
             id,

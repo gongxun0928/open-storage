@@ -512,6 +512,7 @@ impl Snapshots {
 pub struct Store {
     pub(crate) epoch: Arc<SnapshotEpoch>,
     pub(crate) adding: tokio::sync::watch::Sender<Option<crate::machine::Additions>>,
+    pub(crate) build_hints: Arc<crate::native::BuildHints>,
     pub(crate) prepared: Arc<parking_lot::Mutex<Option<crate::machine::PreparedImport>>>,
     #[cfg(test)]
     pub probe: crate::tests::snapshot::Hook,
@@ -604,6 +605,7 @@ impl Store {
             epoch: Default::default(),
             adding: tokio::sync::watch::Sender::new(None),
             prepared: Default::default(),
+            build_hints: Default::default(),
             #[cfg(test)]
             probe: Default::default(),
             #[cfg(test)]

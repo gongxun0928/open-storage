@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-hmac.workspace = true
+ring.workspace = true
 serde.workspace = true
 sha2.workspace = true
 bytes.workspace = true
@@ -20,6 +20,7 @@ tonic.workspace = true
 tonic-build.workspace = true
 
 [dev-dependencies]
+hmac.workspace = true
 futures.workspace = true
 anyhow.workspace = true
 uuid.workspace = true

@@ -7,6 +7,8 @@ use uuid::Uuid;
 
 pub const BLOCK: usize = 4 * 1024 * 1024;
 pub const MAX_EXTENT: usize = 64 * 1024 * 1024;
+/// Maximum independently appendable v3 tails within one volume.
+pub const MAX_WRITERS: usize = 8;
 pub const MAX_SLOTS: usize = 8192;
 pub const MAX_SEGMENT: u64 = 128 * 1024 * 1024;
 /// Experimental free-space margin. Does not bound real RocksDB compaction.
@@ -235,17 +237,17 @@ impl Verifier {
             data.len() == BLOCK.min((self.len - self.offset) as usize) && !data.is_empty(),
             "invalid block size"
         );
-        let digest = Sha256::digest(data);
+        let digest = ring::digest::digest(&ring::digest::SHA256, data);
         if self.len as usize <= BLOCK {
             // The only block is the whole extent. Keep the original manifest.
-            self.single = Some(digest.into());
+            self.single = Some(digest.as_ref().try_into().expect("SHA-256 length"));
         } else {
             self.whole.update(data);
         }
         self.blocks
             .update((self.offset / BLOCK as u32).to_be_bytes());
         self.blocks.update((data.len() as u32).to_be_bytes());
-        self.blocks.update(digest);
+        self.blocks.update(digest.as_ref());
         self.offset += data.len() as u32;
         Ok(())
     }

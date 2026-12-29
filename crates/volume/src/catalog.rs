@@ -85,10 +85,10 @@ pub(crate) struct Catalog {
     pub header: Header,
     pub segments: BTreeMap<u64, Segment>,
     // Derived from S on load. Only shared segments can be active.
-    pub active: Option<u64>,
+    pub active: [Option<u64>; MAX_WRITERS],
     pub log: Option<log::Control>,
-    // Durable prefix of the sole active v3 segment, independent of RAM progress.
-    pub anchor: Option<Segment>,
+    // Durable v3 prefixes, keyed by segment ID independently of RAM progress.
+    pub anchors: BTreeMap<u64, Segment>,
     pub index: BTreeMap<Allocation, Location>,
     pub pending: BTreeMap<Allocation, (u64, Object)>,
     pub floors: BTreeMap<u32, u64>,
@@ -198,9 +198,9 @@ impl Catalog {
         Self {
             header: Header { session, high: 0 },
             segments: BTreeMap::new(),
-            active: None,
+            active: [None; MAX_WRITERS],
             log: None,
-            anchor: None,
+            anchors: BTreeMap::new(),
             index: BTreeMap::new(),
             floors: BTreeMap::new(),
             terminal: BTreeMap::new(),
@@ -232,19 +232,21 @@ impl Catalog {
             .get_mut(&sid)
             .context("missing segment")?
             .state = State::Obsolete;
-        if self.active == Some(sid) {
-            self.active = None;
+        if let Some(slot) = self.active.iter_mut().find(|s| **s == Some(sid)) {
+            *slot = None;
         }
         self.queue.insert(sid);
         Ok(())
     }
     pub fn close(&mut self, sid: u64) -> Result<()> {
         let seg = self.segments.get_mut(&sid).context("unknown segment")?;
-        ensure!(
-            seg.state == State::Active && self.active == Some(sid),
-            "segment not active"
-        );
-        self.active = None;
+        ensure!(seg.state == State::Active, "segment not active");
+        let slot = self
+            .active
+            .iter_mut()
+            .find(|s| **s == Some(sid))
+            .context("missing active segment")?;
+        *slot = None;
         seg.state = State::Closed;
         if seg.live == 0 {
             self.obsolete(sid)?;
@@ -258,7 +260,7 @@ impl Catalog {
             put(&mut r, b"L3".to_vec(), control)?;
         }
         for s in self.segments.values() {
-            let stored = self.anchor.as_ref().filter(|a| a.id == s.id).unwrap_or(s);
+            let stored = self.anchors.get(&s.id).unwrap_or(s);
             ensure!(
                 stored.log.is_some() == self.log.is_some(),
                 "mixed segment formats"
@@ -362,12 +364,16 @@ impl Catalog {
                     s.dead = bits;
                     if s.state == State::Active {
                         if c.log.is_some() {
-                            c.anchor = Some(s.clone());
+                            c.anchors.insert(s.id, s.clone());
                         }
-                        ensure!(
-                            !s.dedicated && c.active.replace(s.id).is_none(),
-                            "invalid active segment"
-                        );
+                        // Lanes are volatile. Recovery closes every discovered
+                        // active prefix before the next mount becomes writable.
+                        ensure!(!s.dedicated, "dedicated active segment");
+                        let slots = if c.log.is_some() { MAX_WRITERS } else { 1 };
+                        *c.active[..slots]
+                            .iter_mut()
+                            .find(|slot| slot.is_none())
+                            .context("too many active segments")? = Some(s.id);
                     }
                     c.segments.insert(s.id, s);
                 }

@@ -223,8 +223,10 @@ impl Native {
 impl NativeMeta for Native {
     async fn begin_build(&self, r: Request<BuildManifest>) -> Rpc<BuildView> {
         authorize_internal(&r, &self.auth.client)?;
-        let manifest = r.into_inner();
-        let digest = build_digest(&manifest)
+        // The command serializes the same manifest that will issue the grants.
+        let manifest = Arc::new(Registration::new(r.into_inner()));
+        let digest = manifest
+            .digest()
             .ok_or_else(|| Status::invalid_argument("invalid or unordered manifest"))?;
         self.proposals.fetch_add(1, Ordering::Relaxed);
         let local = self.service.local()?;
@@ -241,7 +243,7 @@ impl NativeMeta for Native {
             .await?
             .into_inner();
         let files = if row.phase() == Phase::Pending {
-            manifest.files
+            Arc::unwrap_or_clone(manifest).into_files()
         } else {
             Vec::new()
         };
