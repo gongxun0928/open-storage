@@ -10,9 +10,9 @@
 | --- | --- | --- | --- |
 | 原路径 | BeginPut → Seal → CompletePut | 无 | 无 |
 | 两次交互 | SealReserved → CompletePut | 无 | 每批 ReservePuts 一次 |
-| 一次交互 | PutObject | PublishReserved 一次 | 每批 ReservePuts 一次 |
+| 一次交互 | PutObject | PublishReserved，或多条回执共享 PublishReservedBatch | 每批 ReservePuts 一次 |
 
-以 32 个对象为例，原路径有 96 次客户端 RPC。预领一批后，两次交互路径有 65 次。一次交互路径有 33 次客户端 RPC 和 32 次内部 RPC。这两条都只有 33 次逻辑元数据写操作，原路径有 64 次。Raft 可把多个发布合并到一次实际提案中。以上均不计建连、Raft 内部复制和读回。
+以 32 个对象为例，原路径有 96 次客户端 RPC。预领一批后，两次交互路径有 65 次。一次交互路径有 33 次客户端 RPC，逐条转发时有 32 次内部 RPC。高并发下 [DataNode 可合并转发](open-native-put-perf.md)，一次最多 32 条独立回执。这两条预领路径都只有 33 次逻辑元数据写操作，原路径有 64 次。Raft 可把多个发布合并到一次实际提案中。以上均不计建连、Raft 内部复制和读回。
 
 **分配可以提前做。** 客户端选取 1–128 个互异非零 UUID，在一次 Raft apply 中原子登记本次挂载的独立分配。只需要 ID，文件名、版本条件和内容可以稍后决定。每个 ID 都有独立的签名授权。重新申请仍未绑定的同一 ID 只返回同一代次的凭证。已经终结的 ID 或其他路径占用的 ID 会拒绝整批。预领不预写正文、不预分配磁盘空间。
 
