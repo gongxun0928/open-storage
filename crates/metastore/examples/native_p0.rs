@@ -41,6 +41,7 @@ enum Mode {
     One,
     Cold,
     Prefetch,
+    Scale { channels: usize, window: usize },
     Individual,
     Build,
     BatchedBuild,
@@ -54,6 +55,7 @@ impl Mode {
             Self::Split => "split32",
             Self::One => "one32",
             Self::Cold => "one1",
+            Self::Scale { .. } => "unary",
             Self::Prefetch => "prefetch32",
             Self::Individual => "individual",
             Self::Build => "manifest",
@@ -63,6 +65,7 @@ impl Mode {
 
     fn window(self) -> usize {
         match self {
+            Self::Scale { window, .. } => window,
             Self::Split | Self::One | Self::Prefetch | Self::Individual => 32,
             Self::Cold => 1,
             _ => 0,
@@ -209,8 +212,18 @@ async fn measure(
         }
     }
     let allocation_end = Instant::now();
-    for work in work_by_lane {
-        let (mut c, mut d, key, start) = (c.clone(), d.clone(), k.client.clone(), start.clone());
+    let mut stubs = vec![(c.clone(), d.clone())];
+    if let Mode::Scale { channels, .. } = mode {
+        for _ in 1..channels {
+            stubs.push((
+                Meta::connect(format!("http://{}", h.addr())).await?,
+                Data::connect(format!("http://{}", n.addr())).await?,
+            ));
+        }
+    }
+    for (i, work) in work_by_lane.into_iter().enumerate() {
+        let (mut c, mut d) = stubs[i % stubs.len()].clone();
+        let (key, start) = (k.client.clone(), start.clone());
         tasks.spawn(async move {
             let mut times = Vec::with_capacity(work.len());
             let mut pending = Vec::new();
@@ -263,7 +276,7 @@ async fn measure(
                     };
                     // At most one refill in flight. The benchmark knows the
                     // remaining demand, so no unused grants at sample end.
-                    if matches!(mode, Mode::Prefetch | Mode::Individual)
+                    if matches!(mode, Mode::Prefetch | Mode::Individual | Mode::Scale { .. })
                         && pool.len() == 8
                         && work.len() > pool.len()
                     {
@@ -305,6 +318,7 @@ async fn measure(
             Ok::<_, anyhow::Error>((times, pending))
         });
     }
+    drop(stubs);
     let mut times = Vec::new();
     let mut pending = Vec::new();
     while let Some(sample) = tasks.join_next().await {
@@ -366,6 +380,33 @@ async fn measure(
         );
         reads = view.grants.into_iter();
     }
+    if matches!(mode, Mode::Scale { .. }) {
+        use futures::{StreamExt, TryStreamExt};
+        // Every object must be independently visible with its own key, UUID and data.
+        futures::stream::iter(files.drain(..).enumerate())
+            .map(|(i, p)| {
+                let (mut c, mut d, token) = (c.clone(), d.clone(), k.client.clone());
+                async move {
+                    let proof = c
+                        .open(auth(Key { key: p.key.clone() }, &token))
+                        .await?
+                        .into_inner();
+                    ensure!(
+                        proof
+                            .plan
+                            .as_ref()
+                            .and_then(|plan| plan.record.as_ref())
+                            .and_then(|r| r.put.as_ref())
+                            == Some(&p)
+                    );
+                    ensure!(d.read(proof).await?.into_inner().data == input(i).1);
+                    Ok::<_, anyhow::Error>(())
+                }
+            })
+            .buffer_unordered(16)
+            .try_collect::<()>()
+            .await?;
+    }
     for (i, p) in files.into_iter().enumerate() {
         let (_, expected) = input(i);
         let grant = if build {
@@ -421,8 +462,20 @@ async fn measure(
     Ok(())
 }
 
-#[tokio::main(flavor = "multi_thread", worker_threads = 6)]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
+    let threads = if std::env::args_os().nth(3).as_deref() == Some("put-scale".as_ref()) {
+        std::thread::available_parallelism()?.get().min(24)
+    } else {
+        6
+    };
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(threads)
+        .enable_all()
+        .build()?
+        .block_on(run())
+}
+
+async fn run() -> Result<()> {
     let mut args = std::env::args_os().skip(1);
     let root = args.next().context("supply a scratch directory")?;
     let round: usize = args
@@ -431,6 +484,47 @@ async fn main() -> Result<()> {
         .to_string_lossy()
         .parse()?;
     let suite = args.next().unwrap_or_default();
+    if suite == "put-scale" {
+        let mut number = || {
+            args.next()
+                .context(
+                    "expected clients, count, data limit, meta limit, writers, channels, window",
+                )?
+                .to_string_lossy()
+                .parse::<usize>()
+                .map_err(anyhow::Error::from)
+        };
+        let (clients, count, limit, meta, writers, channels, window) = (
+            number()?,
+            number()?,
+            number()?,
+            number()?,
+            number()?,
+            number()?,
+            number()?,
+        );
+        ensure!(
+            args.next().is_none()
+                && (1..=256).contains(&clients)
+                && (1..=clients).contains(&channels)
+                && (16..=128).contains(&window)
+                && (1..=1_048_576).contains(&count)
+                && count.is_multiple_of(clients * window)
+        );
+        println!(
+            "round,mode,clients,limit,meta_limit,count,batches,proposals,elapsed_ns,ops_s,p50_ns,p95_ns,p99_ns,segment_bytes"
+        );
+        return measure(
+            Path::new(&root),
+            round,
+            clients,
+            (limit, writers),
+            meta,
+            Mode::Scale { channels, window },
+            count,
+        )
+        .await;
+    }
     if suite == "stream" {
         let mut number = || {
             args.next()
