@@ -523,6 +523,9 @@ pub struct Store {
     pub snapshot: Arc<Snapshots>,
     pub(crate) snapshot_dir: PathBuf,
     pub faults: Faults,
+    // Keep this after backend. Rust drops fields in declaration order, so the
+    // last worker cannot signal completion while it still owns the DB lock.
+    pub(crate) worker_guard: Option<tokio::sync::watch::Receiver<()>>,
 }
 impl Store {
     pub(crate) fn replace_from_snapshot(&self, desc: &SnapshotDescriptor) -> io::Result<()> {
@@ -615,6 +618,7 @@ impl Store {
             snapshot: Default::default(),
             snapshot_dir,
             faults,
+            worker_guard: None,
         })
     }
 }

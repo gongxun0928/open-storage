@@ -233,7 +233,12 @@ async fn start_server(
     ));
     db.hot = hot.clone();
     let snapshots = db.snapshot.clone();
-    let (node, transport) = raft::start(&config.raft, &config.data_dir, db.clone()).await?;
+    // OpenRaft joins the core on shutdown. Its state machine worker and
+    // snapshot builders can outlive that join and still hold RocksDB open.
+    let (drained, guard) = tokio::sync::watch::channel(());
+    let mut machine = db.clone();
+    machine.worker_guard = Some(guard);
+    let (node, transport) = raft::start(&config.raft, &config.data_dir, machine).await?;
     #[cfg(test)]
     let controls = (node.clone(), transport.abort_handle(), db.clone());
     let svc = service::Service {
@@ -299,6 +304,7 @@ async fn start_server(
         let _ = transport.await;
         let stopped = node.shutdown().await;
         snapshots.stop().await;
+        drained.closed().await;
         joined.map_err(|e| Error::Internal(format!("native proposer failed: {e}")))?;
         stopped.map_err(|e| Error::Consensus(e.to_string()))?;
         res.map_err(|e| Error::Internal(e.to_string()))
