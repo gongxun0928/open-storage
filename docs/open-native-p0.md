@@ -1,6 +1,6 @@
 # Native P0 单组 MetaStore、DataNode 与自然合批
 
-2026-12-26。**一个 MetaStore Raft 组负责分配、发布、卷会话和回收见证。正文直达独立的 DataNode。** 当前实现跑通一个桶、一块盘、一个 v3 卷和一个共享 ACTIVE。仅用于本机可重建数据。External 的 Master、Worker 和 UFS 不参与这条路径。
+2026-12-29 更新。**一个 MetaStore Raft 组负责分配、发布、卷会话和回收见证。正文直达独立的 DataNode。** 当前实现使用一个桶、一块盘和一个 v3 卷。每卷默认一个 ACTIVE，可显式配置最多 8 个。仅用于本机可重建数据。External 的 Master、Worker 和 UFS 不参与这条路径。
 
 后续[预领写入凭证与单次 PutObject](open-native-slots.md)提供两种可选路径，把分配开销分摊到多个小对象。[构建级发布](open-native-build.md)允许多个产物一起变为可见，使用独立的构建名称空间。下文写入流程与原始性能结果保留三步调用作为基线。
 
@@ -33,6 +33,8 @@ target/release/examples/native_ctl 127.0.0.1:9100 status "$id"
 target/release/examples/native_ctl 127.0.0.1:9100 get 127.0.0.1:9200 demo
 ```
 
+对于多份构建清单并发写入，启动 DataNode 时可将最后一个参数 `1` 换成 `32 2`，指定每批最多 32 个对象、两个写线程。每个线程使用独立的 ACTIVE。切换线程数仍需正常推进挂载代次。旧程序不能直接打开有多个 ACTIVE 的卷。详见[并发发布实测与恢复边界](open-native-100k.md)。
+
 `native_ctl META mount` 把当前挂载记录写到标准输出，把代次和在线状态写到标准错误。**必须先在卷外隔离旧持有者、确认介质允许重新上线。** 例如旧代次为 1 时，管理员执行 `native_ctl 127.0.0.1:9100 advance 1 > "$root/next.pb"`，再用原卷目录和新的输入文件启动 DataNode。挂载凭证只供一次交接。确认结果不明时先查状态，再隔离旧实例并推进代次，不能复用同一代次授予第二个进程。已知同步 EIO、异常残尾、盘身份可疑时保持隔离。此工具没有设备隔离和 EIO 检测基础设施。
 
 ## 从请求到可见对象
@@ -60,7 +62,7 @@ target/release/examples/native_ctl 127.0.0.1:9100 get 127.0.0.1:9200 demo
 | 层 | 默认与上限 | 约束 |
 | --- | --- | --- |
 | [MetaStore](../crates/metastore/src/native/group.rs) | 默认 8，允许 1–32，1 直接提案 | 256 项队列。Begin 和回执操作共享 Raft 日志条目，逐项读取本批之前成功的更新。条件冲突独立返回，不遗留部分写入。挂载及物理回收单独提案 |
-| [DataNode](../crates/datanode/src/writer.rs) | 启动器默认 1，允许 1–512 | 每卷一个阻塞写线程，队列 256 项，已接纳正文预算 32 MiB，一批最多 2 MiB。超限的下一条保留顺序。普通对象由写线程验正文，显式构建批在入队前验正文。写线程通过 `seal_prepared` 提交并逐项返回结果。客户端断开不撤回已入队写入 |
+| [DataNode](../crates/datanode/src/writer.rs) | 启动器默认 1，允许 1–512 | 每卷默认 1 个阻塞写线程，可选 1–8 个。线程共享 256 个对象和 32 MiB 正文额度，一批最多 2 MiB。普通对象由写线程验证。显式构建批先验正文，再整批入队，按批上限拆帧同步，成功后逐项签回执。客户端断开不撤回已入队写入 |
 
 2026-12-29 更新。写线程取出首项时按队列长度决定本轮上限，积压达到半批才接收校验期间新到的条目。详见[单机吞吐、尾延迟和段空间对照](open-native-perf.md)。
 
