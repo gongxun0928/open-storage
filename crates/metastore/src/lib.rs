@@ -3,8 +3,11 @@ mod hot;
 mod import;
 mod lazy;
 mod machine;
+mod native;
+pub use native::NativeAuth;
 mod service;
 mod tree;
+mod volume;
 pub use hot::CacheStats;
 use open_consensus::raft;
 pub use service::UfsFactory;
@@ -36,6 +39,7 @@ impl Default for ReadOptions {
 
 /// Handle to a running `open-metastore` server instance.
 pub struct MetaStoreHandle {
+    native_proposals: std::sync::Arc<std::sync::atomic::AtomicU64>,
     addr: SocketAddr,
     hot: std::sync::Arc<hot::Hot>,
     #[cfg(test)]
@@ -49,6 +53,11 @@ pub struct MetaStoreHandle {
 }
 
 impl MetaStoreHandle {
+    /// Object and build proposals sent by this process. Excludes mount operations.
+    pub fn native_proposals(&self) -> u64 {
+        self.native_proposals
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
     pub fn addr(&self) -> SocketAddr {
         self.addr
     }
@@ -98,7 +107,81 @@ async fn start_configured(
     options: ReadOptions,
     allow_follower: bool,
 ) -> Result<MetaStoreHandle> {
-    use open_proto::rpc::pb::metastore::v1::meta_service_server::MetaServiceServer;
+    start_server(config, factory, options, allow_follower, None, None).await
+}
+
+/// Opt-in internal endpoint for the experimental single-group volume protocol.
+/// All voters must understand its Raft commands before accepting any calls.
+/// Provision a separate credential. The existing token is shared with cache workers.
+pub async fn start_with_volume_control(
+    config: MetaStoreConfig,
+    token: open_common::config::InternalToken,
+) -> Result<MetaStoreHandle> {
+    if config.backend != open_common::MetaBackend::RocksDb
+        || token.0.is_empty()
+        || token == config.internal_token
+    {
+        return Err(Error::InvalidArgument(
+            "volume control requires RocksDB and a dedicated token".into(),
+        ));
+    }
+    start_server(
+        config,
+        std::sync::Arc::new(service::s3),
+        ReadOptions::default(),
+        false,
+        Some(token),
+        None,
+    )
+    .await
+}
+
+/// Experimental loopback-only Native server. No Master or external service.
+pub async fn start_native(config: MetaStoreConfig, auth: NativeAuth) -> Result<MetaStoreHandle> {
+    start_native_with_batch(config, auth, 8).await
+}
+
+/// A cap of one uses direct Raft proposals. Larger caps drain only ready requests.
+pub async fn start_native_with_batch(
+    mut config: MetaStoreConfig,
+    auth: NativeAuth,
+    limit: usize,
+) -> Result<MetaStoreHandle> {
+    if !(1..=native::LIMIT).contains(&limit) {
+        return Err(Error::InvalidArgument("invalid native batch cap".into()));
+    }
+    if !config.listen_addr.ip().is_loopback()
+        || config.raft.peers.values().any(|a| !a.ip().is_loopback())
+        || config.backend != open_common::MetaBackend::RocksDb
+        || !auth.valid(&config.internal_token)
+    {
+        return Err(Error::InvalidArgument(
+            "native requires loopback, RocksDB and distinct role credentials".into(),
+        ));
+    }
+    config.master_addr.clear();
+    start_server(
+        config,
+        std::sync::Arc::new(service::s3),
+        ReadOptions::default(),
+        false,
+        None,
+        Some((auth, limit)),
+    )
+    .await
+}
+
+async fn start_server(
+    config: MetaStoreConfig,
+    factory: UfsFactory,
+    options: ReadOptions,
+    allow_follower: bool,
+    volume_token: Option<open_common::config::InternalToken>,
+    native_auth: Option<(NativeAuth, usize)>,
+) -> Result<MetaStoreHandle> {
+    use open_proto::rpc::pb::metastore::v1::{
+        meta_service_server::MetaServiceServer, volume_control_server::VolumeControlServer,
+    };
     let listener = tokio::net::TcpListener::bind(config.listen_addr).await?;
     let addr = listener.local_addr()?;
     let masters: Vec<_> = config
@@ -115,7 +198,7 @@ async fn start_configured(
             Ok(ch)
         })
         .collect::<Result<Vec<_>>>()?;
-    if masters.is_empty() {
+    if masters.is_empty() && native_auth.is_none() {
         return Err(Error::InvalidArgument("empty master_addr".into()));
     }
     let mut peers = BTreeMap::new();
@@ -173,10 +256,32 @@ async fn start_configured(
         mount_refresh: Default::default(),
         locks: std::array::from_fn(|_| Default::default()),
     };
+    let svc = std::sync::Arc::new(svc);
+    let volumes = volume_token.map(|token| {
+        VolumeControlServer::new(volume::Control {
+            service: svc.clone(),
+            token,
+        })
+    });
+    let external = native_auth
+        .is_none()
+        .then(|| MetaServiceServer::from_arc(svc.clone()));
+    let native_proposals = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let (native, proposer) = native_auth
+        .map(|(auth, limit)| {
+            let (native, task) = native::Native::new(svc, auth, limit, native_proposals.clone());
+            (
+                open_proto::rpc::pb::native::v1::native_meta_server::NativeMetaServer::new(native),
+                task,
+            )
+        })
+        .unzip();
     let (tx, rx) = oneshot::channel();
     let task = tokio::spawn(async move {
         let res = tonic::transport::Server::builder()
-            .add_service(MetaServiceServer::new(svc))
+            .add_optional_service(external)
+            .add_optional_service(native)
+            .add_optional_service(volumes)
             .serve_with_incoming_shutdown(
                 tonic::transport::server::TcpIncoming::from_listener(listener, true, None)
                     .expect("pre-bound TCP listener"),
@@ -185,14 +290,21 @@ async fn start_configured(
                 },
             )
             .await;
+        let joined = if let Some(task) = proposer.flatten() {
+            task.await
+        } else {
+            Ok(())
+        };
         transport.abort();
         let _ = transport.await;
         let stopped = node.shutdown().await;
         snapshots.stop().await;
+        joined.map_err(|e| Error::Internal(format!("native proposer failed: {e}")))?;
         stopped.map_err(|e| Error::Consensus(e.to_string()))?;
         res.map_err(|e| Error::Internal(e.to_string()))
     });
     Ok(MetaStoreHandle {
+        native_proposals,
         addr,
         hot,
         #[cfg(test)]

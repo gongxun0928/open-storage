@@ -53,7 +53,7 @@ impl Store {
             let (tmp_path, total_len, checksum) =
                 write_snapshot_records(&self.snapshot_dir, &file_name, |start| {
                     #[cfg(test)]
-                    if start != b"d"
+                    if start != REPLICATED_START
                         && let Some(probe) = self.snapshot.between_pages.get()
                     {
                         probe();

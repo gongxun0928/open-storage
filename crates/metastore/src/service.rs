@@ -447,7 +447,7 @@ impl Service {
         }
         Ok(Target::Leader)
     }
-    fn local(&self) -> Result<Local<'_>, Status> {
+    pub(crate) fn local(&self) -> Result<Local<'_>, Status> {
         let seq = self.db.epoch.begin_read().ok_or_else(installing)?;
         Ok(Local { service: self, seq })
     }
@@ -470,7 +470,7 @@ impl std::ops::Deref for Local<'_> {
 impl Local<'_> {
     // Always check errors too. A missing inode during replacement must not
     // escape as NotFound, nor a partial scan as a successful ReadDir.
-    fn finish<T>(&self, result: Rpc<T>) -> Rpc<T> {
+    pub(crate) fn finish<T>(&self, result: Rpc<T>) -> Rpc<T> {
         if self.db.epoch.valid(self.seq) {
             result
         } else {

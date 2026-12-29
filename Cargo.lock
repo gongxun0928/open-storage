@@ -1869,6 +1869,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "open-datanode"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "open-common",
+ "open-proto",
+ "open-volume",
+ "prost",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "tonic",
+]
+
+[[package]]
 name = "open-fetch"
 version = "0.1.0"
 dependencies = [
@@ -1943,6 +1958,7 @@ dependencies = [
 name = "open-metastore"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "async-trait",
  "bincode",
  "crc32fast",
@@ -1950,11 +1966,14 @@ dependencies = [
  "indexmap 2.14.2",
  "open-common",
  "open-consensus",
+ "open-datanode",
  "open-proto",
  "open-ufs",
+ "open-volume",
  "parking_lot",
  "rocksdb",
  "serde",
+ "sha2 0.10.9",
  "tempfile",
  "tokio",
  "tokio-stream",
@@ -1966,14 +1985,20 @@ dependencies = [
 name = "open-proto"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "bytes",
  "crc32fast",
+ "futures",
+ "hmac 0.12.1",
  "open-common",
  "prost",
+ "serde",
+ "sha2 0.10.9",
  "subtle",
  "tokio",
  "tonic",
  "tonic-build",
+ "uuid",
 ]
 
 [[package]]
@@ -2034,6 +2059,23 @@ dependencies = [
  "serde",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "open-volume"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bincode",
+ "crc32fast",
+ "parking_lot",
+ "rocksdb",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "uuid",
 ]
 
 [[package]]

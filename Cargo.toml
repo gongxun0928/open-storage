@@ -2,6 +2,8 @@
 resolver = "2"
 members = [
     "crates/common",
+    "crates/volume",
+    "crates/datanode",
     "crates/proto",
     "crates/consensus",
     "crates/ufs",
@@ -23,6 +25,8 @@ license = "Apache-2.0"
 
 [workspace.dependencies]
 open-common = { path = "crates/common" }
+open-datanode = { path = "crates/datanode" }
+open-volume = { path = "crates/volume" }
 open-proto = { path = "crates/proto" }
 open-consensus = { path = "crates/consensus" }
 open-ufs = { path = "crates/ufs" }
@@ -46,6 +50,7 @@ crc32fast = "1"
 foyer = "0.22"
 fuser = "0.15"
 futures = "0.3"
+hmac = "0.12"
 http = "1"
 indexmap = "2"
 http-body-util = "0.1"

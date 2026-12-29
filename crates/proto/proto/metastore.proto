@@ -115,3 +115,38 @@ service MetaService {
   // `expected_version`; otherwise the stored attributes are returned as they are.
   rpc Refresh(RefreshRequest) returns (InodeAttr);
 }
+
+// Experimental internal service, registered separately from MetaService.
+// Send to the authoritative Raft group's leader. Never auto-register on miss.
+service VolumeControl {
+  rpc RegisterVolume(VolumeSession) returns (VolumeState);
+  rpc GetVolume(VolumeIdentity) returns (VolumeState);
+  // The caller has fenced the previous device owner. Checks the entire
+  // previous state and allocates the next mount epoch exactly once.
+  rpc AdvanceMount(VolumeState) returns (VolumeState);
+  // Only for irreversible physical segment reclamation, never logical RETIRE.
+  rpc RecordReclaim(RecordReclaimRequest) returns (VolumeState);
+}
+
+message VolumeIdentity {
+  bytes cluster = 1; // 16 bytes
+  bytes disk = 2;    // 16 bytes
+  uint64 generation = 3;
+}
+message VolumeSession {
+  VolumeIdentity volume = 1;
+  uint64 incarnation = 2;
+  uint64 mount = 3;
+}
+message ReclaimPoint {
+  uint64 sequence = 1;
+  bytes digest = 2; // 32 bytes, all zero only for the initial sequence
+}
+message VolumeState {
+  VolumeSession session = 1;
+  ReclaimPoint reclaim = 2;
+}
+message RecordReclaimRequest {
+  VolumeState expected = 1;
+  ReclaimPoint next = 2;
+}

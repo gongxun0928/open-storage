@@ -105,11 +105,18 @@ pub enum Command {
         mount: u32,
         paths: Vec<String>,
     },
+    // Append only. Earlier bincode discriminants are part of the Raft log.
+    Volume(crate::volume::Mutation),
+    Native(Box<crate::native::Mutation>),
+    NativeBatch(Vec<crate::native::Mutation>),
 }
 #[derive(Serialize, Deserialize)]
 pub enum Reply {
     Imported(u64),
     Attr(Inode),
+    Volume(crate::volume::State),
+    Native(Box<crate::native::Answer>),
+    NativeBatch(Vec<Result<open_proto::rpc::pb::native::v1::Plan, String>>),
 }
 pub type Outcome = Result<Reply, String>;
 fn update(n: &mut Inode, o: Object, rev: u64, index: u64) {
@@ -142,6 +149,14 @@ pub fn apply(
     cmd: Command,
 ) -> io::Result<Outcome> {
     match cmd {
+        Command::NativeBatch(ops) => crate::native::apply_batch(db, batch, ops),
+        Command::Native(op) => crate::native::apply(db, batch, *op),
+        Command::Volume(op) => {
+            if db.get(crate::native::GATE)?.is_some() {
+                return Ok(Err("use native mount controls".into()));
+            }
+            crate::volume::apply(db, batch, op)
+        }
         Command::Listed { mount, paths } => {
             for path in paths {
                 batch.insert(listed_key(mount, &path), Vec::new());

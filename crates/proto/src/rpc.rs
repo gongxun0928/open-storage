@@ -54,6 +54,12 @@ pub fn authorize_internal<T>(
 /// Generated protobuf and gRPC code. The Rust path mirrors the proto package:
 /// `open.master.v1` becomes `pb::master::v1`.
 pub mod pb {
+    pub mod native {
+        pub mod v1 {
+            include!(concat!(env!("OUT_DIR"), "/open.native.v1.rs"));
+        }
+    }
+
     pub mod master {
         pub mod v1 {
             include!(concat!(env!("OUT_DIR"), "/open.master.v1.rs"));

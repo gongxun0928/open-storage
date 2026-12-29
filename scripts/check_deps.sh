@@ -3,7 +3,7 @@
 # Dependency gate required by docs/architecture.md §8. It fails on any of:
 #   1. an edge between workspace crates that the allowed-edge matrix does not
 #      list, whatever the dependency kind (normal, build or dev);
-#   2. `rocksdb` in the dependency closure of any crate but `open-metastore`,
+#   2. `rocksdb` in the dependency closure of any crate but `open-metastore`, `open-datanode` and `open-volume`,
 #      or in the build of any single role of `open-store`;
 #   3. an SQL driver (`mysql`, `postgres`, `sqlite`, `sqlx`, `rusqlite`,
 #      `diesel`) anywhere in the workspace.
@@ -25,6 +25,8 @@ import sys
 # docs/architecture.md §8: crate -> workspace crates it may depend on.
 ALLOWED = {
     "open-common": (),
+    "open-volume": (),
+    "open-datanode": ("open-common", "open-proto", "open-volume"),
     "open-proto": ("open-common",),
     "open-consensus": ("open-common",),
     "open-ufs": ("open-common",),
@@ -46,9 +48,13 @@ ALLOWED = {
         "open-s3-gateway",
     ),
 }
+ALLOWED_DEV = {
+    "open-store": ("open-proto", "open-ufs"),
+    "open-metastore": ("open-volume", "open-datanode"),  # integration tests and examples
+}
 BIN = "open-store"
 ROLE_FEATURES = ("role-master", "role-worker", "role-client", "role-fuse", "role-s3-gateway")
-ROCKSDB_OWNER = "open-metastore"
+ROCKSDB_OWNERS = ("open-metastore", "open-volume", "open-datanode")
 ROCKSDB = re.compile(r"rocksdb")
 SQL_DRIVER = re.compile(r"mysql|postgres|sqlite|sqlx|rusqlite|diesel")
 
@@ -91,6 +97,8 @@ for name, package in sorted(crates.items()):
         continue
     for dependency in package["dependencies"]:
         target = dependency.get("package") or dependency["name"]
+        if dependency["kind"] == "dev" and target in ALLOWED_DEV.get(name, ()):
+            continue
         if target in crates and target not in ALLOWED[name]:
             violations.append(
                 "%s -> %s (%s dependency) is not an allowed edge"
@@ -102,7 +110,7 @@ if violations:
 # 2. rocksdb, 3. SQL drivers.
 violations = []
 for name in sorted(crates):
-    if name not in (ROCKSDB_OWNER, BIN):
+    if name not in (*ROCKSDB_OWNERS, BIN):
         hits = sorted(dep for dep in closure(name) if ROCKSDB.search(dep))
         if hits:
             violations.append("%s pulls in rocksdb: %s" % (name, ", ".join(hits)))
@@ -119,6 +127,6 @@ if violations:
 
 print(
     "check_deps: OK (%d crates, no rocksdb outside %s and in the %d role builds, no SQL drivers)"
-    % (len(crates), ROCKSDB_OWNER, len(ROLE_FEATURES))
+    % (len(crates), " or ".join(ROCKSDB_OWNERS), len(ROLE_FEATURES))
 )
 PY

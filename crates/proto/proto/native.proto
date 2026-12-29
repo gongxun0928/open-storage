@@ -1,0 +1,127 @@
+syntax = "proto3";
+package open.native.v1;
+
+import "metastore.proto";
+
+// One authoritative Raft group, one bucket and one physical disk in P0.
+service NativeMeta {
+  // Management only. Previous owner must be fenced before advancing.
+  rpc PrepareMount(Prepare) returns (Mount);
+  rpc GetMount(Empty) returns (Mount);
+  // The only calls available to the disk owner while reconciling.
+  rpc Inventory(PageRequest) returns (Page);
+  rpc ConfirmMount(Mount) returns (Mount);
+  rpc RecordReclaim(open.metastore.v1.RecordReclaimRequest) returns (Mount);
+
+  // Reserve independent allocation IDs for one mount in one Raft entry.
+  rpc ReservePuts(Reservation) returns (Grants);
+  // Node-only forwarding of an already sealed reserved object.
+  rpc PublishReserved(Proof) returns (Operation);
+  // A complete build is visible through one independent, versioned name.
+  rpc BeginBuild(BuildManifest) returns (BuildView);
+  rpc CommitBuild(BuildCommit) returns (BuildState);
+  rpc AbortBuild(BuildAbort) returns (BuildState);
+  rpc GetBuild(OperationId) returns (BuildState);
+  rpc OpenBuild(Key) returns (BuildView);
+
+  rpc BeginPut(Put) returns (Operation);
+  rpc RegisterReceipt(Proof) returns (Operation);
+  rpc CompletePut(Proof) returns (Operation);
+  rpc GetOperation(OperationId) returns (Operation);
+  rpc Open(Key) returns (Proof);
+}
+
+service NativeData {
+  // Same durability boundary as SealReserved followed by CompletePut.
+  rpc PutObject(ReservedWrite) returns (Operation);
+  rpc SealReserved(ReservedWrite) returns (Proof);
+  // Transport batching only. Partial seals stay invisible until CommitBuild.
+  rpc SealBuildBatch(BuildWrites) returns (BuildReceipts);
+  rpc Seal(Write) returns (Proof);
+  rpc Read(Proof) returns (Body);
+  // Ordered, all-or-error response. Each grant is independently authorized.
+  rpc ReadBatch(ReadGrants) returns (ReadBodies);
+}
+
+message BuildSpec {
+  bytes build_id = 1;
+  string name = 2;
+  uint64 expected_revision = 3;
+}
+message BuildWrites { repeated Write writes = 1; }
+message BuildReceipts { repeated Proof receipts = 1; }
+message BuildManifest {
+  BuildSpec spec = 1;
+  // Canonical relative paths in strictly increasing UTF-8 byte order.
+  repeated Put files = 2;
+}
+message BuildState {
+  BuildSpec spec = 1;
+  bytes digest = 2;
+  uint64 issue = 3;
+  uint32 count = 4;
+  Phase phase = 5;
+}
+message BuildView {
+  BuildState state = 1;
+  // BeginBuild grants writes only while Pending. OpenBuild grants reads.
+  repeated Proof grants = 2;
+}
+message BuildCommit { BuildSpec spec = 1; repeated Proof receipts = 2; }
+message BuildAbort { bytes build_id = 1; bytes digest = 2; }
+message Reservation { repeated bytes request_ids = 1; }
+message Grants { repeated Proof grants = 1; }
+message ReservedWrite { Proof grant = 1; Put put = 2; bytes data = 3; }
+message Empty {}
+message Prepare {
+  open.metastore.v1.VolumeIdentity volume = 1;
+  // Absent only for a fresh disk. Otherwise a CAS against the full prior state.
+  Mount previous = 2;
+}
+message Mount {
+  open.metastore.v1.VolumeState state = 1;
+  bool online = 2;
+  bytes inventory_hash = 3;
+  uint64 last_online = 4;
+}
+message PageRequest { Mount mount = 1; bytes after = 2; }
+message Page { repeated Record records = 1; bytes next = 2; }
+message Key { string key = 1; }
+message OperationId { bytes request_id = 1; }
+message Put {
+  bytes request_id = 1;  // stable, unique, nonzero UUID
+  string key = 2;
+  uint64 expected_revision = 3; // zero for create
+  uint32 length = 4;
+  bytes sha256 = 5;
+}
+enum Phase {
+  INVALID = 0;
+  PENDING = 1;
+  REGISTERED = 2;
+  PUBLISHED = 3;
+  CANCELLED = 4;
+  RESERVED = 5; // Unbound in inventory. Only the request ID is known.
+  BUILD_MEMBER = 7; // May only be published as part of its manifest.
+  REJECTED = 6; // Final conditional failure after a reserved write.
+}
+message Record {
+  Put put = 1;
+  uint64 issue = 2;
+  Phase phase = 3;
+  bytes block_root = 4;
+}
+message Plan {
+  open.metastore.v1.VolumeSession session = 1;
+  Record record = 2;
+}
+message Proof { Plan plan = 1; bytes tag = 2; }
+message Operation {
+  Record record = 1;
+  // Absent for a terminal operation. Querying status never grants access.
+  Proof write = 2;
+}
+message Write { Proof grant = 1; bytes data = 2; }
+message Body { bytes data = 1; }
+message ReadGrants { repeated Proof grants = 1; }
+message ReadBodies { repeated Body bodies = 1; }

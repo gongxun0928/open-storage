@@ -23,6 +23,10 @@ tonic.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+sha2.workspace = true
+anyhow.workspace = true
+open-datanode.workspace = true
+open-volume.workspace = true
 open-consensus = { workspace = true, features = ["fault-injection"] }
 tempfile.workspace = true
 

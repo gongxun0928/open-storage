@@ -16,6 +16,9 @@ use std::{
     },
 };
 
+// All replicated tables use ASCII letter prefixes. Local installation and
+// descriptor rows use '@' and never travel with the replicated state.
+pub(crate) const REPLICATED_START: &[u8] = b"A";
 pub const SNAPSHOT_BATCH_SIZE: usize = 1024;
 pub const SNAPSHOT_MAGIC: &[u8; 8] = b"OSMSNP01";
 
@@ -36,6 +39,11 @@ pub fn decode<T: DeserializeOwned>(v: &[u8]) -> io::Result<T> {
 }
 pub trait ReadView {
     fn get(&self, k: &[u8]) -> io::Result<Option<Vec<u8>>>;
+    // One positional result per key, including misses. Staged views must
+    // continue to see their own writes, so default to their point lookup.
+    fn multi_get(&self, keys: &[Vec<u8>]) -> io::Result<Vec<Option<Vec<u8>>>> {
+        keys.iter().map(|key| self.get(key)).collect()
+    }
     fn scan(&self, start: &[u8], prefix: &[u8], limit: usize) -> io::Result<Records>;
 }
 pub trait MetaBackendStore: ReadView + Send + Sync {
@@ -140,6 +148,13 @@ impl ReadView for RocksDbMetaStore {
     fn get(&self, k: &[u8]) -> io::Result<Option<Vec<u8>>> {
         self.db.get(k).map_err(io::Error::other)
     }
+    fn multi_get(&self, keys: &[Vec<u8>]) -> io::Result<Vec<Option<Vec<u8>>>> {
+        self.db
+            .multi_get(keys)
+            .into_iter()
+            .map(|r| r.map_err(io::Error::other))
+            .collect()
+    }
     fn scan(&self, start: &[u8], prefix: &[u8], limit: usize) -> io::Result<Records> {
         collect_rows(
             self.db
@@ -152,6 +167,12 @@ impl ReadView for RocksDbMetaStore {
 impl ReadView for rocksdb::Snapshot<'_> {
     fn get(&self, k: &[u8]) -> io::Result<Option<Vec<u8>>> {
         rocksdb::Snapshot::get(self, k).map_err(io::Error::other)
+    }
+    fn multi_get(&self, keys: &[Vec<u8>]) -> io::Result<Vec<Option<Vec<u8>>>> {
+        rocksdb::Snapshot::multi_get(self, keys)
+            .into_iter()
+            .map(|r| r.map_err(io::Error::other))
+            .collect()
     }
     fn scan(&self, start: &[u8], prefix: &[u8], limit: usize) -> io::Result<Records> {
         collect_rows(
@@ -265,6 +286,9 @@ pub(crate) fn stream_snapshot_batches(
             let k_len = u32::from_be_bytes(len_buf) as usize;
             let mut k = vec![0u8; k_len];
             read_hashed(&mut reader, &mut hasher, &mut k)?;
+            if k.as_slice() < REPLICATED_START {
+                return Err(io::Error::other("local key in replicated snapshot"));
+            }
             read_hashed(&mut reader, &mut hasher, &mut len_buf)?;
             let v_len = u32::from_be_bytes(len_buf) as usize;
             let mut v = vec![0u8; v_len];
@@ -316,7 +340,7 @@ pub(crate) fn write_snapshot_records(
         Ok(())
     };
     write_hashed(SNAPSHOT_MAGIC)?;
-    let mut start = b"d".to_vec();
+    let mut start = REPLICATED_START.to_vec();
     loop {
         let batch = next_batch(&start)?;
         if batch.is_empty() {
@@ -380,7 +404,7 @@ pub(crate) fn apply_snapshot_file_to_backend(
         Records::from([(b"@installing".to_vec(), encode(desc)?)]),
         Vec::new(),
     )?;
-    let mut start = b"d".to_vec();
+    let mut start = REPLICATED_START.to_vec();
     loop {
         let existing = db.scan(&start, b"", SNAPSHOT_BATCH_SIZE)?;
         if existing.is_empty() {

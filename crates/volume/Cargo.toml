@@ -1,0 +1,35 @@
+[package]
+name = "open-volume"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+anyhow.workspace = true
+bincode.workspace = true
+crc32fast.workspace = true
+parking_lot.workspace = true
+rocksdb.workspace = true
+rustix = { version = "1", features = ["fs"] }
+serde.workspace = true
+sha2.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[features]
+bench = ["dep:serde_json", "dep:tempfile"]
+
+[dependencies.serde_json]
+workspace = true
+optional = true
+
+[dependencies.tempfile]
+workspace = true
+optional = true
+
+[[example]]
+name = "volume_bench"
+required-features = ["bench"]
