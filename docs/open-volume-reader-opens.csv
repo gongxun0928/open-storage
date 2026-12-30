@@ -1,0 +1,7 @@
+layout,pattern,reads,segment_opens
+current,colliding,960,960
+current,spread,960,0
+mixed,colliding,960,0
+mixed,spread,960,180
+four,colliding,960,0
+four,spread,960,0
