@@ -33,11 +33,31 @@ pub enum Kind {
     SymLink(Vec<u8>),
 }
 
+/// Identity and metadata of one ordinary file in a verified manifest.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SnapshotFile {
+    pub id: [u8; 32],
+    pub mode: u32,
+    pub seconds: i64,
+    pub nanos: u32,
+}
+
 pub fn path(bytes: &[u8]) -> &Path {
     Path::new(OsStr::from_bytes(bytes))
 }
 
 impl Entry {
+    pub fn file(&self) -> Option<SnapshotFile> {
+        let Kind::File(id) = self.kind else {
+            return None;
+        };
+        Some(SnapshotFile {
+            id,
+            mode: self.mode,
+            seconds: self.seconds,
+            nanos: self.nanos,
+        })
+    }
     pub fn path(&self) -> &Path {
         path(&self.path)
     }
@@ -101,13 +121,19 @@ impl Scan {
     }
 }
 
-fn inventory(root: &Path) -> Result<Vec<(Entry, Stamp)>> {
+type Include<'a> = &'a (dyn Fn(&Path) -> bool + Sync);
+
+fn inventory(root: &Path, include: Include<'_>) -> Result<Vec<(Entry, Stamp)>> {
     let mut out = Vec::new();
     let mut inodes: HashMap<_, Vec<u8>> = HashMap::new();
     let mut stack = vec![root.to_owned()];
     while let Some(p) = stack.pop() {
+        let relative = p.strip_prefix(root)?;
+        if !relative.as_os_str().is_empty() && !include(relative) {
+            continue;
+        }
         let meta = p.symlink_metadata()?;
-        let relative = p.strip_prefix(root)?.as_os_str().as_bytes().to_vec();
+        let relative = relative.as_os_str().as_bytes().to_vec();
         let kind = if meta.is_dir() {
             let mut children = fs::read_dir(&p)?
                 .map(|e| e.map(|e| e.path()))
@@ -218,16 +244,21 @@ impl std::fmt::Display for ScanStats {
 
 pub struct Source<'a> {
     path: &'a Path,
+    include: Include<'a>,
     root: File,
     items: Vec<(Entry, Stamp)>,
 }
 
 impl<'a> Source<'a> {
     pub fn new(root: &'a Path) -> Result<Self> {
+        Self::filtered(root, &|_| true)
+    }
+    pub fn filtered(root: &'a Path, include: Include<'a>) -> Result<Self> {
         Ok(Self {
             path: root,
+            include,
             root: File::open(root)?,
-            items: inventory(root)?,
+            items: inventory(root, include)?,
         })
     }
     pub fn open(&self, e: &Entry) -> Result<File> {
@@ -303,7 +334,7 @@ impl<'a> Source<'a> {
     }
     pub fn check(&self) -> Result<()> {
         ensure!(
-            inventory(self.path)? == self.items,
+            inventory(self.path, self.include)? == self.items,
             "source changed during snapshot"
         );
         Ok(())
@@ -314,6 +345,7 @@ pub fn restore(
     root: &Path,
     entries: &[Entry],
     copy: impl Fn(&Id, &mut File) -> Result<()> + Sync,
+    link: impl Fn(&Path, &Path) -> Result<bool> + Sync,
 ) -> Result<()> {
     validate(entries)?;
     for e in entries {
@@ -323,7 +355,11 @@ pub fn restore(
     }
     entries.par_iter().try_for_each(|e| -> Result<()> {
         if let Kind::File(id) = &e.kind {
-            let mut file = File::create_new(root.join(e.path()))?;
+            let dest = root.join(e.path());
+            if link(e.path(), &dest)? {
+                return Ok(());
+            }
+            let mut file = File::create_new(dest)?;
             copy(id, &mut file).with_context(|| format!("restoring {:?}", e.path()))?;
             e.attributes(&file)?;
         }
@@ -350,6 +386,25 @@ pub fn restore(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn filter_prunes_before_hard_link_resolution_and_rechecks_selected_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let excluded = dir.path().join("a");
+        fs::create_dir(&excluded).unwrap();
+        fs::write(excluded.join("original"), b"seed").unwrap();
+        let included = dir.path().join("b");
+        fs::hard_link(excluded.join("original"), &included).unwrap();
+        let source = Source::filtered(dir.path(), &|p| p != Path::new("a")).unwrap();
+        let (entries, _, stats) = source.entries(std::iter::empty()).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(stats.hashed_files, 1);
+        assert!(matches!(entries[1].kind, Kind::File(_)));
+        fs::write(excluded.join("unrelated"), b"other").unwrap();
+        source.check().unwrap();
+        fs::write(included, b"changed").unwrap();
+        assert!(source.check().is_err());
+    }
 
     #[test]
     fn detect_changed_contents_and_directory_membership() {

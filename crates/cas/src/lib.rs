@@ -7,7 +7,7 @@ mod tree;
 
 use anyhow::{Result, ensure};
 pub use store::{Store, maintain, wait};
-pub use tree::ScanStats;
+pub use tree::{ScanStats, SnapshotFile};
 
 type Id = [u8; 32];
 

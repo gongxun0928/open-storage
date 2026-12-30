@@ -217,6 +217,15 @@ impl Store {
         Ok((count, bytes))
     }
 
+    /// Logical bytes to materialize, excluding hard links. Deleted snapshots
+    /// are not available for restore, even if their packs still exist.
+    pub fn snapshot_size(&self, name: &str) -> Result<Option<u64>> {
+        self.snapshots
+            .get(name)
+            .map(|s| self.totals(s).map(|(_, bytes)| bytes))
+            .transpose()
+    }
+
     fn report(&self, name: &str) -> Result<()> {
         let s = &self.snapshots[name];
         let (files, logical) = self.totals(s)?;
@@ -374,6 +383,19 @@ impl Store {
         opt: &Options,
         full: bool,
     ) -> Result<SnapshotReport> {
+        self.snapshot_filtered(name, root, opt, full, |_| true)
+    }
+
+    /// Select relative paths before descending into directories or resolving
+    /// hard links. A rejected directory excludes the whole subtree.
+    pub fn snapshot_filtered(
+        &mut self,
+        name: &str,
+        root: &Path,
+        opt: &Options,
+        full: bool,
+        include: impl Fn(&Path) -> bool + Sync,
+    ) -> Result<SnapshotReport> {
         ensure!(self.writable, "snapshot requires an exclusive store lock");
         self.new_name(name)?;
         let root = root.canonicalize()?;
@@ -382,7 +404,7 @@ impl Store {
             !root.starts_with(&self.root) && !self.root.starts_with(root),
             "source and store must be disjoint"
         );
-        let source = Source::new(root)?;
+        let source = Source::filtered(root, &include)?;
         let previous = self
             .snapshots
             .values()
@@ -451,10 +473,46 @@ impl Store {
     }
 
     pub fn restore(&self, name: &str, output: &Path) -> Result<()> {
+        self.restore_with_links(name, output, |_, _| Ok(false))
+    }
+
+    /// Stream one ordinary snapshot entry after checking its manifest identity.
+    /// The caller stages the result privately until the pack reader verifies it.
+    pub fn copy_file(
+        &self,
+        name: &str,
+        path: &Path,
+        expected: &crate::SnapshotFile,
+        out: impl Write,
+    ) -> Result<()> {
+        ensure!(
+            self.files(name)?
+                .any(|(p, file)| p == path && file == *expected),
+            "snapshot file identity changed"
+        );
+        self.index.copy(&expected.id, out)
+    }
+
+    pub fn files(&self, name: &str) -> Result<impl Iterator<Item = (&Path, crate::SnapshotFile)>> {
+        Ok(self
+            .get(name)?
+            .entries
+            .iter()
+            .filter_map(|e| Some((e.path(), e.file()?))))
+    }
+
+    /// A trusted materializer can supply verified read-only links in the
+    /// staging directory. A miss uses the normal checked pack reader.
+    pub fn restore_with_links(
+        &self,
+        name: &str,
+        output: &Path,
+        link: impl Fn(&Path, &Path) -> Result<bool> + Sync,
+    ) -> Result<()> {
         let s = self.get(name)?;
         let dest = self.output(output)?;
         let tmp = stage(&dest)?;
-        tree::restore(tmp.path(), &s.entries, |id, f| self.index.copy(id, f))?;
+        tree::restore(tmp.path(), &s.entries, |id, f| self.index.copy(id, f), link)?;
         publish(tmp, &dest)?;
         Ok(())
     }

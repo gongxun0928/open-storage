@@ -1,0 +1,10 @@
+[Unit]
+Description=Archive idle cargo-cas managed targets
+
+[Service]
+Type=oneshot
+ExecStart=%h/.cargo/bin/cargo-cas --jobs 2 sweep
+Nice=15
+IOSchedulingClass=idle
+CPUQuota=200%
+UMask=0077

@@ -11,9 +11,11 @@ anyhow.workspace = true
 bincode.workspace = true
 blake3 = "1"
 clap.workspace = true
+memchr = "2"
 rayon = "1"
 rustix = { version = "1", features = ["fs"] }
 serde.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
+toml.workspace = true
 zstd = "0.13"

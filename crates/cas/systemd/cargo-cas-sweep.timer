@@ -1,0 +1,10 @@
+[Unit]
+Description=Check idle cargo-cas targets every 15 minutes
+
+[Timer]
+OnStartupSec=15min
+OnUnitInactiveSec=15min
+AccuracySec=1min
+
+[Install]
+WantedBy=timers.target

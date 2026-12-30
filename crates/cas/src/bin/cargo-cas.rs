@@ -1,6 +1,11 @@
 //! Cargo subcommand. Preserve Cargo's streams and compiler wrapper chain.
 #![forbid(unsafe_code)]
 
+#[path = "cargo_cas/managed.rs"]
+mod managed;
+#[path = "cargo_cas/proxy.rs"]
+mod proxy;
+
 use anyhow::{Context, Result, ensure};
 use clap::{Args, Parser, Subcommand};
 use open_cas::{Options, Store, configure_workers, maintain, wait};
@@ -26,15 +31,15 @@ use std::{
 #[command(
     bin_name = "cargo cas",
     about = "Save and restore Cargo targets using open-cas",
-    after_help = "Build commands: build, check, test, clippy, bench. Options after them go to Cargo.\nExamples:\n  cargo cas build --release\n  cargo cas --name v1 test --locked\n  cargo cas --restore v1 build --release"
+    after_help = "Build commands: build, check, test, clippy, bench. Options after them go to Cargo.\nExamples:\n  cargo cas enable --idle 24h --evict\n  cargo cas auto build --release\n  cargo cas sweep --dry-run\n  cargo cas build --release\n  cargo cas --name v1 test --locked\n  cargo cas --restore v1 build --release"
 )]
 struct Cli {
     /// Shared CAS directory (OPEN_CAS_STORE or XDG data home/open-storage/cargo).
     #[arg(long)]
     store: Option<PathBuf>,
-    /// CAS workers. Cargo's own -j goes after the build command.
-    #[arg(long, default_value_t = 4)]
-    jobs: usize,
+    /// CAS workers (sweep 2, otherwise 4). Cargo's -j goes after the build command.
+    #[arg(long)]
+    jobs: Option<usize>,
     /// Snapshot name for a build or archive. Defaults to a unique project-based name.
     #[arg(long)]
     name: Option<String>,
@@ -70,6 +75,35 @@ struct Maintenance {
 
 #[derive(Subcommand)]
 enum Action {
+    /// Create a cargo symlink in a separate directory for opt-in PATH use.
+    Setup {
+        #[arg(long)]
+        bin_dir: PathBuf,
+        /// Only remove a symlink to this executable.
+        #[arg(long)]
+        remove: bool,
+    },
+    /// Register a trusted repository. Never adopts an existing project target.
+    Enable(managed::Enable),
+    /// Run Cargo with a private target, using the repository's restore and sharing policy.
+    Auto {
+        #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<OsString>,
+    },
+    /// Show registered worktrees and their private target directories.
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Apply online size budgets and archive eligible targets, oldest first.
+    Sweep {
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Protect this private target from trimming and eviction.
+    Pin,
+    /// Allow this target to follow the repository's idle policy.
+    Unpin,
     /// Initialize an empty store. Builds and archives also initialize on demand.
     Init,
     /// Snapshot an idle target without running Cargo.
@@ -98,6 +132,8 @@ enum Action {
     Gc(Maintenance),
     /// Rebuild with CDC and Zstd.
     Compact(Maintenance),
+    /// Wait for this workspace’s dependency snapshot, resuming a pending job if needed.
+    WaitDeps,
     /// Wait for background maintenance.
     Wait,
     #[command(external_subcommand)]
@@ -275,6 +311,10 @@ fn restore(store: &Path, name: &str, target: &Path) -> Result<()> {
 }
 
 fn removable(target: &Path) -> Result<()> {
+    recognized_cache(target, false)
+}
+
+fn recognized_cache(target: &Path, managed: bool) -> Result<()> {
     ensure!(
         !env::current_dir()?.starts_with(target) && !env::current_exe()?.starts_with(target),
         "refusing to remove the current working directory or the running executable"
@@ -283,7 +323,12 @@ fn removable(target: &Path) -> Result<()> {
     ensure!(
         tag.symlink_metadata().is_ok_and(|m| m.is_file())
             && fs::read(tag)?.starts_with(b"Signature: 8a477f597d28d172789f06886806bc55")
-            && target.join(".rustc_info.json").is_file()
+            && (target.join(".rustc_info.json").is_file()
+                || managed
+                    && target
+                        .join(".cargo-cas-build-dir")
+                        .symlink_metadata()
+                        .is_ok_and(|m| m.is_file()))
             && !target.join("Cargo.toml").exists()
             && !target.join(".git").exists(),
         "refusing to remove an unrecognized Cargo cache directory"
@@ -315,12 +360,31 @@ fn release_target(store: &Store, name: &str, target: &Path) -> Result<()> {
 
 fn run() -> Result<ExitCode> {
     let mut args: Vec<_> = env::args_os().collect();
+    if Path::new(&args[0])
+        .file_name()
+        .is_some_and(|s| s == "cargo")
+    {
+        return proxy::run(&args[1..]);
+    }
+    if managed::active::is_wrapper(&args) {
+        return managed::active::rustc(&args[1..]);
+    }
     if args.get(1).is_some_and(|arg| arg == "cas") {
         args.remove(1);
     }
     let cli = Cli::parse_from(args);
     let store = absolute(&store_path(cli.store)?)?;
-    configure_workers(cli.jobs)?;
+    let jobs = cli
+        .jobs
+        .unwrap_or(if matches!(cli.action, Action::Sweep { .. }) {
+            2
+        } else {
+            4
+        });
+    ensure!((1..=32).contains(&jobs), "jobs must be 1..=32");
+    if !matches!(cli.action, Action::Auto { .. }) {
+        configure_workers(jobs)?;
+    }
     ensure!(
         cli.name.is_none() && !cli.full && !cli.options.cdc && !cli.options.zstd
             || matches!(cli.action, Action::Cargo(_) | Action::Archive { .. }),
@@ -333,6 +397,7 @@ fn run() -> Result<ExitCode> {
         "--restore must precede a Cargo build command"
     );
     let target = match &cli.action {
+        Action::Auto { args } => return managed::auto(&store, args, jobs),
         Action::Cargo(args) => {
             ensure!(
                 matches!(
@@ -370,6 +435,11 @@ fn run() -> Result<ExitCode> {
         }
         action => {
             match action {
+                Action::Setup { bin_dir, remove } => proxy::setup(bin_dir, *remove)?,
+                Action::Enable(opts) => managed::enable(&store, opts)?,
+                Action::Pin | Action::Unpin => managed::pin(&store, matches!(action, Action::Pin))?,
+                Action::Status { json } => managed::status(&store, *json)?,
+                Action::Sweep { dry_run } => managed::sweep(&store, *dry_run)?,
                 Action::Init => {
                     fs::create_dir_all(store.parent().context("invalid store path")?)?;
                     Store::init(&store)?;
@@ -380,14 +450,20 @@ fn run() -> Result<ExitCode> {
                     "verified_files={}",
                     Store::open(&store, false)?.verify(name.as_deref())?
                 ),
-                Action::Delete { name } => Store::open(&store, true)?.delete(name)?,
-                Action::Gc(job) | Action::Compact(job) => maintain(
-                    &store,
-                    matches!(action, Action::Compact(_)),
-                    job.background,
-                    job.worker,
-                    cli.jobs,
-                )?,
+                Action::Delete { name } => managed::delete(&store, name)?,
+                Action::Gc(job) | Action::Compact(job) => {
+                    if !job.worker {
+                        managed::active::prune(&store, true)?;
+                    }
+                    maintain(
+                        &store,
+                        matches!(action, Action::Compact(_)),
+                        job.background,
+                        job.worker,
+                        jobs,
+                    )?
+                }
+                Action::WaitDeps => managed::wait_deps(&store)?,
                 Action::Wait => wait(&store)?,
                 _ => unreachable!(),
             }

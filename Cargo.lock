@@ -1878,11 +1878,13 @@ dependencies = [
  "bincode",
  "blake3",
  "clap",
+ "memchr",
  "rayon",
  "rustix",
  "serde",
  "serde_json",
  "tempfile",
+ "toml",
  "zstd",
 ]
 
