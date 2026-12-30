@@ -55,6 +55,8 @@ cargo test --locked --release -p open-master --lib embedded_workers_follow_their
 
 | 想解释的现象 | 建议按顺序阅读 |
 | --- | --- |
+| 新工作区首编很快，第一次分叉却很慢 | [单机存储和构建缓存复盘](lessons/local-storage.md) · [多工作区计时与物理占用](../crates/cas/curvine/p0/README.md) |
+| 热读访问相同的段，改变顺序后 P99 却升高 | [段句柄分片冲突实验](open-volume-reader-conflicts.md) · [各轮延迟](open-volume-reader-conflicts.csv) |
 | 导入另一个目录也拖慢热读 | [分段测量](stat-path.md) → [缓存失效范围](hot-cache-commit.md) → [提案前预计算](import-prepare.md) → [哪些旧文件能提前返回](import-visibility.md) → [读屏障与排队](read-barrier.md) |
 | 4 KiB 热读和后台 Load 互相影响 | [固定句柄与每次打开的差别](read-path.md) → [拆分 HEAD、GET 和下发等待](load-rustfs.md) · [原始数据](load-rustfs.csv) |
 | 重导时覆盖的文件越多，进度越容易停在零 | [LIST 发布、并发 Refresh 与慢源检查点](import-list.md) · [逐轮数据](import-list.csv) |
