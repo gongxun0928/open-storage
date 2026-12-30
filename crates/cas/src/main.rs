@@ -1,15 +1,10 @@
 //! Linux, local-only snapshot experiment. Never modifies the source tree.
 #![forbid(unsafe_code)]
-mod pack;
-mod store;
-mod tree;
 
-use anyhow::{Result, ensure};
+use anyhow::Result;
 use clap::{Args, Parser, Subcommand};
+use open_cas::{self as store, Options, Store, configure_workers};
 use std::{fs, path::PathBuf, time::Instant};
-use store::Store;
-
-type Id = [u8; 32];
 
 #[derive(Parser)]
 #[command(about = "Local content-addressed snapshots of idle directories")]
@@ -73,26 +68,13 @@ struct Maintenance {
     worker: bool,
 }
 
-#[derive(Args)]
-struct Options {
-    /// Gear content-defined chunks (16 KiB min, 64 KiB target, 256 KiB max).
-    #[arg(long)]
-    cdc: bool,
-    /// Compress new blocks with Zstandard level 3 when smaller.
-    #[arg(long)]
-    zstd: bool,
-}
-
 fn main() -> Result<()> {
     let cli = Cli::parse();
     let started = Instant::now();
     if matches!(cli.command, Command::Init) {
         return Store::init(&cli.store);
     }
-    ensure!((1..=32).contains(&cli.jobs), "jobs must be 1..=32");
-    rayon::ThreadPoolBuilder::new()
-        .num_threads(cli.jobs)
-        .build_global()?;
+    configure_workers(cli.jobs)?;
     match &cli.command {
         Command::Gc(job) | Command::Compact(job) => {
             return store::maintain(
@@ -123,13 +105,17 @@ fn main() -> Result<()> {
             options,
         } => {
             let source = fs::canonicalize(source)?;
-            store.snapshot(&name, &source, &options, full)?;
+            let report = store.snapshot(&name, &source, &options, full)?;
+            println!("{}\nsnapshot={name} {report}", report.scan);
         }
         Command::List => store.list()?,
         Command::Id { name, path } => store.id(&name, &path)?,
         Command::Stats => store.stats()?,
         Command::Verify { name } => println!("verified_files={}", store.verify(name.as_deref())?),
-        Command::Restore { name, destination } => store.restore(&name, &destination)?,
+        Command::Restore { name, destination } => {
+            store.restore(&name, &destination)?;
+            println!("restored={name}");
+        }
         Command::Repack {
             destination,
             options,

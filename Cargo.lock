@@ -1881,6 +1881,7 @@ dependencies = [
  "rayon",
  "rustix",
  "serde",
+ "serde_json",
  "tempfile",
  "zstd",
 ]

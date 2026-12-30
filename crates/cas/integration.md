@@ -1,6 +1,6 @@
 # 在构建完成和会话归档时保存快照
 
-[接入脚本](integrate.py)可以在本机按需调用。Cargo 继续使用普通可写目录。T3 Code 继续管理自己的活动会话。脚本不会修改 Cargo、T3 Code 的全局配置，也不会自动替换或清理原文件。以下命令从仓库根目录运行，使用 Python 3.9 或更高版本和当前版本的 `open-cas`。
+Cargo 推荐使用 [Rust 原生子命令](cargo.md)。本文保留 [Python 接入脚本](integrate.py)作为性能对照和 T3 Code 导出工具。Cargo 继续使用普通可写目录。T3 Code 继续管理自己的活动会话。脚本不会修改 Cargo、T3 Code 的全局配置，也不会自动替换或清理原文件。以下命令从仓库根目录运行，使用 Python 3.9 或更高版本和当前版本的 `open-cas`。
 
 ```bash
 cargo build --locked --release -p open-cas

@@ -200,6 +200,22 @@ pub fn validate(entries: &[Entry]) -> Result<()> {
     Ok(())
 }
 
+pub struct ScanStats {
+    pub hashed_files: usize,
+    pub reused_files: usize,
+    pub hashed_bytes: u64,
+}
+
+impl std::fmt::Display for ScanStats {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "hashed_files={} reused_files={} hashed_bytes={}",
+            self.hashed_files, self.reused_files, self.hashed_bytes
+        )
+    }
+}
+
 pub struct Source<'a> {
     path: &'a Path,
     root: File,
@@ -228,7 +244,7 @@ impl<'a> Source<'a> {
     pub fn entries<'b>(
         &self,
         previous: impl Iterator<Item = (&'b Scan, &'b [Entry])>,
-    ) -> Result<(Vec<Entry>, Scan)> {
+    ) -> Result<(Vec<Entry>, Scan, ScanStats)> {
         let source = Scan::source(self.path, &self.items[0].1);
         let mut known = HashMap::new();
         for (scan, entries) in previous.filter(|(scan, _)| scan.source == source) {
@@ -278,11 +294,12 @@ impl<'a> Source<'a> {
                 );
                 Ok(())
             })?;
-        println!(
-            "hashed_files={hashed} reused_files={} hashed_bytes={hashed_bytes}",
-            stamps.len() - hashed
-        );
-        Ok((entries, Scan { source, stamps }))
+        let stats = ScanStats {
+            hashed_files: hashed,
+            reused_files: stamps.len() - hashed,
+            hashed_bytes,
+        };
+        Ok((entries, Scan { source, stamps }, stats))
     }
     pub fn check(&self) -> Result<()> {
         ensure!(

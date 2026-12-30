@@ -1,5 +1,5 @@
 use crate::{
-    Options,
+    Options, SnapshotReport,
     pack::{Delta, Index},
     tree::{self, Entry, Kind, Scan, Source},
 };
@@ -46,6 +46,7 @@ pub struct Store {
     root: PathBuf,
     data: PathBuf,
     lock: File,
+    writable: bool,
     deleted: BTreeSet<String>,
     index: Index,
     snapshots: BTreeMap<String, Snapshot>,
@@ -170,6 +171,7 @@ impl Store {
             root,
             data,
             lock,
+            writable: exclusive,
             deleted: BTreeSet::new(),
             index: Index::default(),
             snapshots: BTreeMap::new(),
@@ -301,6 +303,7 @@ impl Store {
     }
 
     pub fn delete(&self, name: &str) -> Result<()> {
+        ensure!(self.writable, "delete requires an exclusive store lock");
         self.get(name)?;
         renameat_with(
             CWD,
@@ -314,7 +317,7 @@ impl Store {
         Ok(())
     }
 
-    fn new_name(&self, name: &str) -> Result<()> {
+    pub fn new_name(&self, name: &str) -> Result<()> {
         valid_name(name)?;
         ensure!(
             !self.snapshots.contains_key(name) && !self.deleted.contains(name),
@@ -364,8 +367,17 @@ impl Store {
         Ok(())
     }
 
-    pub fn snapshot(&mut self, name: &str, root: &Path, opt: &Options, full: bool) -> Result<()> {
+    pub fn snapshot(
+        &mut self,
+        name: &str,
+        root: &Path,
+        opt: &Options,
+        full: bool,
+    ) -> Result<SnapshotReport> {
+        ensure!(self.writable, "snapshot requires an exclusive store lock");
         self.new_name(name)?;
+        let root = root.canonicalize()?;
+        let root = root.as_path();
         ensure!(
             !root.starts_with(&self.root) && !self.root.starts_with(root),
             "source and store must be disjoint"
@@ -376,13 +388,32 @@ impl Store {
             .values()
             .filter(|_| !full)
             .filter_map(|s| Some((s.scan.as_ref()?, s.entries.as_slice())));
-        let (entries, scan) = source.entries(previous)?;
+        let (entries, scan, stats) = source.entries(previous)?;
         self.write(name, entries, Some(scan), |index, pack, entries| {
             let delta = index.build(pack, entries, opt, |e, _| source.open(e))?;
             source.check()?;
             Ok(delta)
         })?;
-        self.report(name)
+        let snapshot = self.get(name)?;
+        let (files, logical_bytes) = self.totals(snapshot)?;
+        Ok(SnapshotReport {
+            scan: stats,
+            files,
+            logical_bytes,
+            added_pack_bytes: snapshot.added,
+        })
+    }
+
+    /// Rehash a live tree and compare paths, contents, links and metadata
+    /// with a published snapshot before releasing a disposable build cache.
+    pub fn check_source(&self, name: &str, path: &Path) -> Result<()> {
+        let source = Source::new(path)?;
+        let (entries, _, _) = source.entries(std::iter::empty())?;
+        ensure!(
+            self.get(name)?.entries == entries,
+            "target changed since snapshot"
+        );
+        source.check()
     }
 
     fn get(&self, name: &str) -> Result<&Snapshot> {
@@ -425,7 +456,6 @@ impl Store {
         let tmp = stage(&dest)?;
         tree::restore(tmp.path(), &s.entries, |id, f| self.index.copy(id, f))?;
         publish(tmp, &dest)?;
-        println!("restored={name}");
         Ok(())
     }
 
