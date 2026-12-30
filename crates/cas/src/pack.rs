@@ -117,6 +117,15 @@ struct Output {
     blocks: Vec<Block>,
 }
 impl Output {
+    fn finish(mut self, files: Vec<Recipe>) -> Result<Delta> {
+        self.file.flush()?;
+        self.file.get_ref().sync_all()?;
+        Ok(Delta {
+            blocks: self.blocks,
+            files,
+        })
+    }
+
     fn write(&mut self, id: Id, raw: usize, data: &[u8]) -> Result<()> {
         if self.ids.insert(id) {
             self.file.write_all(data)?;
@@ -168,7 +177,20 @@ impl Index {
         Ok(())
     }
 
-    pub fn stats(&self) {
+    pub fn stats(&self, ids: impl Iterator<Item = Id>) {
+        let live_files: HashSet<_> = ids.collect();
+        let live_blocks: HashSet<_> = live_files.iter().flat_map(|id| &self.files[id]).collect();
+        let reclaimable: u64 = self
+            .blocks
+            .iter()
+            .filter(|(id, _)| !live_blocks.contains(*id))
+            .map(|(_, loc)| u64::from(loc.block.stored))
+            .sum();
+        println!(
+            "live_files={} live_blocks={} reclaimable_pack_bytes={reclaimable}",
+            live_files.len(),
+            live_blocks.len()
+        );
         let unique: u64 = self.blocks.values().map(|l| l.block.raw as u64).sum();
         let stored: u64 = self.blocks.values().map(|l| l.block.stored as u64).sum();
         println!(
@@ -205,6 +227,38 @@ impl Index {
         }
         ensure!(hash.finalize().as_bytes() == id, "file checksum mismatch");
         Ok(())
+    }
+
+    // Mark from live file recipes, then copy stored frames verbatim. No
+    // rechunking or recompression for GC. The new generation is verified
+    // in full before publication, including every copied block.
+    pub fn retain(&self, src: &Index, file: File, entries: &[Entry]) -> Result<Delta> {
+        let mut output = Output {
+            file: BufWriter::with_capacity(1 << 20, file),
+            ids: HashSet::new(),
+            blocks: vec![],
+        };
+        let mut seen = HashSet::new();
+        let mut files = vec![];
+        let mut bytes = Vec::new();
+        for e in entries {
+            let Kind::File(id) = e.kind else { continue };
+            if self.files.contains_key(&id) || !seen.insert(id) {
+                continue;
+            }
+            let parts = src.files[&id].clone();
+            for part in &parts {
+                if self.blocks.contains_key(part) || output.ids.contains(part) {
+                    continue;
+                }
+                let loc = &src.blocks[part];
+                bytes.resize(loc.block.stored as usize, 0);
+                loc.file.read_exact_at(&mut bytes, loc.at)?;
+                output.write(*part, loc.block.raw as usize, &bytes)?;
+            }
+            files.push(Recipe { id, parts });
+        }
+        output.finish(files)
     }
 
     pub fn build<R: Read>(
@@ -258,13 +312,7 @@ impl Index {
                 },
             )
             .collect::<Result<Vec<_>>>()?;
-        let mut output = output.into_inner().unwrap();
-        output.file.flush()?;
-        output.file.get_ref().sync_all()?;
-        Ok(Delta {
-            blocks: output.blocks,
-            files,
-        })
+        output.into_inner().unwrap().finish(files)
     }
 }
 

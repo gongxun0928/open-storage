@@ -39,7 +39,8 @@ def measure(args, scratch, mode, iteration):
     _, stats = run("stats")
     if int(stats["allocated_bytes"]) != allocated():
         raise RuntimeError("committed store size disagrees with du")
-    repeat, second = run("snapshot", "v2", args.source, *POLICIES[mode])
+    # Preserve the original benchmark: always rehash on the second pass.
+    repeat, second = run("snapshot", "v2", args.source, "--full", *POLICIES[mode])
     if second["added_pack_bytes"] != "0" or first["logical_bytes"] != second["logical_bytes"]:
         raise RuntimeError("repeated import changed, check source and deduplication")
     extra = allocated() - int(stats["allocated_bytes"])

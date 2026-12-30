@@ -201,3 +201,112 @@ fn appended_history_reuses_prefix_and_shared_attachments() {
         );
     }
 }
+
+#[test]
+fn incremental_checks_identity_ctime_and_directory_membership() {
+    let temp = setup();
+    let t = temp.path();
+    let file = t.join("src/log");
+    fs::write(&file, b"old").unwrap();
+    let mtime = file.metadata().unwrap().modified().unwrap();
+    fs::write(t.join("src/unchanged"), [1; 4096]).unwrap();
+    assert!(run(t, &["snapshot", "base", "src"]).contains("hashed_bytes=4099"));
+    assert!(
+        run(t, &["snapshot", "hit", "src"])
+            .contains("hashed_files=0 reused_files=2 hashed_bytes=0")
+    );
+    // Same length, same mtime. The change must still be detected.
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    fs::write(&file, b"new").unwrap();
+    fs::File::open(&file).unwrap().set_modified(mtime).unwrap();
+    assert!(
+        run(t, &["snapshot", "edit", "src"])
+            .contains("hashed_files=1 reused_files=1 hashed_bytes=3")
+    );
+    assert_ne!(
+        run(t, &["id", "base", "log"]),
+        run(t, &["id", "edit", "log"])
+    );
+    assert!(run(t, &["snapshot", "full", "src", "--full"]).contains("hashed_bytes=4099"));
+    fs::rename(file, t.join("src/newname")).unwrap();
+    fs::remove_file(t.join("src/unchanged")).unwrap();
+    run(t, &["snapshot", "moved", "src"]);
+    run(t, &["restore", "moved", "out"]);
+    assert_eq!(fs::read(t.join("out/newname")).unwrap(), b"new");
+    assert!(!t.join("out/unchanged").exists() && !t.join("out/log").exists());
+}
+
+#[test]
+fn gc_collects_only_unreferenced_data_and_preserves_shared_recipes() {
+    let temp = setup();
+    let t = temp.path();
+    fs::write(t.join("src/shared"), [8; 2048]).unwrap();
+    fs::write(t.join("src/old"), [1; 8192]).unwrap();
+    run(t, &["snapshot", "one", "src"]);
+    fs::remove_file(t.join("src/old")).unwrap();
+    fs::write(t.join("src/new"), [3; 31]).unwrap();
+    run(t, &["snapshot", "two", "src"]);
+    run(t, &["delete", "one"]);
+    reject(t, &["snapshot", "one", "src"]);
+    reject(t, &["restore", "one", "out"]);
+    reject(t, &["delete", "one"]);
+    assert!(run(t, &["stats"]).contains("reclaimable_pack_bytes=8192"));
+    run(t, &["verify", "two"]);
+    run(t, &["gc"]);
+    assert!(run(t, &["stats"]).contains("pack_bytes=2079\n"));
+    run(t, &["restore", "two", "out"]);
+    assert_eq!(fs::read(t.join("out/shared")).unwrap(), [8; 2048]);
+    assert!(run(t, &["snapshot", "one", "src"]).contains("hashed_files=0"));
+    run(t, &["delete", "two"]);
+    run(t, &["gc", "--background"]);
+    assert!(run(t, &["wait"]).contains("done gc"));
+    run(t, &["verify", "one"]);
+    run(t, &["delete", "one"]);
+    run(t, &["gc"]);
+    assert!(run(t, &["stats"]).contains("unique_files=0 unique_blocks=0"));
+    run(t, &["snapshot", "fresh", "src"]);
+    run(t, &["verify"]);
+}
+
+#[test]
+fn background_compaction_preserves_ids_and_scan_stamps() {
+    let temp = setup();
+    let t = temp.path();
+    let data = vec![b'A'; 2 << 20];
+    fs::write(t.join("src/log"), &data).unwrap();
+    run(t, &["snapshot", "first", "src"]);
+    let id = run(t, &["id", "first", "log"]);
+    run(t, &["compact", "--background"]);
+    assert!(run(t, &["wait"]).contains("done compact"));
+    assert!(
+        t.join("store/.live/first/data.pack")
+            .metadata()
+            .unwrap()
+            .len()
+            < 1024
+    );
+    assert_eq!(run(t, &["id", "first", "log"]), id);
+    assert!(run(t, &["snapshot", "second", "src"]).contains("hashed_bytes=0"));
+    run(t, &["delete", "first"]);
+    run(t, &["gc"]);
+    run(t, &["restore", "second", "out"]);
+    assert_eq!(fs::read(t.join("out/log")).unwrap(), data);
+}
+
+#[test]
+fn failed_maintenance_never_replaces_the_current_generation() {
+    let temp = setup();
+    let t = temp.path();
+    fs::write(t.join("src/a"), b"abc").unwrap();
+    run(t, &["snapshot", "v1", "src"]);
+    run(t, &["snapshot", "v2", "src"]);
+    run(t, &["delete", "v1"]);
+    let data = t.join("store/.deleted-v1/data.pack");
+    fs::write(&data, b"bad").unwrap();
+    reject(t, &["gc"]);
+    run(t, &["compact", "--background"]);
+    reject(t, &["wait"]);
+    assert!(!t.join("store/.live").exists());
+    fs::write(data, b"abc").unwrap();
+    run(t, &["verify", "v2"]);
+}

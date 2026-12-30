@@ -32,9 +32,20 @@ enum Command {
     Snapshot {
         name: String,
         source: PathBuf,
+        /// Ignore previous scan stamps and hash every regular file.
+        #[arg(long)]
+        full: bool,
         #[command(flatten)]
         options: Options,
     },
+    /// Retire a snapshot. Its blocks remain available to other snapshots until GC.
+    Delete { name: String },
+    /// Collect unreachable data, retaining existing block encodings.
+    Gc(Maintenance),
+    /// Rebuild live data with CDC and Zstd and collect unreachable data.
+    Compact(Maintenance),
+    /// Wait for maintenance to finish and report the last outcome.
+    Wait,
     /// List snapshots and their incremental storage cost.
     List,
     /// Print the BLAKE3 content ID of a file within a snapshot.
@@ -51,6 +62,15 @@ enum Command {
         #[command(flatten)]
         options: Options,
     },
+}
+
+#[derive(Args)]
+struct Maintenance {
+    /// Start a separate worker, then use wait to collect its result.
+    #[arg(long, conflicts_with = "worker")]
+    background: bool,
+    #[arg(long, hide = true)]
+    worker: bool,
 }
 
 #[derive(Args)]
@@ -73,21 +93,42 @@ fn main() -> Result<()> {
     rayon::ThreadPoolBuilder::new()
         .num_threads(cli.jobs)
         .build_global()?;
-    let mut store = Store::open(&cli.store, matches!(cli.command, Command::Snapshot { .. }))?;
+    match &cli.command {
+        Command::Gc(job) | Command::Compact(job) => {
+            return store::maintain(
+                &cli.store,
+                matches!(cli.command, Command::Compact(_)),
+                job.background,
+                job.worker,
+                cli.jobs,
+            );
+        }
+        Command::Wait => return store::wait(&cli.store),
+        _ => {}
+    }
+    let mut store = Store::open(
+        &cli.store,
+        matches!(
+            cli.command,
+            Command::Snapshot { .. } | Command::Delete { .. }
+        ),
+    )?;
     match cli.command {
-        Command::Init => unreachable!(),
+        Command::Init | Command::Gc(_) | Command::Compact(_) | Command::Wait => unreachable!(),
+        Command::Delete { name } => store.delete(&name)?,
         Command::Snapshot {
             name,
             source,
+            full,
             options,
         } => {
             let source = fs::canonicalize(source)?;
-            store.snapshot(&name, &source, &options)?;
+            store.snapshot(&name, &source, &options, full)?;
         }
         Command::List => store.list()?,
         Command::Id { name, path } => store.id(&name, &path)?,
         Command::Stats => store.stats()?,
-        Command::Verify { name } => store.verify(name.as_deref())?,
+        Command::Verify { name } => println!("verified_files={}", store.verify(name.as_deref())?),
         Command::Restore { name, destination } => store.restore(&name, &destination)?,
         Command::Repack {
             destination,

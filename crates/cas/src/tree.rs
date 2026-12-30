@@ -59,19 +59,46 @@ impl Entry {
 
 // Compare before hashing and again after all reads, including directories.
 // This catches common races, but is not a filesystem-wide snapshot.
-#[derive(PartialEq, Eq)]
-struct Stamp(u64, u64, u64, i64, i64, i64, i64, u32);
+#[derive(PartialEq, Eq, Serialize, Deserialize, Clone, Copy, Hash)]
+struct Stamp {
+    device: u64,
+    inode: u64,
+    len: u64,
+    mtime: i64,
+    mtime_ns: i64,
+    ctime: i64,
+    ctime_ns: i64,
+    mode: u32,
+}
 fn stamp(m: &Metadata) -> Stamp {
-    Stamp(
-        m.dev(),
-        m.ino(),
-        m.len(),
-        m.mtime(),
-        m.mtime_nsec(),
-        m.ctime(),
-        m.ctime_nsec(),
-        m.mode(),
-    )
+    Stamp {
+        device: m.dev(),
+        inode: m.ino(),
+        len: m.len(),
+        mtime: m.mtime(),
+        mtime_ns: m.mtime_nsec(),
+        ctime: m.ctime(),
+        ctime_ns: m.ctime_nsec(),
+        mode: m.mode(),
+    }
+}
+
+// The list is paired with regular files in manifest order, excluding hard links.
+// It is an optimization for trusted local trees, never used by verify or restore.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Scan {
+    source: Id,
+    stamps: Vec<Stamp>,
+}
+
+impl Scan {
+    fn source(root: &Path, stamp: &Stamp) -> Id {
+        let mut hash = blake3::Hasher::new();
+        hash.update(&stamp.device.to_le_bytes());
+        hash.update(&stamp.inode.to_le_bytes());
+        hash.update(root.as_os_str().as_bytes());
+        *hash.finalize().as_bytes()
+    }
 }
 
 fn inventory(root: &Path) -> Result<Vec<(Entry, Stamp)>> {
@@ -198,31 +225,64 @@ impl<'a> Source<'a> {
         ensure!(f.metadata()?.is_file(), "source changed");
         Ok(f)
     }
-    pub fn entries(&self) -> Result<Vec<Entry>> {
+    pub fn entries<'b>(
+        &self,
+        previous: impl Iterator<Item = (&'b Scan, &'b [Entry])>,
+    ) -> Result<(Vec<Entry>, Scan)> {
+        let source = Scan::source(self.path, &self.items[0].1);
+        let mut known = HashMap::new();
+        for (scan, entries) in previous.filter(|(scan, _)| scan.source == source) {
+            let mut stamps = scan.stamps.iter();
+            for e in entries {
+                if let Kind::File(id) = e.kind {
+                    let stamp = stamps.next().context("incomplete scan index")?;
+                    known.insert((e.path(), stamp), id);
+                }
+            }
+            ensure!(stamps.next().is_none(), "long scan index");
+        }
+
         let mut entries: Vec<_> = self.items.iter().map(|(e, _)| e.clone()).collect();
         validate(&entries)?;
-        entries.par_iter_mut().zip(&self.items).try_for_each(
-            |(e, (_, expected))| -> Result<()> {
-                if matches!(e.kind, Kind::File(_)) {
-                    let f = self
-                        .open(e)
-                        .with_context(|| format!("opening {:?}", e.path()))?;
-                    ensure!(
-                        stamp(&f.metadata()?) == *expected,
-                        "source changed {:?}",
-                        e.path()
-                    );
-                    e.kind = Kind::File(
-                        *blake3::Hasher::new()
-                            .update_reader(&f)?
-                            .finalize()
-                            .as_bytes(),
-                    );
+        let mut stamps = Vec::new();
+        let mut hashed_bytes = 0;
+        let mut misses = Vec::new();
+        for (entry, (_, stamp)) in entries.iter_mut().zip(&self.items) {
+            if matches!(entry.kind, Kind::File(_)) {
+                stamps.push(*stamp);
+                if let Some(id) = known.get(&(entry.path(), stamp)) {
+                    entry.kind = Kind::File(*id);
+                } else {
+                    hashed_bytes += stamp.len;
+                    misses.push((entry, stamp));
                 }
+            }
+        }
+        let hashed = misses.len();
+        misses
+            .into_par_iter()
+            .try_for_each(|(e, expected)| -> Result<()> {
+                let f = self
+                    .open(e)
+                    .with_context(|| format!("opening {:?}", e.path()))?;
+                ensure!(
+                    stamp(&f.metadata()?) == *expected,
+                    "source changed {:?}",
+                    e.path()
+                );
+                e.kind = Kind::File(
+                    *blake3::Hasher::new()
+                        .update_reader(&f)?
+                        .finalize()
+                        .as_bytes(),
+                );
                 Ok(())
-            },
-        )?;
-        Ok(entries)
+            })?;
+        println!(
+            "hashed_files={hashed} reused_files={} hashed_bytes={hashed_bytes}",
+            stamps.len() - hashed
+        );
+        Ok((entries, Scan { source, stamps }))
     }
     pub fn check(&self) -> Result<()> {
         ensure!(
@@ -280,10 +340,10 @@ mod tests {
         let file = dir.path().join("file");
         fs::write(&file, b"first").unwrap();
         let first = Source::new(dir.path()).unwrap();
-        first.entries().unwrap();
+        first.entries(std::iter::empty()).unwrap();
         first.check().unwrap();
         fs::write(&file, b"changed").unwrap();
-        assert!(first.entries().is_err());
+        assert!(first.entries(std::iter::empty()).is_err());
         assert!(first.check().is_err());
 
         let second = Source::new(dir.path()).unwrap();

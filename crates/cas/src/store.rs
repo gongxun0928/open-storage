@@ -1,7 +1,7 @@
 use crate::{
-    Id, Options,
+    Options,
     pack::{Delta, Index},
-    tree::{self, Entry, Kind, Source},
+    tree::{self, Entry, Kind, Scan, Source},
 };
 use anyhow::{Context, Result, ensure};
 use bincode::Options as _;
@@ -9,7 +9,7 @@ use rayon::prelude::*;
 use rustix::fs::{CWD, RenameFlags, renameat_with};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     fs::{self, File},
     io::{self, Read, Write},
     os::unix::fs::{MetadataExt, PermissionsExt},
@@ -21,6 +21,13 @@ const FORMAT: &[u8] = b"open-cas-v1\n";
 const MARKER: &str = ".open-cas";
 const PACK: &str = "data.pack";
 const META: &str = "manifest";
+const V2: &[u8] = b"\xffCAS2";
+const LIVE: &str = ".live";
+const DELETED: &str = ".deleted-";
+const STATUS: &str = ".maintenance";
+
+mod maintenance;
+pub use maintenance::{maintain, wait};
 
 #[derive(Serialize, Deserialize)]
 struct Manifest {
@@ -31,12 +38,15 @@ struct Manifest {
 
 struct Snapshot {
     entries: Vec<Entry>,
+    scan: Option<Scan>,
     added: u64,
 }
 
 pub struct Store {
     root: PathBuf,
-    _lock: File,
+    data: PathBuf,
+    lock: File,
+    deleted: BTreeSet<String>,
     index: Index,
     snapshots: BTreeMap<String, Snapshot>,
 }
@@ -94,19 +104,40 @@ fn persist(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn read_manifest(root: &Path, name: &str) -> Result<Manifest> {
+fn read_manifest(root: &Path, name: &str) -> Result<(Manifest, Option<Scan>)> {
     let bytes = fs::read(root.join(META))?;
     let (digest, body) = bytes.split_at_checked(32).context("short manifest")?;
     ensure!(
         blake3::hash(body).as_bytes() == digest,
         "manifest checksum mismatch"
     );
-    let m: Manifest = bincode::DefaultOptions::new()
-        .with_limit(body.len() as u64)
-        .deserialize(body)?;
+    let codec = bincode::DefaultOptions::new().with_limit(body.len() as u64);
+    // V1 starts with a name length <= 128, so 0xff is unambiguous.
+    let (m, scan): (Manifest, Option<Scan>) = match body.strip_prefix(V2) {
+        Some(payload) => codec.deserialize(payload)?,
+        None => (codec.deserialize(body)?, None),
+    };
     ensure!(m.name == name, "snapshot name mismatch");
     tree::validate(&m.entries)?;
-    Ok(m)
+    Ok((m, scan))
+}
+
+fn catalog(data: &Path) -> Result<BTreeSet<String>> {
+    let mut names = BTreeSet::new();
+    for entry in fs::read_dir(data)? {
+        let entry = entry?;
+        let name = entry
+            .file_name()
+            .into_string()
+            .map_err(|_| anyhow::anyhow!("invalid snapshot name"))?;
+        if name == MARKER || name == STATUS || name.starts_with(".stage-") {
+            continue;
+        }
+        valid_name(name.strip_prefix(DELETED).unwrap_or(&name))?;
+        ensure!(entry.file_type()?.is_dir(), "unexpected store entry");
+        names.insert(name);
+    }
+    Ok(names)
 }
 
 impl Store {
@@ -129,46 +160,47 @@ impl Store {
         let mut magic = Vec::new();
         lock.read_to_end(&mut magic)?;
         ensure!(magic == FORMAT, "unexpected store format");
+        let live = root.join(LIVE);
+        let data = if live.try_exists()? {
+            live
+        } else {
+            root.clone()
+        };
         let mut store = Store {
             root,
-            _lock: lock,
+            data,
+            lock,
+            deleted: BTreeSet::new(),
             index: Index::default(),
             snapshots: BTreeMap::new(),
         };
-        for entry in fs::read_dir(&store.root)? {
-            let entry = entry?;
-            let name = entry
-                .file_name()
-                .into_string()
-                .map_err(|_| anyhow::anyhow!("invalid snapshot name"))?;
-            if name == MARKER || name.starts_with(".stage-") {
-                continue;
+        for dir in catalog(&store.data)? {
+            let name = dir.strip_prefix(DELETED).unwrap_or(&dir);
+            let (m, scan) = read_manifest(&store.data.join(&dir), name)
+                .with_context(|| format!("loading {name}"))?;
+            let pack = File::open(store.data.join(&dir).join(PACK))?;
+            let added = pack.metadata()?.len();
+            store.index.attach(pack, m.delta)?;
+            store.new_name(name)?;
+            if dir == name {
+                store.snapshots.insert(
+                    m.name,
+                    Snapshot {
+                        entries: m.entries,
+                        scan,
+                        added,
+                    },
+                );
+            } else {
+                // A live snapshot can still depend on this pack and its recipes.
+                store.deleted.insert(m.name);
             }
-            valid_name(&name)?;
-            ensure!(entry.file_type()?.is_dir(), "unexpected store entry");
-            let m =
-                read_manifest(&entry.path(), &name).with_context(|| format!("loading {name}"))?;
-            store.attach(m)?;
         }
         store.index.check()?;
         for s in store.snapshots.values() {
             store.totals(s)?;
         }
         Ok(store)
-    }
-
-    fn attach(&mut self, m: Manifest) -> Result<()> {
-        let pack = File::open(self.root.join(&m.name).join(PACK))?;
-        let added = pack.metadata()?.len();
-        self.index.attach(pack, m.delta)?;
-        self.snapshots.insert(
-            m.name,
-            Snapshot {
-                entries: m.entries,
-                added,
-            },
-        );
-        Ok(())
     }
 
     fn totals(&self, s: &Snapshot) -> Result<(usize, u64)> {
@@ -216,89 +248,148 @@ impl Store {
         Ok(())
     }
 
-    pub fn stats(&self) -> Result<()> {
-        let mut logical = 0;
-        let mut allocated =
+    fn allocated(&self) -> Result<u64> {
+        let mut blocks =
             self.root.metadata()?.blocks() + self.root.join(MARKER).metadata()?.blocks();
-        for (name, s) in &self.snapshots {
-            logical += self.totals(s)?.1;
-            let dir = self.root.join(name);
-            allocated += dir.metadata()?.blocks()
+        if self.root != self.data {
+            blocks += self.data.metadata()?.blocks();
+        }
+        if let Ok(m) = self.root.join(STATUS).metadata() {
+            blocks += m.blocks();
+        }
+        for dir in self.names() {
+            let dir = self.data.join(dir);
+            blocks += dir.metadata()?.blocks()
                 + dir.join(PACK).metadata()?.blocks()
                 + dir.join(META).metadata()?.blocks();
         }
+        Ok(blocks * 512)
+    }
+
+    fn names(&self) -> BTreeSet<String> {
+        self.snapshots
+            .keys()
+            .cloned()
+            .chain(self.deleted.iter().map(|n| format!("{DELETED}{n}")))
+            .collect()
+    }
+
+    pub fn stats(&self) -> Result<()> {
+        let mut logical = 0;
+        for s in self.snapshots.values() {
+            logical += self.totals(s)?.1;
+        }
         println!(
-            "snapshots={} logical_bytes={logical} allocated_bytes={}",
+            "snapshots={} logical_bytes={logical} allocated_bytes={} deleted_snapshots={}",
             self.snapshots.len(),
-            allocated * 512
+            self.allocated()?,
+            self.deleted.len()
         );
-        self.index.stats();
+        let ids = self
+            .snapshots
+            .values()
+            .flat_map(|s| &s.entries)
+            .filter_map(|e| {
+                if let Kind::File(id) = e.kind {
+                    Some(id)
+                } else {
+                    None
+                }
+            });
+        self.index.stats(ids);
+        Ok(())
+    }
+
+    pub fn delete(&self, name: &str) -> Result<()> {
+        self.get(name)?;
+        renameat_with(
+            CWD,
+            self.data.join(name),
+            CWD,
+            self.data.join(format!("{DELETED}{name}")),
+            RenameFlags::NOREPLACE,
+        )?;
+        sync(&self.data)?;
+        println!("deleted={name} run_gc_to_reclaim=true");
         Ok(())
     }
 
     fn new_name(&self, name: &str) -> Result<()> {
         valid_name(name)?;
         ensure!(
-            !self.snapshots.contains_key(name),
-            "snapshot already exists"
+            !self.snapshots.contains_key(name) && !self.deleted.contains(name),
+            "snapshot exists or is pending GC"
         );
         Ok(())
     }
 
-    fn write<R: Read>(
+    fn write(
         &mut self,
         name: &str,
         entries: Vec<Entry>,
-        opt: &Options,
-        open: impl Fn(&Entry, &Id) -> Result<R> + Sync,
-        check: impl FnOnce() -> Result<()>,
+        scan: Option<Scan>,
+        build: impl FnOnce(&Index, File, &[Entry]) -> Result<Delta>,
     ) -> Result<()> {
-        let dest = self.root.join(name);
+        let dest = self.data.join(name);
         let tmp = stage(&dest)?;
-        let delta = self.index.build(
+        let delta = build(
+            &self.index,
             File::create_new(tmp.path().join(PACK))?,
             &entries,
-            opt,
-            open,
         )?;
-        check()?;
         let m = Manifest {
             name: name.to_owned(),
             entries,
             delta,
         };
         let mut bytes = vec![0; 32];
-        bincode::DefaultOptions::new().serialize_into(&mut bytes, &m)?;
+        bytes.extend_from_slice(V2);
+        bincode::DefaultOptions::new().serialize_into(&mut bytes, &(&m, &scan))?;
         let digest = blake3::hash(&bytes[32..]);
         bytes[..32].copy_from_slice(digest.as_bytes());
         persist(&tmp.path().join(META), &bytes)?;
+        let pack = File::open(tmp.path().join(PACK))?;
+        let added = pack.metadata()?.len();
+        self.index.attach(pack, m.delta)?;
         sync(tmp.path())?;
         publish(tmp, &dest)?;
-        self.attach(m)?;
-        self.report(name)
+        self.snapshots.insert(
+            m.name,
+            Snapshot {
+                entries: m.entries,
+                scan,
+                added,
+            },
+        );
+        Ok(())
     }
 
-    pub fn snapshot(&mut self, name: &str, root: &Path, opt: &Options) -> Result<()> {
+    pub fn snapshot(&mut self, name: &str, root: &Path, opt: &Options, full: bool) -> Result<()> {
         self.new_name(name)?;
         ensure!(
             !root.starts_with(&self.root) && !self.root.starts_with(root),
             "source and store must be disjoint"
         );
         let source = Source::new(root)?;
-        self.write(
-            name,
-            source.entries()?,
-            opt,
-            |e, _| source.open(e),
-            || source.check(),
-        )
+        let previous = self
+            .snapshots
+            .values()
+            .filter(|_| !full)
+            .filter_map(|s| Some((s.scan.as_ref()?, s.entries.as_slice())));
+        let (entries, scan) = source.entries(previous)?;
+        self.write(name, entries, Some(scan), |index, pack, entries| {
+            let delta = index.build(pack, entries, opt, |e, _| source.open(e))?;
+            source.check()?;
+            Ok(delta)
+        })?;
+        self.report(name)
     }
 
     fn get(&self, name: &str) -> Result<&Snapshot> {
         self.snapshots.get(name).context("unknown snapshot")
     }
 
-    pub fn verify(&self, name: Option<&str>) -> Result<()> {
+    pub fn verify(&self, name: Option<&str>) -> Result<usize> {
         let mut ids = HashSet::new();
         let mut files = Vec::new();
         let snapshots: Vec<_> = match name {
@@ -319,8 +410,7 @@ impl Store {
                 .copy(id, io::sink())
                 .with_context(|| format!("checking {path:?}"))
         })?;
-        println!("verified_files={}", ids.len());
-        Ok(())
+        Ok(ids.len())
     }
 
     fn output(&self, path: &Path) -> Result<PathBuf> {
@@ -339,23 +429,40 @@ impl Store {
         Ok(())
     }
 
-    pub fn repack(&self, output: &Path, opt: &Options) -> Result<()> {
-        let dest = self.output(output)?;
-        let temp = stage(&dest)?;
-        persist(&temp.path().join(MARKER), FORMAT)?;
-        let mut new = Store::open(temp.path(), true)?;
+    fn rebuild(&self, dir: &Path, options: Option<&Options>) -> Result<()> {
+        persist(&dir.join(MARKER), FORMAT)?;
+        let mut new = Store::open(dir, true)?;
         for (name, s) in &self.snapshots {
+            // A maintenance retry may already have prepared this immutable
+            // snapshot. The gate prevents name reuse between attempts.
+            if new.snapshots.contains_key(name) {
+                continue;
+            }
             new.write(
                 name,
                 s.entries.clone(),
-                opt,
-                |_, id| Ok(self.index.reader(id)),
-                || Ok(()),
+                s.scan.clone(),
+                |index, pack, entries| match options {
+                    Some(opt) => index.build(pack, entries, opt, |_, id| Ok(self.index.reader(id))),
+                    None => index.retain(&self.index, pack, entries),
+                },
             )?;
         }
-        new.verify(None)?;
-        sync(temp.path())?;
         drop(new);
+        // Re-open the serialized manifests as a fresh reader would.
+        let persisted = Store::open(dir, false)?;
+        ensure!(
+            persisted.snapshots.keys().eq(self.snapshots.keys()),
+            "incomplete generation"
+        );
+        persisted.verify(None)?;
+        sync(dir)
+    }
+
+    pub fn repack(&self, output: &Path, opt: &Options) -> Result<()> {
+        let dest = self.output(output)?;
+        let temp = stage(&dest)?;
+        self.rebuild(temp.path(), Some(opt))?;
         publish(temp, &dest)
     }
 }
