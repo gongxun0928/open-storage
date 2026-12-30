@@ -182,6 +182,7 @@ pub struct BlockKey {
 | Crate | 允许依赖的内部 Crate | 特殊限制 |
 | :--- | :--- | :--- |
 | `open-common` | 无 | 纯 Rust，零重型外部依赖 |
+| `open-cas` | 无工作区依赖 | [本地快照实验](../crates/cas/README.md)，独立命令行工具 |
 | `open-proto` | `open-common` | 仅 `prost`/`tonic`/`bytes`/`crc32fast` |
 | `open-consensus` | `open-common` | 严禁依赖 `open-master`/`open-metastore` |
 | `open-ufs` | `open-common` | `opendal` S3 兼容适配 + Mock S3 |

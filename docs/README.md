@@ -1,5 +1,7 @@
 # Open-Storage 工程经验
 
+[本地内容寻址快照工具](../crates/cas/README.md)可以直接对空闲的 Rust `target` 和已归档的会话目录试跑去重、压缩、恢复与校验，附真实工作区实测。
+
 从一个现象出发，先选一个能区分原因的实验，再看实现和验证记录。查接口约定见[架构与契约](architecture.md)，部署和恢复见[运维手册](operations.md)，任务调用见[缓存任务 API](cache-jobs.md)。[里程碑](milestones.md)保留了早期设计背景。
 
 ## 按问题查复盘
