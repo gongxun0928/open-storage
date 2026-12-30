@@ -1,0 +1,15 @@
+stage,seconds
+local,3.0164
+both,4.8829
+idle1,0.6694
+cli1,2.9377
+same1,7.9956
+different1,12.0857
+idle2,0.6731
+cli2,2.9646
+same2,7.4038
+different2,5.3571
+idle3,0.6711
+cli3,3.0297
+same3,4.8091
+different3,7.9893

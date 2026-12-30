@@ -2,6 +2,20 @@
 
 `cargo-cas` 是 [Cargo 外部子命令](https://doc.rust-lang.org/cargo/reference/external-tools.html#custom-subcommands)。它和 `open-cas` 链接同一个 Rust 库。构建、保存、恢复均无需 Python、挂载、FUSE 或专用缓存服务。现有的 `RUSTC_WRAPPER`、`RUSTC_WORKSPACE_WRAPPER`、sccache 和 Cargo 配置继续生效。
 
+[curvine-max 的三个 worktree 实测](curvine/auto/README.md)对比了改代码重编、并发构建、归档恢复和实际磁盘占用。[自动归档与恢复](curvine/lifecycle.md)使用 `cargo cas auto build` 进入受管工作区。日常编译只更新状态，空闲后再回收。原有 `cargo cas build` 仍会在每次构建后同步保存。
+
+要加速同仓库新 worktree 首次编译，可用 `cargo cas enable --share-deps`，再执行 `cargo cas auto build`。第一次成功构建可生成一份 CDC + Zstd 的 registry 依赖快照。已有私有目录继续做增量构建。[适用条件和限制](curvine/lifecycle.md) · [首次构建、增量与占用实测](curvine/deps/README.md)
+
+若多个可信 worktree 需要同时在线，可用 `cargo cas enable --share-active`，此选项包含 `--share-deps`。相同的第三方 Rust 库可以通过只读硬链接共享，原生库、增量缓存和工作区产物仍各自保存。只通过 `cargo cas auto` 写入受管 target。硬链接没有通用写时复制保护。[共享范围和退出方法](curvine/lifecycle.md#活动-target-共享) · [三组对照实测](curvine/hot/README.md)
+
+如果新 worktree 还要复用本地 Rust 库，使用 `cargo cas enable --share-local`。适合同时维护多棵短期开发树。首编命中会跳过对应的 rustc 编译，该树第一次修改这个库时需要建立自己的增量缓存。[四个可选开关和限制](curvine/lifecycle.md#本地库复用与后台发布) · [curvine-max 本地库复用实测](curvine/units/README.md)
+
+需要让新树首次修改大库也能使用增量编译时，可选 `--share-incremental`。相同编译请求可以用 `--coalesce` 合并。超额时优先清理增量目录用 `--max-size 50GiB`。[使用条件](curvine/lifecycle.md#增量编译并发与容量预算) · [与 huacnlee/cargo 的实测对比](curvine/fork/README.md)
+
+想继续使用普通 `cargo build` 时，可在 Cargo 1.98 上选择 [PATH 代理与独立 build-dir](curvine/lifecycle.md#用普通-cargo-命令接入)。[本轮与 huacnlee/cargo 的对照](curvine/paired/README.md)包含三棵活动树、同改和分叉修改、先 check 再 build 与原生库恢复。
+
+多棵树交替改同一个库时，可在现有策略上加 `--sticky-incremental --coalesce`。希望在活动目录里共享本地 rlib 和第三方构建脚本可执行文件，再加 `--share-outputs`。允许直接丢弃已消失工作区的可重建私有缓存时才加 `--prune-missing 24h`。这三项默认关闭。每次 enable 都要传完整策略。[配置与边界](curvine/lifecycle.md#多棵活动树和已删除的工作区) · [curvine-max 本地 main 的新实测](curvine/p0/README.md)
+
 ## 用一份独立的 target 试跑
 
 从 Open Storage 根目录安装一次。默认库位于 `$XDG_DATA_HOME/open-storage/cargo`，未设置时使用 `$HOME/.local/share/open-storage/cargo`。可用 `OPEN_CAS_STORE` 或优先级更高的 `--store` 指定其他路径。第一次保存时自动初始化。建议每个工作区使用自己的 target，同一用户的可信项目可共用一个库。

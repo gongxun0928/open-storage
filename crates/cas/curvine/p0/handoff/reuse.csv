@@ -1,0 +1,15 @@
+tree,stage,active_linked,active_linked_bytes,incremental_private,reused_pd,reused_worker,reused_server
+B,stabilize,0,0,0,0,0,0
+C,stabilize,0,0,0,0,0,0
+C,pre1,0,0,2,0,0,0
+B,pre1,0,0,0,0,0,0
+C,post2,0,0,2,0,0,0
+B,post2,0,0,0,0,0,0
+C,post3,0,0,2,0,0,0
+B,post3,0,0,0,0,0,0
+C,pre4,0,0,2,0,0,0
+B,pre4,0,0,0,0,0,0
+C,pre5,0,0,2,0,0,0
+B,pre5,0,0,0,0,0,0
+C,post6,0,0,2,0,0,0
+B,post6,0,0,0,0,0,0

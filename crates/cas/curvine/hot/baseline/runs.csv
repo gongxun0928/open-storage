@@ -1,0 +1,10 @@
+mode,tree,stage,wall_s,artifacts,rebuilt,registry,registry_fresh,deps_save_s,deps_restore_s,own_restore_s,target_bytes
+share,A,first,121.9592,464,464,426,0,8.2163,,,6327132160
+share,B,first,45.3208,464,38,426,426,,2.7929,,6324998144
+share,C,first,45.7734,464,38,426,426,,3.0767,,6325010432
+share,A,idle,0.4462,464,0,426,426,,,,6327132160
+share,B,idle,0.4459,464,0,426,426,,,,6324998144
+share,C,idle,0.4454,464,0,426,426,,,,6325010432
+share,B,local,2.8649,464,1,426,426,,,,6332338176
+share,C,local,2.9436,464,1,426,426,,,,6332350464
+share,B,worker,4.4495,464,3,426,426,,,,6448254976
