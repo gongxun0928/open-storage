@@ -1,2 +1,0 @@
-cargo 1.102.0 (50f80389b 2026-12-25) (huacnlee/cargo 0.103.0-6, https://huacnlee.github.io/cargo/)
-rustc 1.98.1 (48a229cea 2026-09-01)

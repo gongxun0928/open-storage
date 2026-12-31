@@ -1,10 +1,10 @@
 # 单机存储与 Cargo 缓存的性能复盘
 
-[返回工程经验](../README.md) · [Cargo 接入与退出](../../crates/cas/curvine/lifecycle.md) · [多工作区实测](../../crates/cas/curvine/p0/README.md) · [段句柄实验](../open-volume-reader-conflicts.md)
+[返回工程经验](../README.md) · [Cargo 接入与退出](https://github.com/gongxun0928/workspace-cache/blob/main/docs/curvine/lifecycle.md) · [多工作区实测](https://github.com/gongxun0928/workspace-cache/blob/main/docs/curvine/p0/README.md) · [段句柄实验](../open-volume-reader-conflicts.md)
 
 在本地开发机上，我们关心从改完代码到拿到正确程序要等多久，以及同时打开多个工作区要占多少磁盘。最容易误判的是只测第二次构建，或只统计一个目录。复测时先写清楚起始状态、何时停表、哪些文件仍然存在。
 
-这里有两条独立路径。`cargo-cas` 直接使用本机文件系统和 `open-cas` 快照库。单卷读写和 Raft 发布由 Native 基准单独测量。Cargo 编译数据不能用来推算 DataNode 的吞吐量。
+构建缓存已迁至 [Workspace Cache](https://github.com/gongxun0928/workspace-cache)。这里有两条独立路径。`cargo-cas` 直接使用本机文件系统和 `open-cas` 快照库。单卷读写和 Raft 发布由 Native 基准单独测量。Cargo 编译数据不能用来推算 DataNode 的吞吐量。
 
 ## 复用成功了，为什么下一次修改还会慢？
 
@@ -17,17 +17,17 @@
 | 两棵树开始各改各的 | 已经分开的会话继续留在各自工作区 | 分开报告第一次分叉与后续修改，检查两边程序各自包含正确的改动 |
 | 工作区删除或长期不用 | 按需启用宽限期清理或归档，保留 pin 和构建锁保护 | 先运行 `cargo cas sweep --dry-run`，实际回收后复核其余工作区 |
 
-最有用的一条线索来自[首次同改的计时](../../crates/cas/curvine/p0/cas/units.csv)。C 先获得编译机会，从空增量目录开始编译 Worker。B 的增量目录已经预热，却等了约 9.13 秒。调整调度后，依赖一致的[竞争实验](../../crates/cas/curvine/p0/matching/parallel.csv)中位耗时从 12.29 秒降到 5.27 秒。[依赖已分叉的对照](../../crates/cas/curvine/p0/handoff/worker.csv)仍需分别编译。源码相同不足以证明产物可复用。
+最有用的一条线索来自[首次同改的计时](https://github.com/gongxun0928/workspace-cache/blob/main/docs/curvine/p0/cas/units.csv)。C 先获得编译机会，从空增量目录开始编译 Worker。B 的增量目录已经预热，却等了约 9.13 秒。调整调度后，依赖一致的[竞争实验](https://github.com/gongxun0928/workspace-cache/blob/main/docs/curvine/p0/matching/parallel.csv)中位耗时从 12.29 秒降到 5.27 秒。[依赖已分叉的对照](https://github.com/gongxun0928/workspace-cache/blob/main/docs/curvine/p0/handoff/worker.csv)仍需分别编译。源码相同不足以证明产物可复用。
 
-这也解释了优化的边界。[最终版连续三次分叉](../../crates/cas/curvine/p0/final/parallel.csv)耗时 12.40、5.22 和 4.94 秒。[C 首次独立编译 Worker](../../crates/cas/curvine/p0/final/units.csv)花了 9.48 秒，后两次约 1.8 秒。下次评估增量优化时，要同时保留首次分叉和热编辑两组样本。
+这也解释了优化的边界。[最终版连续三次分叉](https://github.com/gongxun0928/workspace-cache/blob/main/docs/curvine/p0/final/parallel.csv)耗时 12.40、5.22 和 4.94 秒。[C 首次独立编译 Worker](https://github.com/gongxun0928/workspace-cache/blob/main/docs/curvine/p0/final/units.csv)花了 9.48 秒，后两次约 1.8 秒。下次评估增量优化时，要同时保留首次分叉和热编辑两组样本。
 
 ## 节省的时间和空间分别去了哪里？
 
-**首编要记两个时间。** 在 curvine-max 本地 main 的[主对照](../../crates/cas/curvine/p0/README.md)中，A 的前台命令用时 113.08 秒，依赖可供其他树使用时已过 123.77 秒。只看 B、C 顺序首编，相对 huacnlee/cargo 节省 69.9%。从空缓存开始，把 A 和发布等待也计入，三树累计节省 10.3%。单树冷编仍由对照组领先。选择策略取决于实际会开多少棵树。
+**首编要记两个时间。** 在 curvine-max 本地 main 的[主对照](https://github.com/gongxun0928/workspace-cache/blob/main/docs/curvine/p0/README.md)中，A 的前台命令用时 113.08 秒，依赖可供其他树使用时已过 123.77 秒。只看 B、C 顺序首编，相对 huacnlee/cargo 节省 69.9%。从空缓存开始，把 A 和发布等待也计入，三树累计节省 10.3%。单树冷编仍由对照组领先。选择策略取决于实际会开多少棵树。
 
-**共享前先查清写入方式。** 在 [GNU ar 实验](../../crates/cas/curvine/active/README.md)中，修改 B 的可写硬链接会同时改掉 A 的静态库。因而只对能识别的完整输出做只读共享，在 wrapper 观察到重编时先解除本树的链接。构建脚本可执行文件的两个名字要一起处理。脚本写入的 OUT_DIR、可写增量文件和最终程序保持私有。绕过 wrapper 的写入不受保护。
+**共享前先查清写入方式。** 在 [GNU ar 实验](https://github.com/gongxun0928/workspace-cache/blob/main/docs/curvine/active/README.md)中，修改 B 的可写硬链接会同时改掉 A 的静态库。因而只对能识别的完整输出做只读共享，在 wrapper 观察到重编时先解除本树的链接。构建脚本可执行文件的两个名字要一起处理。脚本写入的 OUT_DIR、可写增量文件和最终程序保持私有。绕过 wrapper 的写入不受保护。
 
-**容量要覆盖全部副本。** 在一次 `du -sc -B1` 中列出所有工作区的公开 target、管理目录和压缩库，共享 inode 只计一次，另列 sccache。三轮交替修改后，[新策略](../../crates/cas/curvine/p0/cas/space.csv)为 6.51 GiB，[此前版本](../../crates/cas/curvine/p0/previous/space.csv)为 7.80 GiB，[对照组](../../crates/cas/curvine/p0/fork/space.csv)为 8.05 GiB。归档后释放活动目录与多棵树同时在线是两种使用状态，分别报告。
+**容量要覆盖全部副本。** 在一次 `du -sc -B1` 中列出所有工作区的公开 target、管理目录和压缩库，共享 inode 只计一次，另列 sccache。三轮交替修改后，[新策略](https://github.com/gongxun0928/workspace-cache/blob/main/docs/curvine/p0/cas/space.csv)为 6.51 GiB，[此前版本](https://github.com/gongxun0928/workspace-cache/blob/main/docs/curvine/p0/previous/space.csv)为 7.80 GiB，[对照组](https://github.com/gongxun0928/workspace-cache/blob/main/docs/curvine/p0/fork/space.csv)为 8.05 GiB。归档后释放活动目录与多棵树同时在线是两种使用状态，分别报告。
 
 ## 读写性能异常时，先做哪个对照？
 

@@ -1,4 +1,0 @@
-case,returncode,changed_peer,same_inode
-writable,0,True,True
-read_only,1,False,True
-private_copy,0,False,False

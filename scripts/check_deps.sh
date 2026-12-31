@@ -25,7 +25,6 @@ import sys
 # docs/architecture.md §8: crate -> workspace crates it may depend on.
 ALLOWED = {
     "open-common": (),
-    "open-cas": (),
     "open-volume": (),
     "open-datanode": ("open-common", "open-proto", "open-volume"),
     "open-proto": ("open-common",),

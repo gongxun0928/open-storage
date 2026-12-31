@@ -1,6 +1,6 @@
 # Open-Storage 工程经验
 
-[本地内容寻址快照工具](../crates/cas/README.md)可以直接对空闲的 Rust `target` 和已归档的会话目录试跑去重、压缩、恢复与校验，附真实工作区实测。
+本地快照工具 `open-cas` 和 Rust 构建加速工具 `cargo-cas` 已迁至独立仓库 [Workspace Cache](https://github.com/gongxun0928/workspace-cache)。本仓库保留[单机存储与构建缓存复盘](lessons/local-storage.md)。
 
 从一个现象出发，先选一个能区分原因的实验，再看实现和验证记录。查接口约定见[架构与契约](architecture.md)，部署和恢复见[运维手册](operations.md)，任务调用见[缓存任务 API](cache-jobs.md)。[里程碑](milestones.md)保留了早期设计背景。
 
@@ -55,7 +55,7 @@ cargo test --locked --release -p open-master --lib embedded_workers_follow_their
 
 | 想解释的现象 | 建议按顺序阅读 |
 | --- | --- |
-| 新工作区首编很快，第一次分叉却很慢 | [单机存储和构建缓存复盘](lessons/local-storage.md) · [多工作区计时与物理占用](../crates/cas/curvine/p0/README.md) |
+| 新工作区首编很快，第一次分叉却很慢 | [单机存储和构建缓存复盘](lessons/local-storage.md) · [多工作区计时与物理占用](https://github.com/gongxun0928/workspace-cache/blob/main/docs/curvine/p0/README.md) |
 | 热读访问相同的段，改变顺序后 P99 却升高 | [段句柄分片冲突实验](open-volume-reader-conflicts.md) · [各轮延迟](open-volume-reader-conflicts.csv) |
 | 导入另一个目录也拖慢热读 | [分段测量](stat-path.md) → [缓存失效范围](hot-cache-commit.md) → [提案前预计算](import-prepare.md) → [哪些旧文件能提前返回](import-visibility.md) → [读屏障与排队](read-barrier.md) |
 | 4 KiB 热读和后台 Load 互相影响 | [固定句柄与每次打开的差别](read-path.md) → [拆分 HEAD、GET 和下发等待](load-rustfs.md) · [原始数据](load-rustfs.csv) |
